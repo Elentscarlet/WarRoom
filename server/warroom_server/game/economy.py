@@ -1,0 +1,64 @@
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+
+from .models import Country, Resources, Tile
+from .phases import Phase, RoundState
+
+
+@dataclass(frozen=True)
+class EconomyResult:
+    round_state: RoundState
+    countries: dict[str, Country]
+
+
+def settle_economy(
+    round_state: RoundState,
+    countries: Mapping[str, Country],
+    tiles: Mapping[str, Tile],
+    player_id: str,
+    *,
+    expected_round: int,
+) -> EconomyResult:
+    """Return updated countries and the next phase as one result."""
+    next_round_state = round_state.advance(
+        player_id, expected_round=expected_round, expected_phase=Phase.ECONOMY
+    )
+
+    claimed_tiles: set[str] = set()
+    updated_countries: dict[str, Country] = {}
+    for country_id, country in countries.items():
+        income = Resources(0, 0, 0)
+        for tile_id in country.tile_ids:
+            if tile_id in claimed_tiles:
+                raise ValueError(f"Tile {tile_id} is listed more than once as controlled.")
+            if tile_id not in tiles:
+                raise ValueError(f"Controlled tile {tile_id} is missing.")
+            tile = tiles[tile_id]
+            if tile.is_sea:
+                raise ValueError(f"Sea tile {tile_id} cannot be controlled.")
+            claimed_tiles.add(tile_id)
+            if not country.is_collapsed:
+                income += _production(tile, countries)
+
+        if not country.can_gain_oil:
+            income = replace(income, oil=0)
+        updated_countries[country_id] = replace(
+            country, income=income, stockpile=country.stockpile + income
+        )
+
+    return EconomyResult(next_round_state, updated_countries)
+
+
+def _production(tile: Tile, countries: Mapping[str, Country]) -> Resources:
+    depleted = tile.in_conflict
+    if tile.original_country_id is not None:
+        original = countries.get(tile.original_country_id)
+        if original is None:
+            raise ValueError(f"Tile {tile.id} refers to an unknown original country.")
+        depleted = depleted or original.is_collapsed
+
+    if not depleted:
+        return tile.base_production
+    if tile.conflict_production is None:
+        raise ValueError(f"Tile {tile.id} needs configured reduced production.")
+    return tile.conflict_production

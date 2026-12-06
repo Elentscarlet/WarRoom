@@ -1,0 +1,15 @@
+[gd_scene format=3 uid="uid://bo4ytd5ug3ka2"]
+
+[ext_resource type="Script" uid="uid://dgtmuyb4cam80" path="res://scripts/flat_map.gd" id="1_flat_map"]
+[ext_resource type="Script" uid="uid://diiuwkrh20rlb" path="res://scripts/flat_map_hud.gd" id="2_hud"]
+
+[node name="FlatMap" type="Node2D" unique_id=611483481]
+script = ExtResource("1_flat_map")
+
+[node name="Camera2D" type="Camera2D" parent="." unique_id=1756814546]
+position = Vector2(4096, 2048)
+zoom = Vector2(0.15625, 0.15625)
+
+[node name="HUD" type="CanvasLayer" parent="." unique_id=1456395041]
+layer = 2
+script = ExtResource("2_hud")

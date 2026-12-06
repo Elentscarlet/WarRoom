@@ -1,0 +1,263 @@
+{
+  "version": 1,
+  "countries": {
+    "SOV": {
+      "name": "苏联"
+    },
+    "GER": {
+      "name": "德国"
+    },
+    "UK": {
+      "name": "英国"
+    },
+    "USA": {
+      "name": "美国"
+    },
+    "ITA": {
+      "name": "意大利"
+    },
+    "JPN": {
+      "name": "日本"
+    },
+    "CHN": {
+      "name": "中国",
+      "can_gain_oil": false
+    }
+  },
+  "tiles": {
+    "G1": {
+      "victory_points": 8,
+      "base_production": {
+        "oil": 1,
+        "iron": 2,
+        "osr": 3
+      },
+      "can_produce_units": true
+    },
+    "G4": {
+      "victory_points": 4,
+      "base_production": {
+        "oil": 0,
+        "iron": 2,
+        "osr": 3
+      },
+      "can_produce_units": true
+    },
+    "G5": {
+      "victory_points": 4,
+      "base_production": {
+        "oil": 2,
+        "iron": 0,
+        "osr": 2
+      },
+      "can_produce_units": true
+    },
+    "G6": {
+      "victory_points": 4,
+      "base_production": {
+        "oil": 1,
+        "iron": 0,
+        "osr": 3
+      },
+      "can_produce_units": true
+    },
+    "G7": {
+      "victory_points": 2,
+      "base_production": {
+        "oil": 0,
+        "iron": 2,
+        "osr": 1
+      },
+      "can_produce_units": true
+    },
+    "G8": {
+      "victory_points": 1,
+      "base_production": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 1
+      },
+      "can_produce_units": true
+    },
+    "G9": {
+      "victory_points": 2,
+      "base_production": {
+        "oil": 0,
+        "iron": 2,
+        "osr": 0
+      },
+      "can_produce_units": false
+    },
+    "R1": {
+      "victory_points": 5,
+      "base_production": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 1
+      },
+      "can_produce_units": true
+    },
+    "R2": {
+      "victory_points": 3,
+      "base_production": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 1
+      },
+      "can_produce_units": true
+    },
+    "R3": {
+      "victory_points": 2,
+      "base_production": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 0
+      },
+      "can_produce_units": true
+    },
+    "R4": {
+      "victory_points": 3,
+      "base_production": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 1
+      },
+      "can_produce_units": true
+    },
+    "R5": {
+      "victory_points": 2,
+      "base_production": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 1
+      },
+      "can_produce_units": true
+    },
+    "R6": {
+      "victory_points": 3,
+      "base_production": {
+        "oil": 2,
+        "iron": 0,
+        "osr": 0
+      },
+      "can_produce_units": false
+    },
+    "R7": {
+      "victory_points": 2,
+      "base_production": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 1
+      },
+      "can_produce_units": true
+    },
+    "R8": {
+      "victory_points": 1,
+      "base_production": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 2
+      },
+      "can_produce_units": false
+    },
+    "R9": {
+      "victory_points": 1,
+      "base_production": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "can_produce_units": false
+    },
+    "R10": {
+      "victory_points": 1,
+      "base_production": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "can_produce_units": false
+    },
+    "R11": {
+      "victory_points": 3,
+      "base_production": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 2
+      },
+      "can_produce_units": false
+    },
+    "R12": {
+      "victory_points": 2,
+      "base_production": {
+        "oil": 2,
+        "iron": 0,
+        "osr": 0
+      },
+      "can_produce_units": false
+    },
+    "R13": {
+      "victory_points": 1,
+      "base_production": {
+        "oil": 1,
+        "iron": 0,
+        "osr": 0
+      },
+      "can_produce_units": false
+    },
+    "R14": {
+      "victory_points": 2,
+      "base_production": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 1
+      },
+      "can_produce_units": false
+    },
+    "R15": {
+      "victory_points": 2,
+      "base_production": {
+        "oil": 1,
+        "iron": 0,
+        "osr": 0
+      },
+      "can_produce_units": false
+    },
+    "R16": {
+      "victory_points": 2,
+      "base_production": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 0
+      },
+      "can_produce_units": true
+    },
+    "R17": {
+      "victory_points": 1,
+      "base_production": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 1
+      },
+      "can_produce_units": false
+    },
+    "N10": {
+      "victory_points": 0,
+      "base_production": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "can_produce_units": false
+    },
+    "N14": {
+      "victory_points": 0,
+      "base_production": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "can_produce_units": false
+    }
+  }
+}
