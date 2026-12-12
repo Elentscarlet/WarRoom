@@ -83,11 +83,64 @@ func add_tile(id: String, fills: Array, outlines: Array, fill: Color, border: Co
 	_styles[id] = style
 	for patch: Array in patches.values():
 		_geometries.append({
+			"id": id,
 			"style": style,
 			"fill": patch[0].build(),
 			"detail": patch[1].build(BORDER_PADDING),
 			"overview": patch[2].build(BORDER_PADDING),
 		})
+
+
+func update_tile(id: String, fills: Array, outlines: Array) -> void:
+	if not _styles.has(id):
+		return
+	var style: Dictionary = _styles[id]
+
+	# Remove existing MeshInstance2D nodes for this tile across all copies.
+	var old_instances: Array = style["instances"]
+	for node: MeshInstance2D in old_instances:
+		if is_instance_valid(node):
+			node.queue_free()
+	old_instances.clear()
+
+	for copy: Dictionary in _copies.values():
+		var borders: Array = copy["borders"]
+		for idx in range(borders.size() - 1, -1, -1):
+			var entry: Array = borders[idx]
+			if entry.size() >= 4 and str(entry[3]) == id:
+				if is_instance_valid(entry[0]):
+					entry[0].queue_free()
+				borders.remove_at(idx)
+
+	# Remove old geometries for this tile.
+	for idx in range(_geometries.size() - 1, -1, -1):
+		if str(_geometries[idx].get("id", "")) == id:
+			_geometries.remove_at(idx)
+
+	# Build new patches and attach to each existing copy.
+	var patches := {}
+	for piece in fills:
+		var points: PackedVector2Array = piece["points"]
+		_patch_at(patches, points)[0].add_fill(points, piece["indices"])
+	for ring_data in outlines:
+		var ring: PackedVector2Array = ring_data
+		var patch := _patch_at(patches, ring)
+		patch[1].add_outline(ring)
+		var reduced := _simplify_outline(ring)
+		if reduced.size() >= 3:
+			patch[2].add_outline(reduced)
+
+	for patch: Array in patches.values():
+		var geom := {
+			"id": id,
+			"style": style,
+			"fill": patch[0].build(),
+			"detail": patch[1].build(BORDER_PADDING),
+			"overview": patch[2].build(BORDER_PADDING),
+		}
+		_geometries.append(geom)
+		for copy: Dictionary in _copies.values():
+			_attach_geometry_to_copy(copy, geom)
 
 
 func set_tile_style(id: String, fill: Color, border: Color, width: float) -> void:
@@ -127,22 +180,28 @@ func _create_copy(index: int, map_width: float) -> void:
 	var layer := Node2D.new()
 	layer.position.x = index * map_width
 	add_child(layer)
-	var borders := []
+	var copy := {"node": layer, "borders": []}
 	for geometry in _geometries:
-		var style: Dictionary = geometry["style"]
-		if geometry["fill"] != null:
-			var fill := MeshInstance2D.new()
-			fill.mesh = geometry["fill"]
-			fill.self_modulate = style["fill"]
-			layer.add_child(fill)
-			style["instances"].append(fill)
-		if geometry["detail"] != null:
-			var outline := MeshInstance2D.new()
-			outline.material = style["border"]
-			outline.mesh = geometry["overview"] if _overview else geometry["detail"]
-			layer.add_child(outline)
-			borders.append([outline, geometry["detail"], geometry["overview"]])
-	_copies[index] = {"node": layer, "borders": borders}
+		_attach_geometry_to_copy(copy, geometry)
+	_copies[index] = copy
+
+
+func _attach_geometry_to_copy(copy: Dictionary, geometry: Dictionary) -> void:
+	var layer: Node2D = copy["node"]
+	var borders: Array = copy["borders"]
+	var style: Dictionary = geometry["style"]
+	if geometry["fill"] != null:
+		var fill := MeshInstance2D.new()
+		fill.mesh = geometry["fill"]
+		fill.self_modulate = style["fill"]
+		layer.add_child(fill)
+		style["instances"].append(fill)
+	if geometry["detail"] != null:
+		var outline := MeshInstance2D.new()
+		outline.material = style["border"]
+		outline.mesh = geometry["overview"] if _overview else geometry["detail"]
+		layer.add_child(outline)
+		borders.append([outline, geometry["detail"], geometry["overview"], str(geometry.get("id", ""))])
 
 
 func _patch_at(patches: Dictionary, points: PackedVector2Array) -> Array:

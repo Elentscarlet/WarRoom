@@ -1,0 +1,143 @@
+{
+  "version": 1,
+  "id": "war_in_the_pacific",
+  "name": "太平洋战场",
+  "countries": {
+    "JPN": {
+      "controlled_tiles": [
+        "J1",
+        "J2",
+        "J3",
+        "J4",
+        "J5",
+        "J6",
+        "J7",
+        "J8",
+        "J9",
+        "J10",
+        "J11",
+        "J12",
+        "J13",
+        "J14",
+        "J15",
+        "J16",
+        "J17",
+        "J18",
+        "J19",
+        "J20",
+        "J21",
+        "J22",
+        "J23",
+        "J24",
+        "J25",
+        "J26",
+        "J27",
+        "J28"
+      ],
+      "initial_stockpile": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "pressure_limit": 7,
+      "max_planning_orders": 9
+    },
+    "CHN": {
+      "controlled_tiles": [
+        "C1",
+        "C2",
+        "C3",
+        "C4",
+        "C5"
+      ],
+      "initial_stockpile": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "pressure_limit": 4,
+      "max_planning_orders": 6
+    },
+    "UK": {
+      "controlled_tiles": [
+        "B17",
+        "B18",
+        "B19",
+        "B20",
+        "B21",
+        "B22",
+        "B23",
+        "B24",
+        "B25",
+        "B26",
+        "B27",
+        "B28"
+      ],
+      "initial_stockpile": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "pressure_limit": 6,
+      "max_planning_orders": 6
+    },
+    "USA": {
+      "controlled_tiles": [
+        "U2",
+        "U3",
+        "U4",
+        "U5",
+        "U6",
+        "U7",
+        "U8",
+        "U9",
+        "U10"
+      ],
+      "initial_stockpile": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "pressure_limit": 5,
+      "max_planning_orders": 6
+    }
+  },
+  "neutral_tiles": [
+    "N18",
+    "N19"
+  ],
+  "impassable_tiles": [
+    "IMP_HT"
+  ],
+  "sea_tiles": [
+    "I-1",
+    "I-10",
+    "I-2",
+    "I-5",
+    "I-6",
+    "I-7",
+    "I-8",
+    "I-9",
+    "P-0",
+    "P-1",
+    "P-10",
+    "P-11",
+    "P-12",
+    "P-13",
+    "P-14",
+    "P-15",
+    "P-16",
+    "P-17",
+    "P-18",
+    "P-19",
+    "P-2",
+    "P-20",
+    "P-3",
+    "P-4",
+    "P-5",
+    "P-6",
+    "P-7",
+    "P-8",
+    "P-9"
+  ]
+}

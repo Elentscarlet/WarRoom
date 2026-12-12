@@ -1,0 +1,320 @@
+import unittest
+
+from server.warroom_server.game.engine import GameEngine
+from server.warroom_server.game.models import Country, CountryStatus, Resources, Tile, Unit, UnitType
+from server.warroom_server.game.phases import OfficerAssignments, Phase, RoundState
+from server.warroom_server.game.state import MatchState
+
+
+def _make_tile(tile_id: str, neighbors: list[str], *, is_sea: bool = False, railway_usable: bool = True) -> Tile:
+    return Tile(
+        id=tile_id,
+        neighbor_ids=neighbors,
+        victory_points=0,
+        base_production=Resources(0, 0, 0),
+        can_produce_units=False,
+        in_conflict=False,
+        is_sea=is_sea,
+        railway_usable=railway_usable,
+    )
+
+
+def _make_engine(
+    tiles: dict[str, Tile],
+    units: dict[tuple[str, str], Unit],
+    railways: dict[str, tuple[str, ...]],
+    turn_order: tuple[str, ...],
+    orders: dict[str, list[dict]],
+    tile_owners: dict[str, list[str]] | None = None,
+) -> GameEngine:
+    countries = {}
+    for cid in turn_order:
+        uids = [uid for (uc, uid) in units if uc == cid]
+        countries[cid] = Country(
+            player_id="p1",
+            status=CountryStatus.START,
+            income=Resources(0, 0, 0),
+            unit_ids=uids,
+            tile_ids=list(tile_owners.get(cid, [])) if tile_owners else [],
+            pressure_limit=5,
+        )
+    state = MatchState(
+        version=1,
+        scenario_id="test",
+        round_state=RoundState(OfficerAssignments("p1"), round_number=1, phase=Phase.MOVEMENT),
+        countries=countries,
+        tiles=tiles,
+        units=units,
+        planning_orders=orders,
+        turn_order=turn_order,
+        railways=railways,
+    )
+    return GameEngine(state)
+
+
+class MovementPhaseTests(unittest.TestCase):
+    def test_turn_order_and_top_to_bottom_execution(self):
+        tiles = {
+            "L1": _make_tile("L1", ["L2"]),
+            "L2": _make_tile("L2", ["L1", "L3"]),
+            "L3": _make_tile("L3", ["L2"]),
+        }
+        units = {
+            ("GER", "01"): Unit("01", "L1", UnitType.ARMY, {"inf": 4}, False),
+            ("SOV", "01"): Unit("01", "L3", UnitType.ARMY, {"inf": 2}, False),
+        }
+        # GER moves first into L2, then SOV moves into L2 (now occupied by GER),
+        # and GER's second order from L2 -> L3 is invalid because unit 01 already moved.
+        orders = {
+            "GER": [
+                {"unit_id": "01", "to_tile_id": "L2"},
+                {"unit_id": "01", "to_tile_id": "L3"},
+            ],
+            "SOV": [{"unit_id": "01", "to_tile_id": "L2"}],
+        }
+        engine = _make_engine(tiles, units, {}, ("GER", "SOV"), orders)
+        state = engine.resolve_movement("p1", expected_round=1)
+        self.assertEqual(state.round_state.phase, Phase.COMBAT)
+        self.assertEqual(state.units[("GER", "01")].tile_id, "L2")
+        self.assertEqual(state.units[("SOV", "01")].tile_id, "L2")
+        self.assertEqual(state.movement_log[0]["status"], "moved")
+        self.assertEqual(state.movement_log[1]["status"], "invalid")
+        self.assertEqual(state.movement_log[2]["status"], "moved")
+        self.assertTrue(state.tiles["L2"].in_conflict)
+        self.assertFalse(state.tiles["L1"].in_conflict)
+        self.assertEqual(state.to_snapshot()["conflict_tiles"], ["L2"])
+
+    def test_army_railway_movement_and_blocking(self):
+        tiles = {
+            "L1": _make_tile("L1", ["L2"]),
+            "L2": _make_tile("L2", ["L1", "L3"]),
+            "L3": _make_tile("L3", ["L2"]),
+        }
+        railways = {"L1": ("L2",), "L2": ("L1", "L3"), "L3": ("L2",)}
+        units = {
+            ("GER", "01"): Unit("01", "L1", UnitType.ARMY, {"inf": 3}, False),
+        }
+        orders = {"GER": [{"unit_id": "01", "to_tile_id": "L3"}]}
+
+        # 1. Valid 2-step rail move within GER's controlled tiles
+        engine = _make_engine(tiles, units, railways, ("GER", "SOV"), orders, {"GER": ["L1", "L2", "L3"]})
+        state = engine.resolve_movement("p1", expected_round=1)
+        self.assertEqual(state.units[("GER", "01")].tile_id, "L3")
+
+        # 1b. Blocked if destination L3 belongs to another country / is not controlled by GER
+        engine_foreign = _make_engine(tiles, units, railways, ("GER", "SOV"), orders, {"GER": ["L1", "L2"], "SOV": ["L3"]})
+        state_foreign = engine_foreign.resolve_movement("p1", expected_round=1)
+        self.assertEqual(state_foreign.units[("GER", "01")].tile_id, "L1")
+        self.assertEqual(state_foreign.movement_log[0]["status"], "invalid")
+
+        # 2. Blocked by railway_usable=False on intermediate tile L2
+        engine2 = _make_engine(tiles, units, railways, ("GER", "SOV"), orders, {"GER": ["L1", "L2", "L3"]})
+        engine2.set_railway_usable("L2", False)
+        state2 = engine2.resolve_movement("p1", expected_round=1)
+        self.assertEqual(state2.units[("GER", "01")].tile_id, "L1")
+        self.assertEqual(state2.movement_log[0]["status"], "invalid")
+
+        # 3. Blocked by enemy unit on intermediate rail tile L2
+        units_with_enemy = {
+            ("GER", "01"): Unit("01", "L1", UnitType.ARMY, {"inf": 3}, False),
+            ("SOV", "01"): Unit("01", "L2", UnitType.ARMY, {"inf": 1}, False),
+        }
+        engine3 = _make_engine(tiles, units_with_enemy, railways, ("GER", "SOV"), orders, {"GER": ["L1", "L2", "L3"]})
+        state3 = engine3.resolve_movement("p1", expected_round=1)
+        self.assertEqual(state3.units[("GER", "01")].tile_id, "L1")
+        self.assertEqual(state3.movement_log[0]["status"], "invalid")
+
+    def test_army_land_pinning_splits_and_balances_existing_troops(self):
+        tiles = {
+            "L1": _make_tile("L1", ["L2"]),
+            "L2": _make_tile("L2", ["L1"]),
+        }
+        # Enemy has 4 troops on L1; friendly has unit 01 (5 troops) + unit 02 (2 troops).
+        # Leaving L1 must keep >= 4 friendly troops: unit 02 has 2, so unit 01 must leave 2 and can move 3.
+        units = {
+            ("GER", "01"): Unit("01", "L1", UnitType.ARMY, {"inf": 3, "arm": 2}, False),
+            ("GER", "02"): Unit("02", "L1", UnitType.ARMY, {"inf": 2}, False),
+            ("SOV", "01"): Unit("01", "L1", UnitType.ARMY, {"inf": 4}, False),
+        }
+        orders = {"GER": [{"unit_id": "01", "to_tile_id": "L2"}]}
+        engine = _make_engine(tiles, units, {}, ("GER", "SOV"), orders)
+        state = engine.resolve_movement("p1", expected_round=1)
+
+        self.assertEqual(state.units[("GER", "01")].tile_id, "L2")
+        self.assertEqual(sum(state.units[("GER", "01")].strength.values()), 3)
+        self.assertIn(("GER", "03"), state.units)
+        self.assertEqual(state.units[("GER", "03")].tile_id, "L1")
+        self.assertEqual(sum(state.units[("GER", "03")].strength.values()), 2)
+
+    def test_army_land_to_sea_2_steps_and_sea_to_land_1_step(self):
+        tiles = {
+            "L1": _make_tile("L1", ["S1"]),
+            "S1": _make_tile("S1", ["L1", "S2"], is_sea=True),
+            "S2": _make_tile("S2", ["S1", "L2"], is_sea=True),
+            "L2": _make_tile("L2", ["S2"]),
+        }
+        # Land -> Sea (2 steps): enemy navy of 2 at S1 pins 2 army troops at S1, 3 continue to S2
+        units = {
+            ("GER", "01"): Unit("01", "L1", UnitType.ARMY, {"inf": 5}, False),
+            ("SOV", "01"): Unit("01", "S1", UnitType.NAVY, {"CR": 2}, False),
+        }
+        orders = {"GER": [{"unit_id": "01", "to_tile_id": "S2"}]}
+        engine = _make_engine(tiles, units, {}, ("GER", "SOV"), orders)
+        state = engine.resolve_movement("p1", expected_round=1)
+        self.assertEqual(state.units[("GER", "01")].tile_id, "S2")
+        self.assertEqual(state.units[("GER", "01")].strength, {"inf": 3})
+        self.assertEqual(state.units[("GER", "02")].tile_id, "S1")
+        self.assertEqual(state.units[("GER", "02")].strength, {"inf": 2})
+
+        # Sea -> Land: 2 steps (S1 -> S2 -> L2) is invalid; 1 step (S2 -> L2) is valid
+        units2 = {("GER", "01"): Unit("01", "S1", UnitType.ARMY, {"inf": 3}, False)}
+        engine2 = _make_engine(tiles, units2, {}, ("GER", "SOV"), {"GER": [{"unit_id": "01", "to_tile_id": "L2"}]})
+        state2 = engine2.resolve_movement("p1", expected_round=1)
+        self.assertEqual(state2.units[("GER", "01")].tile_id, "S1")
+        self.assertEqual(state2.movement_log[0]["status"], "invalid")
+
+        units3 = {("GER", "01"): Unit("01", "S2", UnitType.ARMY, {"inf": 3}, False)}
+        engine3 = _make_engine(tiles, units3, {}, ("GER", "SOV"), {"GER": [{"unit_id": "01", "to_tile_id": "L2"}]})
+        state3 = engine3.resolve_movement("p1", expected_round=1)
+        self.assertEqual(state3.units[("GER", "01")].tile_id, "L2")
+
+    def test_navy_2_steps_with_pinning_and_air_force_unpinned(self):
+        tiles = {
+            "S1": _make_tile("S1", ["S2", "L1"], is_sea=True),
+            "S2": _make_tile("S2", ["S1", "S3"], is_sea=True),
+            "S3": _make_tile("S3", ["S2"], is_sea=True),
+            "L1": _make_tile("L1", ["S1"]),
+        }
+        units = {
+            ("GER", "01"): Unit("01", "S1", UnitType.NAVY, {"BB": 2, "SS": 2}, False),
+            ("GER", "02"): Unit("02", "S1", UnitType.AIR_FORCE, {"ftr": 3}, False),
+            ("SOV", "01"): Unit("01", "S2", UnitType.NAVY, {"CR": 2}, False),
+            ("SOV", "02"): Unit("02", "S1", UnitType.NAVY, {"SS": 1}, False),
+        }
+        # Navy 01 leaves 1 at S1 (pinned by SOV 02), then at S2 leaves 2 (pinned by SOV 01), 1 reaches S3
+        # Air Force 02 flies 2 steps S1 -> S2 -> S3 without being pinned
+        orders = {
+            "GER": [
+                {"unit_id": "01", "to_tile_id": "S3"},
+                {"unit_id": "02", "to_tile_id": "S3"},
+            ]
+        }
+        engine = _make_engine(tiles, units, {}, ("GER", "SOV"), orders)
+        state = engine.resolve_movement("p1", expected_round=1)
+
+        self.assertEqual(state.units[("GER", "01")].tile_id, "S3")
+        self.assertEqual(sum(state.units[("GER", "01")].strength.values()), 1)
+        self.assertEqual(state.units[("GER", "03")].tile_id, "S1")
+        self.assertEqual(sum(state.units[("GER", "03")].strength.values()), 1)
+        self.assertEqual(state.units[("GER", "04")].tile_id, "S2")
+        self.assertEqual(sum(state.units[("GER", "04")].strength.values()), 2)
+
+        self.assertEqual(state.units[("GER", "02")].tile_id, "S3")
+        self.assertEqual(state.units[("GER", "02")].strength, {"ftr": 3})
+
+    def test_interactive_execute_and_skip_orders_across_turn_order(self):
+        tiles = {
+            "L1": _make_tile("L1", ["L2"]),
+            "L2": _make_tile("L2", ["L1", "L3"]),
+            "L3": _make_tile("L3", ["L2"]),
+        }
+        units = {
+            ("GER", "01"): Unit("01", "L1", UnitType.ARMY, {"inf": 2}, False),
+            ("GER", "02"): Unit("02", "L1", UnitType.ARMY, {"inf": 2}, False),
+            ("SOV", "01"): Unit("01", "L3", UnitType.ARMY, {"inf": 2}, False),
+        }
+        orders = {
+            "GER": [
+                {"unit_id": "01", "to_tile_id": "L2"},
+                {"unit_id": "02", "to_tile_id": "L3"},  # invalid: 2 steps without rail
+            ],
+            "SOV": [
+                {"unit_id": "01", "to_tile_id": "L2"},  # will be skipped
+            ],
+        }
+        engine = _make_engine(tiles, units, {}, ("GER", "SOV"), orders)
+        engine._state = engine._state.__class__(
+            **{
+                **engine._state.__dict__,
+                "movement_order_states": {"GER": ("pending", "pending"), "SOV": ("pending",)},
+                "movement_turn_index": 0,
+            }
+        )
+
+        # 1. Execute GER order 0 -> valid, moves 01 to L2
+        s1 = engine.execute_movement_order("p1", "GER", 0)
+        self.assertEqual(s1.units[("GER", "01")].tile_id, "L2")
+        self.assertEqual(s1.movement_order_states["GER"], ("moved", "pending"))
+        self.assertEqual(s1.to_snapshot()["active_movement_country"], "GER")
+
+        # 2. Execute GER order 1 -> invalid, crossed out, turn advances to SOV
+        s2 = engine.execute_movement_order("p1", "GER", 1)
+        self.assertEqual(s2.units[("GER", "02")].tile_id, "L1")
+        self.assertEqual(s2.movement_order_states["GER"], ("moved", "invalid"))
+        self.assertEqual(s2.to_snapshot()["active_movement_country"], "SOV")
+
+        # 3. Skip SOV order 0 -> skipped, phase advances to COMBAT
+        s3 = engine.skip_movement_order("p1", "SOV", 0)
+        self.assertEqual(s3.units[("SOV", "01")].tile_id, "L3")
+        self.assertEqual(s3.movement_order_states["SOV"], ("skipped",))
+        self.assertEqual(s3.round_state.phase, Phase.COMBAT)
+
+    def test_fully_pinned_unit_marks_order_invalid(self):
+        tiles = {
+            "L1": _make_tile("L1", ["L2"]),
+            "L2": _make_tile("L2", ["L1"]),
+        }
+        units = {
+            ("GER", "01"): Unit("01", "L1", UnitType.ARMY, {"inf": 2}, False),
+            ("SOV", "01"): Unit("01", "L1", UnitType.ARMY, {"inf": 3}, False),
+        }
+        engine = _make_engine(tiles, units, {}, ("GER", "SOV"), {"GER": [{"unit_id": "01", "to_tile_id": "L2"}]})
+        engine._state = engine._state.__class__(
+            **{
+                **engine._state.__dict__,
+                "movement_order_states": {"GER": ("pending",), "SOV": ()},
+                "movement_turn_index": 0,
+            }
+        )
+        state = engine.execute_movement_order("p1", "GER", 0)
+        self.assertEqual(state.units[("GER", "01")].tile_id, "L1")
+        self.assertEqual(state.movement_order_states["GER"], ("invalid",))
+        self.assertEqual(state.round_state.phase, Phase.COMBAT)
+
+    def test_carrier_aircraft_phase_before_conflict_markers(self):
+        tiles = {
+            "S1": _make_tile("S1", ["L1"], is_sea=True),
+            "L1": _make_tile("L1", ["S1"]),
+        }
+        units = {
+            ("GER", "01"): Unit("01", "S1", UnitType.NAVY, {"CR": 1, "CV": 2}, False),
+            ("SOV", "01"): Unit("01", "L1", UnitType.ARMY, {"inf": 2}, False),
+        }
+        engine = _make_engine(tiles, units, {}, ("GER", "SOV"), {})
+        engine._state = engine._state.__class__(
+            **{
+                **engine._state.__dict__,
+                "round_state": RoundState(OfficerAssignments("p1"), round_number=1, phase=Phase.MOVEMENT),
+            }
+        )
+        # Resolving movement with CV present enters CARRIER_AIRCRAFT before placing conflict markers
+        s1 = engine.resolve_movement("p1", expected_round=1)
+        self.assertEqual(s1.round_state.phase, Phase.CARRIER_AIRCRAFT)
+        self.assertEqual(s1.carrier_pending_fleets, (("GER", "01"),))
+        self.assertFalse(s1.tiles["L1"].in_conflict)
+
+        # Dispatch carrier aircraft to adjacent L1 -> spawns new air_force token, finishes phase, places conflict!
+        s2 = engine.dispatch_carrier_aircraft("p1", "GER", "01", "L1")
+        self.assertEqual(s2.round_state.phase, Phase.COMBAT)
+        self.assertEqual(s2.carrier_pending_fleets, ())
+        self.assertIn(("GER", "02"), s2.units)
+        ca = s2.units[("GER", "02")]
+        self.assertEqual(ca.tile_id, "L1")
+        self.assertEqual(ca.unit_type, UnitType.AIR_FORCE)
+        self.assertEqual(ca.strength, {"ftr": 2})
+        self.assertTrue(ca.is_carrier_air)
+        self.assertTrue(s2.tiles["L1"].in_conflict)
+
+
+if __name__ == "__main__":
+    unittest.main()

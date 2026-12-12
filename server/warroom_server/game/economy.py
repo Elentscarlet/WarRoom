@@ -59,6 +59,11 @@ def _production(tile: Tile, countries: Mapping[str, Country]) -> Resources:
 
     if not depleted:
         return tile.base_production
-    if tile.conflict_production is None:
-        raise ValueError(f"Tile {tile.id} needs configured reduced production.")
-    return tile.conflict_production
+    base = tile.base_production
+    if base.oil > 0:
+        return Resources(base.oil - 1, base.iron, base.osr)
+    if base.iron > 0:
+        return Resources(base.oil, base.iron - 1, base.osr)
+    if base.osr > 0:
+        return Resources(base.oil, base.iron, base.osr - 1)
+    return Resources(0, 0, 0)

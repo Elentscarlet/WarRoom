@@ -1,0 +1,179 @@
+{
+  "version": 1,
+  "id": "war_in_europe",
+  "name": "欧洲战场",
+  "countries": {
+    "GER": {
+      "controlled_tiles": [
+        "G1",
+        "G2",
+        "G3",
+        "G4",
+        "G5",
+        "G6",
+        "G7",
+        "G8",
+        "G9",
+        "G10",
+        "G11",
+        "G12",
+        "G13",
+        "G14",
+        "G15",
+        "G16"
+      ],
+      "initial_stockpile": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "pressure_limit": 6,
+      "max_planning_orders": 9
+    },
+    "ITA": {
+      "controlled_tiles": [
+        "T1",
+        "T2",
+        "T3",
+        "T4",
+        "T5"
+      ],
+      "initial_stockpile": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "pressure_limit": 4,
+      "max_planning_orders": 6
+    },
+    "SOV": {
+      "controlled_tiles": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6",
+        "R7",
+        "R8",
+        "R9",
+        "R10",
+        "R11",
+        "R12",
+        "R13",
+        "R14",
+        "R15",
+        "R16",
+        "R17"
+      ],
+      "initial_stockpile": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "pressure_limit": 6,
+      "max_planning_orders": 9
+    },
+    "UK": {
+      "controlled_tiles": [
+        "B1",
+        "B2",
+        "B3",
+        "B4",
+        "B5",
+        "B6",
+        "B7",
+        "B8",
+        "B9",
+        "B10",
+        "B11",
+        "B12",
+        "B13",
+        "B14",
+        "B15",
+        "B16",
+        "B17",
+        "B20",
+        "B28",
+        "B29",
+        "B30"
+      ],
+      "initial_stockpile": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "pressure_limit": 6,
+      "max_planning_orders": 6
+    },
+    "USA": {
+      "controlled_tiles": [
+        "U1",
+        "U2"
+      ],
+      "initial_stockpile": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "pressure_limit": 5,
+      "max_planning_orders": 6
+    }
+  },
+  "neutral_tiles": [
+    "N1",
+    "N2",
+    "N3",
+    "N4",
+    "N5",
+    "N6",
+    "N7",
+    "N8",
+    "N9",
+    "N10",
+    "N11",
+    "N12",
+    "N13",
+    "N14",
+    "N15",
+    "N16",
+    "N17"
+  ],
+  "impassable_tiles": [
+    "IMP_WS",
+    "IMP_CS",
+    "IMP_ES"
+  ],
+  "sea_tiles": [
+    "A-1",
+    "A-10",
+    "A-11",
+    "A-12",
+    "A-13",
+    "A-14",
+    "A-15",
+    "A-16",
+    "A-17",
+    "A-18",
+    "A-19",
+    "A-2",
+    "A-3",
+    "A-4",
+    "A-5",
+    "A-6",
+    "A-7",
+    "A-8",
+    "A-9",
+    "I-1",
+    "I-2",
+    "I-3",
+    "I-4",
+    "I-6",
+    "M-1",
+    "M-2",
+    "M-3",
+    "M-4",
+    "M-5",
+    "M-6"
+  ]
+}

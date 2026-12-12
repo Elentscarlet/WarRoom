@@ -1,0 +1,293 @@
+{
+  "version": 1,
+  "ports": [
+    {
+      "land_tile": "J1",
+      "sea_tile": "P-1",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "J2",
+      "sea_tile": "P-1",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "J3",
+      "sea_tile": "P-0",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "J4",
+      "sea_tile": "P-0",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "J5",
+      "sea_tile": "P-0",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "J14",
+      "sea_tile": "P-14",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "J6",
+      "sea_tile": "P-15",
+      "resources": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "J12",
+      "sea_tile": "P-15",
+      "resources": {
+        "oil": 1,
+        "iron": 0,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "J9",
+      "sea_tile": "P-15",
+      "resources": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "J11",
+      "sea_tile": "P-16",
+      "resources": {
+        "oil": 1,
+        "iron": 0,
+        "osr": 0
+      }
+    },
+    {
+      "land_tile": "J10",
+      "sea_tile": "P-16",
+      "resources": {
+        "oil": 1,
+        "iron": 0,
+        "osr": 0
+      }
+    },
+    {
+      "land_tile": "B24",
+      "sea_tile": "P-18",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "U4",
+      "sea_tile": "P-4",
+      "resources": {
+        "oil": 1,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "B28",
+      "sea_tile": "P-4",
+      "resources": {
+        "oil": 1,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "U3",
+      "sea_tile": "P-5",
+      "resources": {
+        "oil": 1,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "U2",
+      "sea_tile": "A-11",
+      "resources": {
+        "oil": 1,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "U1",
+      "sea_tile": "A-10",
+      "resources": {
+        "oil": 1,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "B29",
+      "sea_tile": "A-2",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 0
+      }
+    },
+    {
+      "land_tile": "B1",
+      "sea_tile": "A-7",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "G3",
+      "sea_tile": "A-15",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "G11",
+      "sea_tile": "A-15",
+      "resources": {
+        "oil": 1,
+        "iron": 0,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "G12",
+      "sea_tile": "M-2",
+      "resources": {
+        "oil": 1,
+        "iron": 0,
+        "osr": 0
+      }
+    },
+    {
+      "land_tile": "G13",
+      "sea_tile": "M-2",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 0
+      }
+    },
+    {
+      "land_tile": "T5",
+      "sea_tile": "M-2",
+      "resources": {
+        "oil": 1,
+        "iron": 1,
+        "osr": 0
+      }
+    },
+    {
+      "land_tile": "B5",
+      "sea_tile": "M-3",
+      "resources": {
+        "oil": 1,
+        "iron": 0,
+        "osr": 0
+      }
+    },
+    {
+      "land_tile": "T2",
+      "sea_tile": "M-3",
+      "resources": {
+        "oil": 1,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "B16",
+      "sea_tile": "I-1",
+      "resources": {
+        "oil": 1,
+        "iron": 0,
+        "osr": 0
+      }
+    },
+    {
+      "land_tile": "B17",
+      "sea_tile": "I-1",
+      "resources": {
+        "oil": 1,
+        "iron": 0,
+        "osr": 0
+      }
+    },
+    {
+      "land_tile": "B18",
+      "sea_tile": "I-1",
+      "resources": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "G1",
+      "sea_tile": "A-5",
+      "resources": {
+        "oil": 1,
+        "iron": 1,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "G9",
+      "sea_tile": "A-5",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 0
+      }
+    },
+    {
+      "land_tile": "R16",
+      "sea_tile": "P-1",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 0
+      }
+    }
+  ]
+}

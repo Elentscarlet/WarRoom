@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "neutrals": {
+    "N1":  {"name": "Mexico",          "garrison": {"inf": 3, "art": 1},           "trade_resource": "iron", "pro_allied": true},
+    "N2":  {"name": "Central America", "garrison": {},                             "trade_resource": null,   "pro_allied": true},
+    "N3":  {"name": "West Indies",     "garrison": {},                             "trade_resource": null,   "pro_allied": true},
+    "N4":  {"name": "Colombia",        "garrison": {"inf": 4},                     "trade_resource": "osr",  "pro_allied": false},
+    "N5":  {"name": "Venezuela",       "garrison": {"inf": 4},                     "trade_resource": "oil",  "pro_allied": false},
+    "N6":  {"name": "Brazil",          "garrison": {"inf": 4, "art": 2, "ftr": 1}, "trade_resource": "iron", "pro_allied": true},
+    "N7":  {"name": "Greenland",       "garrison": {},                             "trade_resource": null,   "pro_allied": true},
+    "N8":  {"name": "Iceland",         "garrison": {},                             "trade_resource": null,   "pro_allied": true},
+    "N9":  {"name": "Ireland",     "garrison": {"inf": 3},                       "trade_resource": null,   "pro_allied": false},
+    "N10": {"name": "Sweden",      "garrison": {"inf": 4, "art": 1, "ftr": 1},   "trade_resource": "iron", "pro_allied": false},
+    "N11": {"name": "Spain",       "garrison": {"inf": 6, "art": 2, "ftr": 1},   "trade_resource": "osr",  "pro_allied": false},
+    "N12": {"name": "Portugal",    "garrison": {"inf": 4},                       "trade_resource": null,   "pro_allied": false},
+    "N13": {"name": "Switzerland", "garrison": {"inf": 3},                       "trade_resource": null,   "pro_allied": false},
+    "N14": {"name": "Turkey",      "garrison": {"inf": 6, "art": 2, "ftr": 1},   "trade_resource": null,   "pro_allied": false},
+    "N15": {"name": "Arabia",      "garrison": {"inf": 3},                       "trade_resource": "oil",  "pro_allied": false},
+    "N16": {"name": "Angola",      "garrison": {"inf": 3},                       "trade_resource": null,   "pro_allied": false},
+    "N17": {"name": "Mozambique",  "garrison": {"inf": 3},                       "trade_resource": null,   "pro_allied": false},
+    "N18": {"name": "Afghanistan", "garrison": {"inf": 4},                       "trade_resource": null,   "pro_allied": false},
+    "N19": {"name": "Mongolia",    "garrison": {"inf": 3},                       "trade_resource": null,   "pro_allied": false}
+  }
+}

@@ -3,6 +3,8 @@ extends Node
 ## WebSocket client for communicating with the local/host Python Warroom server.
 
 signal state_received(state: Dictionary)
+signal lobby_received(lobby: Dictionary)
+signal left_room()
 signal request_failed(message: String)
 
 const DEFAULT_HOST := "127.0.0.1"
@@ -12,6 +14,10 @@ const RETRY_INTERVAL := 0.2
 const ATTEMPT_TIMEOUT := 1.0
 const CONNECT_TIMEOUT := 8.0
 
+var target_host := DEFAULT_HOST
+var target_port := DEFAULT_PORT
+var spawn_bind_host := DEFAULT_HOST
+var auto_spawn_server := true
 var _peer := WebSocketPeer.new()
 var _pending_messages: Array[Dictionary] = []
 var _connecting := false
@@ -28,6 +34,115 @@ func start_solo_match(country_id: String, scenario_id: String = "eastern_front")
 		"scenario_id": scenario_id,
 		"country_id": country_id,
 	})
+
+
+func configure_remote(host: String, port: int, spawn_local: bool, bind_host: String = "") -> void:
+	target_host = host if not host.strip_edges().is_empty() else DEFAULT_HOST
+	target_port = port if port > 0 else DEFAULT_PORT
+	auto_spawn_server = spawn_local
+	spawn_bind_host = bind_host if not bind_host.strip_edges().is_empty() else target_host
+
+
+func create_room(player_name: String, scenario_id: String = "eastern_front", player_id: String = "") -> void:
+	var msg := {
+		"type": "create_room",
+		"player_name": player_name,
+		"scenario_id": scenario_id,
+	}
+	if not player_id.is_empty():
+		msg["player_id"] = player_id
+	_send_or_queue(msg)
+
+
+func join_room(room_id: String, player_name: String, player_id: String = "") -> void:
+	var msg := {
+		"type": "join_room",
+		"room_id": room_id,
+		"player_name": player_name,
+	}
+	if not player_id.is_empty():
+		msg["player_id"] = player_id
+	_send_or_queue(msg)
+
+
+func leave_room() -> void:
+	_send_or_queue({"type": "leave_room"})
+
+
+func set_room_scenario(scenario_id: String) -> void:
+	_send_or_queue({"type": "set_room_scenario", "scenario_id": scenario_id})
+
+
+func select_room_country(country_id: String, claim: bool = true) -> void:
+	_send_or_queue({
+		"type": "select_room_country",
+		"country_id": country_id,
+		"claim": claim,
+	})
+
+
+func start_room_match() -> void:
+	_send_or_queue({"type": "start_room_match"})
+
+
+func get_state() -> void:
+	_send_or_queue({"type": "get_state"})
+
+
+func combat_open_session(tile_id: String) -> void:
+	_send_or_queue({"type": "combat_open_session", "tile_id": tile_id})
+
+
+func combat_set_stance(country_id: String, tile_id: String, updates: Array) -> void:
+	_send_or_queue({
+		"type": "combat_set_stance",
+		"country_id": country_id,
+		"tile_id": tile_id,
+		"updates": updates,
+	})
+
+
+func combat_confirm(country_id: String, tile_id: String, confirmed: bool = true) -> void:
+	_send_or_queue({
+		"type": "combat_confirm",
+		"country_id": country_id,
+		"tile_id": tile_id,
+		"confirmed": confirmed,
+	})
+
+
+func combat_roll_or_advance(tile_id: String) -> void:
+	_send_or_queue({"type": "combat_roll_or_advance", "tile_id": tile_id})
+
+
+func combat_assign_hit(
+	country_id: String, tile_id: String, color: String, troop: String, stance: String
+) -> void:
+	_send_or_queue({
+		"type": "combat_assign_hit",
+		"country_id": country_id,
+		"tile_id": tile_id,
+		"color": color,
+		"troop": troop,
+		"stance": stance,
+	})
+
+
+func combat_repair_unit(
+	country_id: String, tile_id: String, troop: String, stance: String, resource: String
+) -> void:
+	_send_or_queue({
+		"type": "combat_repair_unit",
+		"country_id": country_id,
+		"tile_id": tile_id,
+		"troop": troop,
+		"stance": stance,
+		"resource": resource,
+	})
+
+
+func combat_finalize(tile_id: String) -> void:
+	_send_or_queue({"type": "combat_finalize", "tile_id": tile_id})
 
 
 func settle_economy(expected_round: int) -> void:
@@ -61,6 +176,255 @@ func pick_turn_order_slot(country_id: String, slot_index: int) -> void:
 	})
 
 
+func execute_movement_order(country_id: String, order_index: int) -> void:
+	_send_or_queue({
+		"type": "execute_movement_order",
+		"country_id": country_id,
+		"order_index": order_index,
+	})
+
+
+func skip_movement_order(country_id: String, order_index: int) -> void:
+	_send_or_queue({
+		"type": "skip_movement_order",
+		"country_id": country_id,
+		"order_index": order_index,
+	})
+
+
+func dispatch_carrier_aircraft(country_id: String, fleet_unit_id: String, to_tile_id: String) -> void:
+	_send_or_queue({
+		"type": "dispatch_carrier_aircraft",
+		"country_id": country_id,
+		"fleet_unit_id": fleet_unit_id,
+		"to_tile_id": to_tile_id,
+	})
+
+
+func finish_carrier_phase(country_id: String = "") -> void:
+	_send_or_queue({
+		"type": "finish_carrier_phase",
+		"country_id": country_id,
+	})
+
+
+func deduct_country_resources(country_id: String, deltas: Dictionary) -> void:
+	_send_or_queue({
+		"type": "deduct_country_resources",
+		"country_id": country_id,
+		"deltas": deltas,
+	})
+
+
+func destroy_tile_infrastructure(tile_id: String) -> void:
+	_send_or_queue({
+		"type": "destroy_tile_infrastructure",
+		"tile_id": tile_id,
+	})
+
+
+func destroy_pending_deployment(country_id: String, tile_id: String, troop: String = "") -> void:
+	_send_or_queue({
+		"type": "destroy_pending_deployment",
+		"country_id": country_id,
+		"tile_id": tile_id,
+		"troop": troop,
+	})
+
+
+func resolve_tile_battle(tile_id: String, surviving_units: Array) -> void:
+	_send_or_queue({
+		"type": "resolve_tile_battle",
+		"tile_id": tile_id,
+		"surviving_units": surviving_units,
+	})
+
+
+func finish_combat_phase(country_id: String = "") -> void:
+	_send_or_queue({
+		"type": "finish_combat_phase",
+		"country_id": country_id,
+	})
+
+
+func append_battle_report(report: Dictionary) -> void:
+	_send_or_queue({
+		"type": "append_battle_report",
+		"report": report,
+	})
+
+
+func execute_sea_raid(sea_tile_id: String) -> void:
+	_send_or_queue({
+		"type": "execute_sea_raid",
+		"sea_tile_id": sea_tile_id,
+	})
+
+
+func land_air_unit(country_id: String, unit_id: String, to_tile_id: String) -> void:
+	_send_or_queue({
+		"type": "land_air_unit",
+		"country_id": country_id,
+		"unit_id": unit_id,
+		"to_tile_id": to_tile_id,
+	})
+
+
+func merge_units(country_id: String, source_unit_id: String, target_unit_id: String) -> void:
+	_send_or_queue({
+		"type": "merge_units",
+		"country_id": country_id,
+		"source_unit_id": source_unit_id,
+		"target_unit_id": target_unit_id,
+	})
+
+
+func split_unit(country_id: String, source_unit_id: String, split_strength: Dictionary) -> void:
+	_send_or_queue({
+		"type": "split_unit",
+		"country_id": country_id,
+		"source_unit_id": source_unit_id,
+		"split_strength": split_strength,
+	})
+
+
+func finish_refit_phase(country_id: String = "") -> void:
+	_send_or_queue({
+		"type": "finish_refit_phase",
+		"country_id": country_id,
+	})
+
+
+func resolve_morale(country_id: String = "") -> void:
+	_send_or_queue({
+		"type": "resolve_morale",
+		"country_id": country_id,
+	})
+
+
+func spend_medal_reduce_stress(country_id: String, count: int = 1) -> void:
+	_send_or_queue({
+		"type": "spend_medal_reduce_stress",
+		"country_id": country_id,
+		"count": count,
+	})
+
+
+func spend_medals_reduce_status(country_id: String) -> void:
+	_send_or_queue({
+		"type": "spend_medals_reduce_status",
+		"country_id": country_id,
+	})
+
+
+func finish_morale_penalties(country_id: String = "") -> void:
+	_send_or_queue({
+		"type": "finish_morale_penalties",
+		"country_id": country_id,
+	})
+
+
+func discard_morale_resources(country_id: String, payment: Dictionary) -> void:
+	_send_or_queue({
+		"type": "discard_morale_resources",
+		"country_id": country_id,
+		"payment": payment,
+	})
+
+
+func desert_morale_troop(country_id: String, unit_id: String, troop: String, count: int = 1) -> void:
+	_send_or_queue({
+		"type": "desert_morale_troop",
+		"country_id": country_id,
+		"unit_id": unit_id,
+		"troop": troop,
+		"count": count,
+	})
+
+
+func submit_production(
+	country_id: String, units: Dictionary, relief_count: int, relief_payment: Dictionary
+) -> void:
+	_send_or_queue({
+		"type": "submit_production",
+		"country_id": country_id,
+		"units": units,
+		"relief_count": relief_count,
+		"relief_payment": relief_payment,
+	})
+
+
+func cancel_production(country_id: String) -> void:
+	_send_or_queue({
+		"type": "cancel_production",
+		"country_id": country_id,
+	})
+
+
+func execute_trade(country_id: String, neutral_tile_id: String, give_resource: String) -> void:
+	_send_or_queue({
+		"type": "execute_trade",
+		"country_id": country_id,
+		"neutral_tile_id": neutral_tile_id,
+		"give_resource": give_resource,
+	})
+
+
+func break_soviet_japanese_pact(country_id: String) -> void:
+	_send_or_queue({
+		"type": "break_soviet_japanese_pact",
+		"country_id": country_id,
+	})
+
+
+func assign_production_unit(country_id: String, tile_id: String, troop: String, count: int = 1) -> void:
+	_send_or_queue({
+		"type": "assign_production_unit",
+		"country_id": country_id,
+		"tile_id": tile_id,
+		"troop": troop,
+		"count": count,
+	})
+
+
+func unassign_production_unit(country_id: String, tile_id: String, troop: String, count: int = 1) -> void:
+	_send_or_queue({
+		"type": "unassign_production_unit",
+		"country_id": country_id,
+		"tile_id": tile_id,
+		"troop": troop,
+		"count": count,
+	})
+
+
+func finish_production_assignment(country_id: String = "") -> void:
+	_send_or_queue({
+		"type": "finish_production_assignment",
+		"country_id": country_id,
+	})
+
+
+func deploy_create_unit(country_id: String, tile_id: String, deploy_strength: Dictionary) -> void:
+	_send_or_queue({
+		"type": "deploy_create_unit",
+		"country_id": country_id,
+		"tile_id": tile_id,
+		"deploy_strength": deploy_strength,
+	})
+
+
+func deploy_add_to_unit(
+	country_id: String, tile_id: String, target_unit_id: String, deploy_strength: Dictionary
+) -> void:
+	_send_or_queue({
+		"type": "deploy_add_to_unit",
+		"country_id": country_id,
+		"tile_id": tile_id,
+		"target_unit_id": target_unit_id,
+		"deploy_strength": deploy_strength,
+	})
+
+
 func _send_or_queue(payload: Dictionary) -> void:
 	_pending_messages.append(payload)
 	if _peer.get_ready_state() == WebSocketPeer.STATE_OPEN:
@@ -73,7 +437,7 @@ func _start_connecting() -> void:
 	_connecting = true
 	_connect_elapsed = 0.0
 	_attempt_elapsed = 0.0
-	if not _spawned_server:
+	if auto_spawn_server and not _spawned_server:
 		_spawn_local_server()
 		if not _connecting:
 			return
@@ -86,7 +450,7 @@ func _start_connecting() -> void:
 func _connect_once() -> void:
 	_peer = WebSocketPeer.new()
 	_attempt_elapsed = 0.0
-	var url := "ws://%s:%d" % [DEFAULT_HOST, DEFAULT_PORT]
+	var url := "ws://%s:%d" % [target_host, target_port]
 	var err := _peer.connect_to_url(url)
 	if err != OK:
 		_schedule_retry()
@@ -96,12 +460,50 @@ func _spawn_local_server() -> void:
 	_spawned_server = true
 	var root_dir := ProjectSettings.globalize_path("res://").path_join("..").simplify_path()
 	var script_path := root_dir.path_join("server/warroom_server/__main__.py")
-	_server_pid = OS.create_process(
-		"python", [script_path, "--host", DEFAULT_HOST, "--port", str(DEFAULT_PORT)]
-	)
-	if _server_pid <= 0:
-		_connecting = false
-		request_failed.emit("启动本地 Python 结算服务失败")
+	var bind_host := spawn_bind_host
+	var server_args := [script_path, "--host", bind_host, "--port", str(target_port)]
+
+	for candidate: Array in _python_candidates(root_dir):
+		var executable: String = candidate[0]
+		var prefix_args: Array = candidate[1]
+		var args := PackedStringArray()
+		for arg in prefix_args:
+			args.append(str(arg))
+		for arg in server_args:
+			args.append(str(arg))
+		_server_pid = OS.create_process(executable, args)
+		if _server_pid > 0:
+			return
+
+	_connecting = false
+	request_failed.emit("启动本地 Python 结算服务失败")
+
+
+func _python_candidates(root_dir: String) -> Array[Array]:
+	var candidates: Array[Array] = []
+	var env_python := OS.get_environment("WARROOM_PYTHON").strip_edges()
+	if not env_python.is_empty() and FileAccess.file_exists(env_python):
+		candidates.append([env_python, []])
+
+	var local_paths := [
+		root_dir.path_join("server/.venv/Scripts/python.exe"),
+		root_dir.path_join("server/.venv/bin/python"),
+		root_dir.path_join(".venv/Scripts/python.exe"),
+		root_dir.path_join(".venv/bin/python"),
+	]
+	var local_app_data := OS.get_environment("LOCALAPPDATA").strip_edges()
+	if not local_app_data.is_empty():
+		local_paths.append(local_app_data.path_join("Python/bin/python.exe"))
+
+	for path: String in local_paths:
+		if FileAccess.file_exists(path):
+			candidates.append([path, []])
+
+	if OS.get_name() == "Windows":
+		candidates.append(["py", ["-3"]])
+	candidates.append(["python3", []])
+	candidates.append(["python", []])
+	return candidates
 
 
 func _schedule_retry() -> void:
@@ -161,6 +563,10 @@ func _drain_packets() -> void:
 		var msg_type := str(parsed.get("type", ""))
 		if msg_type == "state_snapshot" and parsed.get("state") is Dictionary:
 			state_received.emit(parsed["state"])
+		elif msg_type == "lobby_state" and parsed.get("lobby") is Dictionary:
+			lobby_received.emit(parsed["lobby"])
+		elif msg_type == "left_room":
+			left_room.emit()
 		elif msg_type == "error":
 			request_failed.emit(str(parsed.get("message", "结算请求失败")))
 

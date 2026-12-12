@@ -1,7 +1,9 @@
 from dataclasses import dataclass, field
 
-from .models import Country, Resources, Tile, Unit
-from .phases import RoundState
+from .models import Country, Resources, Tile, Unit, UnitType
+from .movement import ALLIED_COUNTRIES, AXIS_COUNTRIES, are_enemies
+from .phases import Phase, RoundState
+from .refit import valid_air_landing_tiles
 
 
 def _resources_to_dict(resources: Resources) -> dict[str, int]:
@@ -24,21 +26,169 @@ class MatchState:
     planning_orders: dict[str, list[dict]] = field(default_factory=dict)
     turn_order_picker_queue: tuple[str, ...] = ()
     turn_order: tuple[str | None, ...] = ()
+    railways: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    movement_log: tuple[dict, ...] = ()
+    movement_order_states: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    movement_turn_index: int = 0
+    carrier_pending_fleets: tuple[tuple[str, str], ...] = ()
+    round_casualties: dict[str, dict[str, int]] = field(default_factory=dict)
+    round_lost_tile_vp: dict[str, int] = field(default_factory=dict)
+    morale_resolving_penalties: bool = False
+    pending_resource_discard: dict[str, int] = field(default_factory=dict)
+    pending_desertions: dict[str, int] = field(default_factory=dict)
+    raided_sea_tiles: tuple[str, ...] = ()
+    completed_sea_raids: tuple[dict, ...] = ()
+    round_traded_countries: tuple[str, ...] = ()
+    phase_confirmations: tuple[str, ...] = ()
+    battle_reports: tuple[dict, ...] = ()
+    production_orders: dict[str, dict] = field(default_factory=dict)
+    production_assigning: bool = False
+    production_pool: dict[str, dict[str, int]] = field(default_factory=dict)
+    pending_deployments: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
+    pact_active: bool = False
+    pact_broken_by: str | None = None
+    pact_broken_round: int | None = None
+    round_extra_stress: dict[str, int] = field(default_factory=dict)
+    round_neutral_defense_units: tuple[tuple[str, str], ...] = ()
+    game_winner: str | None = None
+    game_over_reason: str = ""
+    combat_sessions: dict[str, dict] = field(default_factory=dict)
 
-    def to_snapshot(self) -> dict:
+    def to_snapshot(self, viewer_player_id: str | None = None) -> dict:
+        owned_cids = (
+            {cid for cid, c in self.countries.items() if c.player_id == viewer_player_id}
+            if viewer_player_id is not None
+            else set(self.countries.keys())
+        )
+        hide_planning = (
+            viewer_player_id is not None
+            and self.round_state.phase == Phase.PLANNING
+            and not self.turn_order_picker_queue
+        )
+        hide_production = (
+            viewer_player_id is not None
+            and self.round_state.phase == Phase.PRODUCTION
+            and not self.production_assigning
+        )
+        human_players = {
+            c.player_id for c in self.countries.values() if not c.player_id.startswith("ai_")
+        }
         return {
             "version": self.version,
             "scenario_id": self.scenario_id,
+            "is_multiplayer": len(human_players) > 1,
             "round_number": self.round_state.round_number,
             "phase": self.round_state.phase.name,
             "phase_index": int(self.round_state.phase),
             "player_count": len(self.countries),
             "confirmed_countries": list(self.planning_bids.keys()),
-            "planning_bids": dict(self.planning_bids),
+            "planning_bids": {
+                cid: bid
+                for cid, bid in self.planning_bids.items()
+                if not hide_planning or cid in owned_cids
+            },
             "turn_order": list(self.turn_order),
             "pending_turn_order_country": (
                 self.turn_order_picker_queue[0] if self.turn_order_picker_queue else None
             ),
+            "planning_orders": {
+                cid: (list(orders) if (not hide_planning or cid in owned_cids) else [])
+                for cid, orders in self.planning_orders.items()
+            },
+            "movement_order_states": {
+                cid: list(states) for cid, states in self.movement_order_states.items()
+            },
+            "active_movement_country": (
+                self.turn_order[self.movement_turn_index]
+                if self.round_state.phase.name == "MOVEMENT"
+                and 0 <= self.movement_turn_index < len(self.turn_order)
+                else None
+            ),
+            "carrier_pending_fleets": [
+                {"country_id": cid, "unit_id": uid}
+                for cid, uid in self.carrier_pending_fleets
+            ],
+            "refit_pending_air": (
+                [
+                    {
+                        "country_id": cid,
+                        "unit_id": uid,
+                        "tile_id": u.tile_id,
+                        "valid_tiles": valid_air_landing_tiles(
+                            u, cid, self.countries, self.tiles, self.units
+                        ),
+                    }
+                    for (cid, uid), u in self.units.items()
+                    if u.unit_type.value == "air_force"
+                    and not u.is_carrier_air
+                    and u.used
+                    and sum(u.strength.values()) > 0
+                ]
+                if self.round_state.phase.name == "REFIT_DEPLOY"
+                else []
+            ),
+            "conflict_tiles": [tid for tid, tile in self.tiles.items() if tile.in_conflict],
+            "conflict_flipped_tiles": [
+                tid for tid, tile in self.tiles.items() if tile.in_conflict and tile.conflict_flipped
+            ],
+            "round_casualties": {
+                cid: dict(c_map) for cid, c_map in self.round_casualties.items()
+            },
+            "round_lost_tile_vp": dict(self.round_lost_tile_vp),
+            "morale_resolving_penalties": self.morale_resolving_penalties,
+            "pending_resource_discard": dict(self.pending_resource_discard),
+            "pending_desertions": dict(self.pending_desertions),
+            "pending_sea_raids": self._compute_pending_sea_raids(viewer_player_id),
+            "completed_sea_raids": self._filter_raids_for_viewer(
+                self.completed_sea_raids, viewer_player_id
+            ),
+            "round_traded_countries": list(self.round_traded_countries),
+            "available_trades": self._compute_available_trades(),
+            "phase_confirmations": list(self.phase_confirmations),
+            "battle_reports": list(self.battle_reports),
+            "production_orders": {
+                cid: (dict(ord_d) if (not hide_production or cid in owned_cids) else {})
+                for cid, ord_d in self.production_orders.items()
+            },
+            "combat_sessions": {
+                tid: dict(cs) for tid, cs in self.combat_sessions.items()
+            },
+            "production_assigning": self.production_assigning,
+            "production_pool": {
+                cid: dict(p_d) for cid, p_d in self.production_pool.items()
+            },
+            "pending_deployments": {
+                cid: {tid: dict(u_d) for tid, u_d in t_map.items()}
+                for cid, t_map in self.pending_deployments.items()
+            },
+            "tile_production_limits": {
+                tid: tile.production_unit_limit
+                for tid, tile in self.tiles.items()
+                if tile.can_produce_units
+            },
+            "disabled_port_tiles": [
+                tid for tid, tile in self.tiles.items() if tile.ports and not tile.port_usable
+            ],
+            "disabled_railway_tiles": [
+                tid for tid, tile in self.tiles.items() if not tile.is_sea and not tile.railway_usable
+            ],
+            "pact_active": self.pact_active,
+            "pact_broken_by": self.pact_broken_by,
+            "game_winner": self.game_winner,
+            "game_over_reason": self.game_over_reason,
+            "movement_log": list(self.movement_log),
+            "units": {
+                f"{country_id}:{unit_id}": {
+                    "country_id": country_id,
+                    "id": unit.id,
+                    "tile_id": unit.tile_id,
+                    "unit_type": unit.unit_type.value,
+                    "strength": dict(unit.strength),
+                    "used": unit.used,
+                    "is_carrier_air": unit.is_carrier_air,
+                }
+                for (country_id, unit_id), unit in self.units.items()
+            },
             "countries": {
                 country_id: {
                     "player_id": country.player_id,
@@ -48,9 +198,143 @@ class MatchState:
                     "tile_ids": list(country.tile_ids),
                     "unit_ids": list(country.unit_ids),
                     "pressure_limit": country.pressure_limit,
+                    "stress": country.stress,
+                    "medals": country.medals,
+                    "max_planning_orders": country.max_planning_orders,
                     "can_gain_oil": country.can_gain_oil,
                     "is_collapsed": country.is_collapsed,
                 }
                 for country_id, country in self.countries.items()
             },
         }
+
+    def _filter_raids_for_viewer(
+        self, raids: tuple[dict, ...] | list[dict], viewer_player_id: str | None = None
+    ) -> list[dict]:
+        if viewer_player_id is None:
+            return [dict(r) for r in raids]
+        owned = {cid for cid, c in self.countries.items() if c.player_id == viewer_player_id}
+        filtered: list[dict] = []
+        for raid in raids:
+            is_att = bool(owned & set(raid.get("raider_countries", ())))
+            is_def = bool(owned & set(raid.get("target_countries", ())))
+            if not is_att and not is_def:
+                continue
+            item = dict(raid)
+            item["viewer_role"] = "both" if (is_att and is_def) else ("attacker" if is_att else "defender")
+            filtered.append(item)
+        return filtered
+
+    def _compute_pending_sea_raids(self, viewer_player_id: str | None = None) -> list[dict]:
+        all_raids = compute_pending_sea_raids(
+            self.round_state.phase,
+            self.countries,
+            self.tiles,
+            self.units,
+            self.raided_sea_tiles,
+            pact_active=self.pact_active,
+        )
+        return self._filter_raids_for_viewer(all_raids, viewer_player_id)
+
+    def _compute_available_trades(self) -> dict[str, list[dict]]:
+        if self.round_state.phase != Phase.PRODUCTION or self.production_assigning:
+            return {}
+        from .production import TRADE_BLOCK_SIZES, can_trade_with_neutral
+
+        out: dict[str, list[dict]] = {}
+        for cid in self.countries:
+            options: list[dict] = []
+            for tid, tile in self.tiles.items():
+                if can_trade_with_neutral(
+                    cid, tile, self.countries, self.tiles, self.units, self.round_traded_countries
+                ):
+                    recv_res = str(tile.trade_resource)
+                    options.append({
+                        "tile_id": tid,
+                        "trade_resource": recv_res,
+                        "receive_amount": TRADE_BLOCK_SIZES[recv_res],
+                    })
+            out[cid] = options
+        return out
+
+
+def compute_pending_sea_raids(
+    phase: Phase,
+    countries: dict[str, Country],
+    tiles: dict[str, Tile],
+    units: dict[tuple[str, str], Unit],
+    raided_sea_tiles: tuple[str, ...],
+    *,
+    pact_active: bool = False,
+) -> list[dict]:
+    if phase != Phase.COMBAT:
+        return []
+    owner_by_tile: dict[str, str] = {}
+    for cid, c in countries.items():
+        for tid in c.tile_ids:
+            owner_by_tile[tid] = cid
+
+    raids: list[dict] = []
+    raided_set = set(raided_sea_tiles)
+    for sea_tid, sea_tile in tiles.items():
+        if not sea_tile.is_sea or sea_tile.in_conflict or sea_tid in raided_set:
+            continue
+        present_cids: set[str] = set()
+        dice_count = 0
+        for (uc, _), u in units.items():
+            if u.tile_id != sea_tid:
+                continue
+            if u.unit_type not in (UnitType.AIR_FORCE, UnitType.NAVY):
+                continue
+            cnt = sum(u.strength.values())
+            if cnt > 0:
+                present_cids.add(uc)
+                dice_count += cnt
+        if not present_cids or dice_count <= 0:
+            continue
+        c_list = list(present_cids)
+        if any(are_enemies(c_list[i], c_list[j], pact_active=pact_active) for i in range(len(c_list)) for j in range(i + 1, len(c_list))):
+            continue
+
+        raider_cid = c_list[0]
+        raider_side = "axis" if raider_cid in AXIS_COUNTRIES else "allies"
+        raider_alliance = AXIS_COUNTRIES if raider_cid in AXIS_COUNTRIES else ALLIED_COUNTRIES
+        raider_countries = sorted(cid for cid in countries if cid in raider_alliance)
+        targets: list[dict] = []
+
+        # Enemy ports connected to this sea tile
+        for l_tid, l_tile in tiles.items():
+            if l_tile.is_sea or not l_tile.ports or not l_tile.port_usable:
+                continue
+            l_owner = owner_by_tile.get(l_tid)
+            if l_owner is None or not are_enemies(raider_cid, l_owner, pact_active=pact_active):
+                continue
+            for p in l_tile.ports:
+                if p.sea_tile == sea_tid:
+                    targets.append({
+                        "kind": "port",
+                        "owner": l_owner,
+                        "label": f"{l_tid}港口",
+                        "resources": _resources_to_dict(p.production),
+                    })
+
+        # Enemy convoy fleets in this sea tile
+        for conv in sea_tile.convoys:
+            if are_enemies(raider_cid, conv.country_id, pact_active=pact_active):
+                targets.append({
+                    "kind": "convoy",
+                    "owner": conv.country_id,
+                    "label": f"{conv.country_id}护航舰队",
+                    "resources": _resources_to_dict(conv.resources),
+                })
+
+        if targets:
+            raids.append({
+                "sea_tile_id": sea_tid,
+                "raiding_side": raider_side,
+                "raider_countries": raider_countries,
+                "target_countries": sorted({str(t["owner"]) for t in targets}),
+                "dice_count": dice_count,
+                "targets": targets,
+            })
+    return raids

@@ -1,0 +1,937 @@
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+
+from .models import Country, Tile, Unit, UnitType
+from .phases import Phase, RoundState
+
+AXIS_COUNTRIES = frozenset({"GER", "ITA", "JPN"})
+ALLIED_COUNTRIES = frozenset({"SOV", "UK", "USA", "CHN"})
+
+_PIN_PRIORITY = {
+    UnitType.ARMY: ("inf", "art", "arm"),
+    UnitType.NAVY: ("SS", "CR", "BB", "CV"),
+}
+
+
+@dataclass(frozen=True)
+class MovementResult:
+    round_state: RoundState
+    countries: dict[str, Country]
+    units: dict[tuple[str, str], Unit]
+    tiles: dict[str, Tile]
+    movement_log: tuple[dict, ...]
+
+
+def update_conflict_markers(
+    tiles: Mapping[str, Tile],
+    units: Mapping[tuple[str, str], Unit],
+    countries: Mapping[str, Country] | None = None,
+    *,
+    pact_active: bool = False,
+) -> dict[str, Tile]:
+    """Mark tiles that contain units from opposing warring sides as in_conflict,
+    or sea tiles where bombers can raid enemy ports/convoys."""
+    countries_by_tile: dict[str, set[str]] = {}
+    bombers_by_sea: dict[str, set[str]] = {}
+    for (country_id, _), unit in units.items():
+        if _unit_total_strength(unit) > 0:
+            countries_by_tile.setdefault(unit.tile_id, set()).add(country_id)
+            t_obj = tiles.get(unit.tile_id)
+            if t_obj is not None and t_obj.is_sea and int(unit.strength.get("bmr", 0)) > 0:
+                bombers_by_sea.setdefault(unit.tile_id, set()).add(country_id)
+
+    owner_by_tile: dict[str, str] = {}
+    if countries is not None:
+        for cid, c in countries.items():
+            for ltid in c.tile_ids:
+                owner_by_tile[ltid] = cid
+
+    updated_tiles: dict[str, Tile] = {}
+    for tid, tile in tiles.items():
+        present = list(countries_by_tile.get(tid, ()))
+        has_conflict = any(
+            are_enemies(present[i], present[j], pact_active=pact_active)
+            for i in range(len(present))
+            for j in range(i + 1, len(present))
+        )
+        if not has_conflict and not tile.is_sea and not tile.is_impassable and countries is not None:
+            l_owner = owner_by_tile.get(tid)
+            if l_owner is not None:
+                has_enemy_army = any(
+                    u.tile_id == tid
+                    and u.unit_type == UnitType.ARMY
+                    and _unit_total_strength(u) > 0
+                    and are_enemies(uc, l_owner, pact_active=pact_active)
+                    for (uc, _), u in units.items()
+                )
+                if has_enemy_army:
+                    has_conflict = True
+        if not has_conflict and tile.is_sea and tid in bombers_by_sea:
+            raiders = bombers_by_sea[tid]
+            has_enemy_convoy = any(
+                are_enemies(rc, conv.country_id, pact_active=pact_active)
+                for rc in raiders
+                for conv in tile.convoys
+            )
+            has_enemy_port = False
+            if countries is not None and not has_enemy_convoy:
+                for l_tid, l_tile in tiles.items():
+                    if l_tile.is_sea or not l_tile.ports or not l_tile.port_usable:
+                        continue
+                    l_owner = owner_by_tile.get(l_tid)
+                    if l_owner is None:
+                        continue
+                    if any(are_enemies(rc, l_owner, pact_active=pact_active) for rc in raiders) and any(p.sea_tile == tid for p in l_tile.ports):
+                        has_enemy_port = True
+                        break
+            if has_enemy_convoy or has_enemy_port:
+                has_conflict = True
+
+        updated_tiles[tid] = replace(
+            tile,
+            in_conflict=has_conflict,
+            conflict_flipped=(tile.conflict_flipped if has_conflict else False),
+        )
+    return updated_tiles
+
+
+def are_enemies(country_a: str, country_b: str, *, pact_active: bool = False) -> bool:
+    if country_a == country_b:
+        return False
+    if pact_active and {country_a, country_b} == {"SOV", "JPN"}:
+        return False
+    if country_a in AXIS_COUNTRIES and country_b in AXIS_COUNTRIES:
+        return False
+    if country_a in ALLIED_COUNTRIES and country_b in ALLIED_COUNTRIES:
+        return False
+    return True
+
+
+_NARROW_PASSAGE_REQUIREMENTS: dict[frozenset[str], tuple[str, ...]] = {
+    frozenset({"A-12", "P-7"}): ("N2",),
+    frozenset({"M-3", "M-5"}): ("B5",),
+    frozenset({"A-5", "A-6"}): ("G2", "G10"),
+    frozenset({"A-15", "M-1"}): ("B3",),
+    frozenset({"I-9", "P-15"}): ("J9",),
+    frozenset({"M-3", "M-4"}): ("N14",),
+}
+
+
+def _tile_owner(tile_id: str, countries: Mapping[str, Country]) -> str | None:
+    for cid, c in countries.items():
+        if tile_id in c.tile_ids:
+            return cid
+    return None
+
+
+def can_cross_sea_passage(
+    from_id: str,
+    to_id: str,
+    country_id: str,
+    countries: Mapping[str, Country],
+    tiles: Mapping[str, Tile],
+    scenario_id: str = "",
+) -> bool:
+    pair = frozenset({from_id, to_id})
+    req_tiles = _NARROW_PASSAGE_REQUIREMENTS.get(pair)
+    if req_tiles is None:
+        return True
+    if pair == frozenset({"A-5", "A-6"}) and scenario_id == "eastern_front":
+        return country_id == "GER"
+    for req_tid in req_tiles:
+        owner = _tile_owner(req_tid, countries)
+        if owner is not None:
+            if are_enemies(country_id, owner):
+                return False
+        else:
+            req_tile = tiles.get(req_tid)
+            if req_tile is not None and req_tile.pro_allied and country_id in ALLIED_COUNTRIES:
+                continue
+            return False
+    return True
+
+
+def _pact_blocks_tile(
+    country_id: str,
+    start_owner: str | None,
+    target_tile: Tile,
+    countries: Mapping[str, Country],
+    pact_active: bool,
+) -> bool:
+    if not pact_active or target_tile.is_sea:
+        return False
+    target_owner = _tile_owner(target_tile.id, countries)
+    if target_owner is None:
+        return False
+    if country_id == "SOV" and target_owner == "JPN":
+        return True
+    if country_id == "JPN" and target_owner == "SOV":
+        return True
+    if country_id in ALLIED_COUNTRIES and start_owner == "SOV" and target_owner == "JPN":
+        return True
+    if country_id in AXIS_COUNTRIES and start_owner == "JPN" and target_owner == "SOV":
+        return True
+    return False
+
+
+def _unit_total_strength(unit: Unit) -> int:
+    return sum(unit.strength.values())
+
+
+def _has_enemy_units_on_tile(
+    tile_id: str,
+    country_id: str,
+    units: Mapping[tuple[str, str], Unit],
+    *,
+    pact_active: bool = False,
+) -> bool:
+    return any(
+        u.tile_id == tile_id
+        and are_enemies(country_id, uc, pact_active=pact_active)
+        and _unit_total_strength(u) > 0
+        for (uc, _), u in units.items()
+    )
+
+
+def is_railway_tile_usable(
+    tile_id: str,
+    country_id: str,
+    tiles: Mapping[str, Tile],
+    units: Mapping[tuple[str, str], Unit],
+) -> bool:
+    tile = tiles.get(tile_id)
+    if tile is None or tile.is_sea or not tile.railway_usable:
+        return False
+    return not _has_enemy_units_on_tile(tile_id, country_id, units)
+
+
+def find_usable_railway_path(
+    start_tile_id: str,
+    goal_tile_id: str,
+    country_id: str,
+    countries: Mapping[str, Country],
+    tiles: Mapping[str, Tile],
+    units: Mapping[tuple[str, str], Unit],
+    railways: Mapping[str, tuple[str, ...]],
+) -> list[str] | None:
+    if start_tile_id == goal_tile_id:
+        return None
+    country = countries.get(country_id)
+    if country is None or goal_tile_id not in country.tile_ids:
+        return None
+    if not is_railway_tile_usable(start_tile_id, country_id, tiles, units):
+        return None
+    if not is_railway_tile_usable(goal_tile_id, country_id, tiles, units):
+        return None
+
+    queue: deque[list[str]] = deque([[start_tile_id]])
+    visited = {start_tile_id}
+    while queue:
+        path = queue.popleft()
+        curr = path[-1]
+        for nxt in railways.get(curr, ()):
+            if nxt in visited:
+                continue
+            if not is_railway_tile_usable(nxt, country_id, tiles, units):
+                continue
+            new_path = path + [nxt]
+            if nxt == goal_tile_id:
+                return new_path
+            visited.add(nxt)
+            queue.append(new_path)
+    return None
+
+
+def _required_pinned_troops(
+    unit: Unit,
+    country_id: str,
+    tile: Tile,
+    units: Mapping[tuple[str, str], Unit],
+    *,
+    pact_active: bool = False,
+) -> int:
+    if unit.unit_type == UnitType.AIR_FORCE:
+        return 0
+
+    unit_troops = _unit_total_strength(unit)
+    if unit_troops <= 0:
+        return 0
+
+    enemy_count = 0
+    friendly_count = 0
+    for (uc, _), other in units.items():
+        if other.tile_id != tile.id:
+            continue
+        other_troops = _unit_total_strength(other)
+        if other_troops <= 0:
+            continue
+
+        if unit.unit_type == UnitType.ARMY and not tile.is_sea:
+            if other.unit_type != UnitType.ARMY:
+                continue
+        elif unit.unit_type == UnitType.ARMY and tile.is_sea:
+            if are_enemies(country_id, uc, pact_active=pact_active):
+                if other.unit_type != UnitType.NAVY:
+                    continue
+            elif other.unit_type not in (UnitType.ARMY, UnitType.NAVY):
+                continue
+        else:
+            # Navy on sea: pinned by enemy non-air forces (navies / embarked armies)
+            if other.unit_type == UnitType.AIR_FORCE:
+                continue
+
+        if are_enemies(country_id, uc, pact_active=pact_active):
+            enemy_count += other_troops
+        else:
+            friendly_count += other_troops
+
+    other_friendly = friendly_count - unit_troops
+    must_leave = max(0, enemy_count - other_friendly)
+    return min(unit_troops, must_leave)
+
+
+def _next_unit_id(country: Country) -> str:
+    used_ids = set(country.unit_ids)
+    for num in range(1, 100):
+        candidate = f"{num:02d}"
+        if candidate not in used_ids:
+            return candidate
+    raise ValueError(f"No available 2-digit unit IDs for {country.player_id}.")
+
+
+def _choose_leave_strength(
+    unit: Unit, must_leave: int, requested: Mapping[str, int] | None
+) -> dict[str, int]:
+    if requested is not None:
+        if (
+            isinstance(requested, Mapping)
+            and sum(int(v) for v in requested.values()) == must_leave
+            and all(
+                type(v) is int and 0 <= v <= unit.strength.get(k, 0)
+                for k, v in requested.items()
+            )
+        ):
+            return {k: v for k, v in requested.items() if v > 0}
+
+    remaining = must_leave
+    leave: dict[str, int] = {}
+    order = list(_PIN_PRIORITY.get(unit.unit_type, ())) + [
+        k for k in unit.strength if k not in _PIN_PRIORITY.get(unit.unit_type, ())
+    ]
+    for troop in order:
+        if remaining <= 0:
+            break
+        avail = unit.strength.get(troop, 0)
+        if avail <= 0:
+            continue
+        take = min(avail, remaining)
+        leave[troop] = take
+        remaining -= take
+    return leave
+
+
+def _find_step_path(
+    start_id: str,
+    goal_id: str,
+    max_steps: int,
+    tiles: Mapping[str, Tile],
+    allowed_step: callable,
+    explicit_path: list[str] | None,
+) -> list[str] | None:
+    if explicit_path is not None:
+        if (
+            len(explicit_path) < 2
+            or len(explicit_path) - 1 > max_steps
+            or explicit_path[0] != start_id
+            or explicit_path[-1] != goal_id
+        ):
+            return None
+        for idx in range(len(explicit_path) - 1):
+            u, v = explicit_path[idx], explicit_path[idx + 1]
+            if u not in tiles or v not in tiles or v not in tiles[u].neighbor_ids:
+                return None
+            if not allowed_step(idx + 1, tiles[u], tiles[v]):
+                return None
+        return list(explicit_path)
+
+    queue: deque[list[str]] = deque([[start_id]])
+    while queue:
+        path = queue.popleft()
+        steps_used = len(path) - 1
+        if steps_used >= max_steps:
+            continue
+        curr = path[-1]
+        for nxt in tiles[curr].neighbor_ids:
+            if nxt not in tiles or nxt in path:
+                continue
+            if not allowed_step(steps_used + 1, tiles[curr], tiles[nxt]):
+                continue
+            new_path = path + [nxt]
+            if nxt == goal_id:
+                return new_path
+            queue.append(new_path)
+    return None
+
+
+def _execute_step_by_step(
+    unit_key: tuple[str, str],
+    path: list[str],
+    countries: dict[str, Country],
+    tiles: Mapping[str, Tile],
+    units: dict[tuple[str, str], Unit],
+    leave_strength_req: Mapping[str, int] | None,
+    *,
+    pact_active: bool = False,
+) -> tuple[str, list[dict]]:
+    country_id, unit_id = unit_key
+    splits: list[dict] = []
+
+    for idx in range(len(path) - 1):
+        unit = units[unit_key]
+        curr_tile = tiles[unit.tile_id]
+        next_id = path[idx + 1]
+
+        must_leave = _required_pinned_troops(
+            unit, country_id, curr_tile, units, pact_active=pact_active
+        )
+        total = _unit_total_strength(unit)
+        if must_leave >= total:
+            return "pinned_stopped", splits
+
+        if must_leave > 0:
+            leave = _choose_leave_strength(
+                unit, must_leave, leave_strength_req if idx == 0 else None
+            )
+            new_id = _next_unit_id(countries[country_id])
+            left_unit = Unit(
+                id=new_id,
+                tile_id=unit.tile_id,
+                unit_type=unit.unit_type,
+                strength=leave,
+                used=True,
+            )
+            units[(country_id, new_id)] = left_unit
+            country = countries[country_id]
+            countries[country_id] = replace(country, unit_ids=[*country.unit_ids, new_id])
+
+            rem_strength = {
+                k: v - leave.get(k, 0) for k, v in unit.strength.items() if v - leave.get(k, 0) > 0
+            }
+            units[unit_key] = replace(unit, strength=rem_strength)
+            splits.append({
+                "tile_id": unit.tile_id,
+                "new_unit_id": new_id,
+                "left_strength": leave,
+            })
+
+        units[unit_key] = replace(units[unit_key], tile_id=next_id)
+
+    units[unit_key] = replace(units[unit_key], used=True)
+    return "moved", splits
+
+
+def _execute_single_order(
+    country_id: str,
+    order: Mapping,
+    updated_countries: dict[str, Country],
+    tiles: Mapping[str, Tile],
+    updated_units: dict[tuple[str, str], Unit],
+    railways: Mapping[str, tuple[str, ...]],
+    *,
+    pact_active: bool = False,
+    scenario_id: str = "",
+) -> dict:
+    unit_id = str(order.get("unit_id", ""))
+    to_tile_id = str(order.get("to_tile_id", ""))
+    from_tile_id = order.get("from_tile_id")
+    explicit_path = order.get("path")
+    leave_req = order.get("leave_strength")
+    unit_key = (country_id, unit_id)
+
+    unit = updated_units.get(unit_key)
+    if unit is None or unit.used or to_tile_id not in tiles or to_tile_id == unit.tile_id:
+        return {"country_id": country_id, "unit_id": unit_id, "to_tile_id": to_tile_id, "status": "invalid"}
+    if from_tile_id is not None and str(from_tile_id) != unit.tile_id:
+        return {"country_id": country_id, "unit_id": unit_id, "to_tile_id": to_tile_id, "status": "invalid"}
+
+    start_tile = tiles[unit.tile_id]
+    dest_tile = tiles[to_tile_id]
+    if dest_tile.is_impassable:
+        return {"country_id": country_id, "unit_id": unit_id, "to_tile_id": to_tile_id, "status": "invalid"}
+    if country_id == "CHN" and unit.unit_type == UnitType.ARMY and dest_tile.is_sea:
+        return {"country_id": country_id, "unit_id": unit_id, "to_tile_id": to_tile_id, "status": "invalid"}
+
+    start_owner = _tile_owner(start_tile.id, updated_countries)
+    if _pact_blocks_tile(country_id, start_owner, dest_tile, updated_countries, pact_active):
+        return {"country_id": country_id, "unit_id": unit_id, "to_tile_id": to_tile_id, "status": "invalid"}
+
+    path: list[str] | None = None
+    mode = "step"
+
+    if unit.unit_type == UnitType.AIR_FORCE:
+        path = _find_step_path(
+            unit.tile_id,
+            to_tile_id,
+            2,
+            tiles,
+            lambda _s, _u, v: not _pact_blocks_tile(
+                country_id, start_owner, v, updated_countries, pact_active
+            ),
+            explicit_path,
+        )
+    elif unit.unit_type == UnitType.NAVY:
+        if start_tile.is_sea and dest_tile.is_sea:
+            path = _find_step_path(
+                unit.tile_id,
+                to_tile_id,
+                2,
+                tiles,
+                lambda _s, u, v: (
+                    v.is_sea
+                    and can_cross_sea_passage(
+                        u.id, v.id, country_id, updated_countries, tiles, scenario_id
+                    )
+                ),
+                explicit_path,
+            )
+    else:
+        if not start_tile.is_sea and not dest_tile.is_sea:
+            if to_tile_id in start_tile.neighbor_ids:
+                path = [unit.tile_id, to_tile_id]
+            else:
+                path = find_usable_railway_path(
+                    unit.tile_id, to_tile_id, country_id, updated_countries, tiles, updated_units, railways
+                )
+                mode = "rail"
+        elif not start_tile.is_sea and dest_tile.is_sea:
+            if country_id != "CHN":
+                path = _find_step_path(
+                    unit.tile_id,
+                    to_tile_id,
+                    2,
+                    tiles,
+                    lambda _s, u, v: (
+                        v.is_sea
+                        and can_cross_sea_passage(
+                            u.id, v.id, country_id, updated_countries, tiles, scenario_id
+                        )
+                    ),
+                    explicit_path,
+                )
+        elif start_tile.is_sea and not dest_tile.is_sea:
+            if to_tile_id in start_tile.neighbor_ids:
+                path = [unit.tile_id, to_tile_id]
+        else:
+            if country_id != "CHN":
+                path = _find_step_path(
+                    unit.tile_id,
+                    to_tile_id,
+                    2,
+                    tiles,
+                    lambda _s, u, v: (
+                        v.is_sea
+                        and can_cross_sea_passage(
+                            u.id, v.id, country_id, updated_countries, tiles, scenario_id
+                        )
+                    ),
+                    explicit_path,
+                )
+
+    if path is None:
+        return {"country_id": country_id, "unit_id": unit_id, "to_tile_id": to_tile_id, "status": "invalid"}
+
+    if mode == "rail":
+        updated_units[unit_key] = replace(unit, tile_id=to_tile_id, used=True)
+        return {
+            "country_id": country_id,
+            "unit_id": unit_id,
+            "from_tile_id": start_tile.id,
+            "to_tile_id": to_tile_id,
+            "mode": "rail",
+            "path": path,
+            "status": "moved",
+            "splits": [],
+        }
+
+    status, splits = _execute_step_by_step(
+        unit_key,
+        path,
+        updated_countries,
+        tiles,
+        updated_units,
+        leave_req,
+        pact_active=pact_active,
+    )
+    return {
+        "country_id": country_id,
+        "unit_id": unit_id,
+        "from_tile_id": start_tile.id,
+        "to_tile_id": updated_units[unit_key].tile_id,
+        "mode": "step",
+        "path": path,
+        "status": status,
+        "splits": splits,
+    }
+
+
+def resolve_movement(
+    round_state: RoundState,
+    countries: Mapping[str, Country],
+    tiles: Mapping[str, Tile],
+    units: Mapping[tuple[str, str], Unit],
+    railways: Mapping[str, tuple[str, ...]],
+    turn_order: tuple[str | None, ...],
+    planning_orders: Mapping[str, list[dict]],
+    player_id: str,
+    *,
+    expected_round: int,
+    pact_active: bool = False,
+    scenario_id: str = "",
+) -> MovementResult:
+    """Execute Phase 3 movement in turn-order sequence, then advance to COMBAT."""
+    next_round_state = round_state.advance(
+        player_id, expected_round=expected_round, expected_phase=Phase.MOVEMENT
+    )
+
+    updated_countries = {cid: replace(c, unit_ids=list(c.unit_ids)) for cid, c in countries.items()}
+    updated_units = {
+        k: replace(u, strength=dict(u.strength), used=False) for k, u in units.items()
+    }
+    log: list[dict] = []
+
+    for country_id in turn_order:
+        if country_id is None or country_id not in updated_countries:
+            continue
+        for order in planning_orders.get(country_id, []):
+            log.append(
+                _execute_single_order(
+                    country_id,
+                    order,
+                    updated_countries,
+                    tiles,
+                    updated_units,
+                    railways,
+                    pact_active=pact_active,
+                    scenario_id=scenario_id,
+                )
+            )
+
+    updated_tiles = (
+        dict(tiles)
+        if pending_carrier_fleets(updated_units)
+        else update_conflict_markers(tiles, updated_units, updated_countries, pact_active=pact_active)
+    )
+    if not pending_carrier_fleets(updated_units):
+        next_round_state = next_round_state.advance(
+            player_id,
+            expected_round=next_round_state.round_number,
+            expected_phase=Phase.CARRIER_AIRCRAFT,
+        )
+    return MovementResult(next_round_state, updated_countries, updated_units, updated_tiles, tuple(log))
+
+
+def pending_carrier_fleets(
+    units: Mapping[tuple[str, str], Unit],
+) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        sorted(
+            key
+            for key, unit in units.items()
+            if unit.unit_type == UnitType.NAVY and unit.strength.get("CV", 0) > 0
+        )
+    )
+
+
+def dispatch_carrier_aircraft(
+    round_state: RoundState,
+    countries: Mapping[str, Country],
+    tiles: Mapping[str, Tile],
+    units: Mapping[tuple[str, str], Unit],
+    pending_fleets: tuple[tuple[str, str], ...],
+    country_id: str,
+    fleet_unit_id: str,
+    to_tile_id: str,
+    player_id: str,
+    *,
+    pact_active: bool = False,
+) -> tuple[RoundState, dict[str, Country], dict[str, Tile], dict[tuple[str, str], Unit], tuple[tuple[str, str], ...]]:
+    if round_state.phase != Phase.CARRIER_AIRCRAFT:
+        raise ValueError("Carrier aircraft can only be dispatched during the CARRIER_AIRCRAFT phase.")
+    fleet_key = (country_id, fleet_unit_id)
+    if fleet_key not in pending_fleets:
+        raise ValueError(f"Fleet {country_id}/{fleet_unit_id} has no available carrier aircraft.")
+    fleet = units.get(fleet_key)
+    if fleet is None or fleet.tile_id not in tiles:
+        raise ValueError("Carrier fleet not found.")
+    if to_tile_id not in tiles:
+        raise ValueError(f"Unknown destination tile {to_tile_id!r}.")
+    if to_tile_id != fleet.tile_id and to_tile_id not in tiles[fleet.tile_id].neighbor_ids:
+        raise ValueError("Carrier aircraft can only be dispatched to the fleet's tile or an adjacent tile.")
+
+    cv_count = fleet.strength.get("CV", 0)
+    if cv_count <= 0:
+        raise ValueError("Fleet contains no CV.")
+
+    updated_countries = {cid: replace(c, unit_ids=list(c.unit_ids)) for cid, c in countries.items()}
+    updated_units = {k: replace(u, strength=dict(u.strength)) for k, u in units.items()}
+
+    new_id = _next_unit_id(updated_countries[country_id])
+    carrier_air = Unit(
+        id=new_id,
+        tile_id=to_tile_id,
+        unit_type=UnitType.AIR_FORCE,
+        strength={"ftr": cv_count},
+        used=True,
+        is_carrier_air=True,
+    )
+    updated_units[(country_id, new_id)] = carrier_air
+    country = updated_countries[country_id]
+    updated_countries[country_id] = replace(country, unit_ids=[*country.unit_ids, new_id])
+
+    remaining = tuple(k for k in pending_fleets if k != fleet_key)
+    next_round_state = round_state
+    next_tiles = dict(tiles)
+    if not remaining:
+        next_round_state = round_state.advance(
+            player_id,
+            expected_round=round_state.round_number,
+            expected_phase=Phase.CARRIER_AIRCRAFT,
+        )
+        next_tiles = update_conflict_markers(tiles, updated_units, updated_countries, pact_active=pact_active)
+
+    return next_round_state, updated_countries, next_tiles, updated_units, remaining
+
+
+def finish_carrier_phase(
+    round_state: RoundState,
+    tiles: Mapping[str, Tile],
+    units: Mapping[tuple[str, str], Unit],
+    player_id: str,
+    countries: Mapping[str, Country] | None = None,
+    *,
+    pact_active: bool = False,
+) -> tuple[RoundState, dict[str, Tile]]:
+    if round_state.phase != Phase.CARRIER_AIRCRAFT:
+        raise ValueError("Not in the CARRIER_AIRCRAFT phase.")
+    next_round_state = round_state.advance(
+        player_id,
+        expected_round=round_state.round_number,
+        expected_phase=Phase.CARRIER_AIRCRAFT,
+    )
+    next_tiles = update_conflict_markers(tiles, units, countries, pact_active=pact_active)
+    return next_round_state, next_tiles
+
+
+def next_active_movement_index(
+    turn_order: tuple[str | None, ...],
+    order_states: Mapping[str, tuple[str, ...]],
+    start_index: int = 0,
+) -> int:
+    idx = max(0, start_index)
+    while idx < len(turn_order):
+        cid = turn_order[idx]
+        if cid is not None and "pending" in order_states.get(cid, ()):
+            return idx
+        idx += 1
+    return len(turn_order)
+
+
+def execute_movement_order(
+    round_state: RoundState,
+    countries: Mapping[str, Country],
+    tiles: Mapping[str, Tile],
+    units: Mapping[tuple[str, str], Unit],
+    railways: Mapping[str, tuple[str, ...]],
+    turn_order: tuple[str | None, ...],
+    planning_orders: Mapping[str, list[dict]],
+    order_states: Mapping[str, tuple[str, ...]],
+    turn_index: int,
+    country_id: str,
+    order_index: int,
+    player_id: str,
+    *,
+    pact_active: bool = False,
+    scenario_id: str = "",
+) -> tuple[RoundState, dict[str, Country], dict[tuple[str, str], Unit], dict[str, tuple[str, ...]], int, dict]:
+    if round_state.phase != Phase.MOVEMENT:
+        raise ValueError("Movement orders can only be executed during the MOVEMENT phase.")
+    if not (0 <= turn_index < len(turn_order)) or turn_order[turn_index] != country_id:
+        raise ValueError(f"It is not {country_id}'s turn to execute movement.")
+    states = list(order_states.get(country_id, ()))
+    orders = planning_orders.get(country_id, [])
+    if not (0 <= order_index < len(orders)) or order_index >= len(states):
+        raise ValueError("Movement order index out of range.")
+    if states[order_index] != "pending":
+        raise ValueError("Movement order has already been resolved.")
+
+    updated_countries = {cid: replace(c, unit_ids=list(c.unit_ids)) for cid, c in countries.items()}
+    updated_units = {k: replace(u, strength=dict(u.strength)) for k, u in units.items()}
+    entry = _execute_single_order(
+        country_id,
+        orders[order_index],
+        updated_countries,
+        tiles,
+        updated_units,
+        railways,
+        pact_active=pact_active,
+        scenario_id=scenario_id,
+    )
+    entry["order_index"] = order_index
+    actually_moved = entry["status"] == "moved" or (
+        entry["status"] == "pinned_stopped" and entry.get("to_tile_id") != entry.get("from_tile_id")
+    )
+    states[order_index] = "moved" if actually_moved else "invalid"
+
+    new_order_states = dict(order_states)
+    new_order_states[country_id] = tuple(states)
+    next_index = next_active_movement_index(turn_order, new_order_states, turn_index)
+    next_round_state = round_state
+    if next_index >= len(turn_order):
+        next_round_state = round_state.advance(
+            player_id, expected_round=round_state.round_number, expected_phase=Phase.MOVEMENT
+        )
+    return next_round_state, updated_countries, updated_units, new_order_states, next_index, entry
+
+
+def skip_movement_order(
+    round_state: RoundState,
+    turn_order: tuple[str | None, ...],
+    order_states: Mapping[str, tuple[str, ...]],
+    turn_index: int,
+    country_id: str,
+    order_index: int,
+    player_id: str,
+) -> tuple[RoundState, dict[str, tuple[str, ...]], int, dict]:
+    if round_state.phase != Phase.MOVEMENT:
+        raise ValueError("Movement orders can only be skipped during the MOVEMENT phase.")
+    if not (0 <= turn_index < len(turn_order)) or turn_order[turn_index] != country_id:
+        raise ValueError(f"It is not {country_id}'s turn to execute movement.")
+    states = list(order_states.get(country_id, ()))
+    if not (0 <= order_index < len(states)):
+        raise ValueError("Movement order index out of range.")
+    if states[order_index] != "pending":
+        raise ValueError("Movement order has already been resolved.")
+
+    states[order_index] = "skipped"
+    new_order_states = dict(order_states)
+    new_order_states[country_id] = tuple(states)
+    next_index = next_active_movement_index(turn_order, new_order_states, turn_index)
+    next_round_state = round_state
+    if next_index >= len(turn_order):
+        next_round_state = round_state.advance(
+            player_id, expected_round=round_state.round_number, expected_phase=Phase.MOVEMENT
+        )
+    entry = {
+        "country_id": country_id,
+        "order_index": order_index,
+        "status": "skipped",
+    }
+    return next_round_state, new_order_states, next_index, entry
+
+
+def _nearest_opposing_country(
+    start_tile_id: str,
+    invader_id: str,
+    countries: Mapping[str, Country],
+    tiles: Mapping[str, Tile],
+    units: Mapping[tuple[str, str], Unit],
+    turn_order: tuple[str | None, ...],
+) -> str | None:
+    opposing = [
+        cid for cid in turn_order if cid is not None and cid in countries and are_enemies(invader_id, cid)
+    ]
+    for cid in countries:
+        if cid not in opposing and are_enemies(invader_id, cid):
+            opposing.append(cid)
+    if not opposing:
+        return None
+    rank = {cid: idx for idx, cid in enumerate(opposing)}
+    army_tiles: dict[str, list[str]] = {}
+    for (uc, _), u in units.items():
+        if uc in rank and u.unit_type == UnitType.ARMY and _unit_total_strength(u) > 0:
+            army_tiles.setdefault(u.tile_id, []).append(uc)
+
+    visited = {start_tile_id}
+    queue: deque[tuple[str, int]] = deque([(start_tile_id, 0)])
+    best_dist: int | None = None
+    candidates: list[str] = []
+    while queue:
+        curr, dist = queue.popleft()
+        if best_dist is not None and dist > best_dist:
+            break
+        for uc in army_tiles.get(curr, ()):
+            best_dist = dist
+            candidates.append(uc)
+        for nxt in tiles[curr].neighbor_ids:
+            if nxt in tiles and nxt not in visited and not tiles[nxt].is_impassable:
+                visited.add(nxt)
+                queue.append((nxt, dist + 1))
+    if candidates:
+        return min(candidates, key=lambda c: rank.get(c, 999))
+    return opposing[0]
+
+
+def activate_neutral_if_invaded(
+    tile_id: str,
+    invader_id: str,
+    mover_type: UnitType,
+    countries: dict[str, Country],
+    tiles: dict[str, Tile],
+    units: dict[tuple[str, str], Unit],
+    turn_order: tuple[str | None, ...],
+) -> tuple[bool, list[tuple[str, str]]]:
+    if mover_type == UnitType.AIR_FORCE:
+        return False, []
+    tile = tiles.get(tile_id)
+    if tile is None or tile.is_sea or tile.is_impassable or tile.neutral_invaded:
+        return False, []
+    if _tile_owner(tile_id, countries) is not None:
+        return False, []
+    if tile.pro_allied and invader_id in ALLIED_COUNTRIES:
+        return False, []
+
+    defender_cid = _nearest_opposing_country(
+        tile_id, invader_id, countries, tiles, units, turn_order
+    )
+    if defender_cid is None:
+        return False, []
+
+    tiles[tile_id] = replace(tile, neutral_invaded=True)
+    def_country = countries[defender_cid]
+    new_tile_ids = list(def_country.tile_ids)
+    if tile_id not in new_tile_ids:
+        new_tile_ids.append(tile_id)
+
+    spawned_keys: list[tuple[str, str]] = []
+    new_unit_ids = list(def_country.unit_ids)
+    countries[defender_cid] = replace(def_country, tile_ids=new_tile_ids, unit_ids=new_unit_ids)
+
+    land_garrison = {
+        k: int(v)
+        for k, v in tile.neutral_garrison.items()
+        if k in ("inf", "art", "arm") and int(v) > 0
+    }
+    air_garrison = {
+        k: int(v)
+        for k, v in tile.neutral_garrison.items()
+        if k in ("ftr", "bmr") and int(v) > 0
+    }
+    if land_garrison:
+        uid = _next_unit_id(countries[defender_cid])
+        units[(defender_cid, uid)] = Unit(
+            id=uid, tile_id=tile_id, unit_type=UnitType.ARMY, strength=land_garrison, used=False
+        )
+        new_unit_ids.append(uid)
+        countries[defender_cid] = replace(countries[defender_cid], unit_ids=list(new_unit_ids))
+        spawned_keys.append((defender_cid, uid))
+    if air_garrison:
+        uid = _next_unit_id(countries[defender_cid])
+        units[(defender_cid, uid)] = Unit(
+            id=uid, tile_id=tile_id, unit_type=UnitType.AIR_FORCE, strength=air_garrison, used=False
+        )
+        new_unit_ids.append(uid)
+        countries[defender_cid] = replace(countries[defender_cid], unit_ids=list(new_unit_ids))
+        spawned_keys.append((defender_cid, uid))
+
+    return True, spawned_keys

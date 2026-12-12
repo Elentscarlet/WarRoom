@@ -1,0 +1,1130 @@
+{
+  "version": 1,
+  "units": {
+    "GER": [
+      {
+        "id": "11",
+        "tile_id": "G1",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "14",
+        "tile_id": "G4",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2
+        }
+      },
+      {
+        "id": "15",
+        "tile_id": "G5",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2
+        }
+      },
+      {
+        "id": "16",
+        "tile_id": "G6",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2
+        }
+      },
+      {
+        "id": "48",
+        "tile_id": "G1",
+        "unit_type": "army",
+        "strength": {
+          "inf": 3,
+          "art": 2,
+          "arm": 2
+        }
+      },
+      {
+        "id": "56",
+        "tile_id": "G4",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "33",
+        "tile_id": "G5",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "61",
+        "tile_id": "G6",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 2,
+          "arm": 2
+        }
+      },
+      {
+        "id": "22",
+        "tile_id": "G8",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 2,
+          "arm": 1
+        }
+      },
+      {
+        "id": "37",
+        "tile_id": "G7",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "40",
+        "tile_id": "G9",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "01",
+        "tile_id": "A-5",
+        "unit_type": "navy",
+        "strength": {
+          "CR": 2,
+          "SS": 1,
+          "CV": 1
+        }
+      },
+      {
+        "id": "38",
+        "tile_id": "G2",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "72",
+        "tile_id": "G3",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 3,
+          "arm": 2
+        }
+      },
+      {
+        "id": "55",
+        "tile_id": "G10",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 3,
+          "arm": 1
+        }
+      },
+      {
+        "id": "59",
+        "tile_id": "G13",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "49",
+        "tile_id": "T5",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "13",
+        "tile_id": "G3",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "12",
+        "tile_id": "G10",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "17",
+        "tile_id": "T5",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2
+        }
+      },
+      {
+        "id": "3",
+        "tile_id": "A-13",
+        "unit_type": "navy",
+        "strength": {
+          "SS": 1
+        }
+      },
+      {
+        "id": "5",
+        "tile_id": "A-15",
+        "unit_type": "navy",
+        "strength": {
+          "SS": 3
+        }
+      }
+    ],
+    "SOV": [
+      {
+        "id": "15",
+        "tile_id": "R5",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2
+        }
+      },
+      {
+        "id": "11",
+        "tile_id": "R1",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "13",
+        "tile_id": "R3",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2
+        }
+      },
+      {
+        "id": "29",
+        "tile_id": "R4",
+        "unit_type": "army",
+        "strength": {
+          "inf": 4,
+          "art": 2
+        }
+      },
+      {
+        "id": "67",
+        "tile_id": "R3",
+        "unit_type": "army",
+        "strength": {
+          "inf": 3,
+          "art": 1
+        }
+      },
+      {
+        "id": "23",
+        "tile_id": "R5",
+        "unit_type": "army",
+        "strength": {
+          "inf": 4,
+          "art": 1,
+          "arm": 2
+        }
+      },
+      {
+        "id": "21",
+        "tile_id": "R7",
+        "unit_type": "army",
+        "strength": {
+          "inf": 3,
+          "arm": 2
+        }
+      },
+      {
+        "id": "57",
+        "tile_id": "R6",
+        "unit_type": "army",
+        "strength": {
+          "inf": 4,
+          "art": 1
+        }
+      },
+      {
+        "id": "26",
+        "tile_id": "R1",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 2,
+          "arm": 2
+        }
+      },
+      {
+        "id": "66",
+        "tile_id": "R2",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1
+        }
+      },
+      {
+        "id": "34",
+        "tile_id": "R14",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "58",
+        "tile_id": "R16",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1
+        }
+      },
+      {
+        "id": "01",
+        "tile_id": "A-4",
+        "unit_type": "navy",
+        "strength": {
+          "CR": 1,
+          "SS": 1,
+          "CV": 1
+        }
+      }
+    ],
+    "ITA": [
+      {
+        "id": "114",
+        "tile_id": "T1",
+        "unit_type": "army",
+        "strength": {
+          "inf": 3,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "115",
+        "tile_id": "T2",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "112",
+        "tile_id": "T4",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1
+        }
+      },
+      {
+        "id": "113",
+        "tile_id": "T5",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1
+        }
+      },
+      {
+        "id": "11",
+        "tile_id": "T1",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 1,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "12",
+        "tile_id": "T2",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2
+        }
+      },
+      {
+        "id": "1",
+        "tile_id": "M-2",
+        "unit_type": "navy",
+        "strength": {
+          "CV": 1,
+          "CR": 1,
+          "SS": 1
+        }
+      }
+    ],
+    "JPN": [
+      {
+        "id": "44",
+        "tile_id": "J1",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 2,
+          "arm": 2
+        }
+      },
+      {
+        "id": "62",
+        "tile_id": "J2",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1
+        }
+      },
+      {
+        "id": "65",
+        "tile_id": "J3",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "24",
+        "tile_id": "J4",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "81",
+        "tile_id": "J5",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "46",
+        "tile_id": "J6",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "95",
+        "tile_id": "J7",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "30",
+        "tile_id": "J8",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1
+        }
+      },
+      {
+        "id": "85",
+        "tile_id": "J9",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "78",
+        "tile_id": "J10",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1
+        }
+      },
+      {
+        "id": "54",
+        "tile_id": "J11",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1
+        }
+      },
+      {
+        "id": "25",
+        "tile_id": "J12",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1
+        }
+      },
+      {
+        "id": "77",
+        "tile_id": "J14",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1
+        }
+      },
+      {
+        "id": "89",
+        "tile_id": "J17",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "52",
+        "tile_id": "J20",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "39",
+        "tile_id": "J22",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "87",
+        "tile_id": "J23",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1
+        }
+      },
+      {
+        "id": "76",
+        "tile_id": "J24",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "92",
+        "tile_id": "J25",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "11",
+        "tile_id": "J1",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "13",
+        "tile_id": "J3",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "15",
+        "tile_id": "J5",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2
+        }
+      },
+      {
+        "id": "17",
+        "tile_id": "J7",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2
+        }
+      },
+      {
+        "id": "14",
+        "tile_id": "J14",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 1,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "16",
+        "tile_id": "J16",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 1
+        }
+      },
+      {
+        "id": "12",
+        "tile_id": "J22",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 1,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "1",
+        "tile_id": "P-1",
+        "unit_type": "navy",
+        "strength": {
+          "BB": 1,
+          "CV": 1,
+          "CR": 1,
+          "SS": 1
+        }
+      },
+      {
+        "id": "3",
+        "tile_id": "P-13",
+        "unit_type": "navy",
+        "strength": {
+          "BB": 1,
+          "CV": 1,
+          "CR": 1,
+          "SS": 1
+        }
+      },
+      {
+        "id": "4",
+        "tile_id": "P-14",
+        "unit_type": "navy",
+        "strength": {
+          "CR": 2,
+          "SS": 1
+        }
+      },
+      {
+        "id": "5",
+        "tile_id": "P-15",
+        "unit_type": "navy",
+        "strength": {
+          "BB": 1,
+          "CR": 1
+        }
+      },
+      {
+        "id": "9",
+        "tile_id": "I-9",
+        "unit_type": "navy",
+        "strength": {
+          "CV": 1,
+          "CR": 1
+        }
+      }
+    ],
+    "CHN": [
+      {
+        "id": "101",
+        "tile_id": "C1",
+        "unit_type": "army",
+        "strength": {
+          "inf": 3,
+          "art": 1
+        }
+      },
+      {
+        "id": "102",
+        "tile_id": "C2",
+        "unit_type": "army",
+        "strength": {
+          "inf": 3,
+          "art": 1
+        }
+      },
+      {
+        "id": "103",
+        "tile_id": "C3",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1
+        }
+      },
+      {
+        "id": "104",
+        "tile_id": "C4",
+        "unit_type": "army",
+        "strength": {
+          "inf": 3,
+          "art": 1
+        }
+      },
+      {
+        "id": "105",
+        "tile_id": "C5",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2
+        }
+      }
+    ],
+    "USA": [
+      {
+        "id": "51",
+        "tile_id": "U1",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1,
+          "arm": 2
+        }
+      },
+      {
+        "id": "27",
+        "tile_id": "U2",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "69",
+        "tile_id": "U3",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "35",
+        "tile_id": "U4",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "31",
+        "tile_id": "U5",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "64",
+        "tile_id": "U6",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "art": 1
+        }
+      },
+      {
+        "id": "73",
+        "tile_id": "U10",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "50",
+        "tile_id": "B27",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "43",
+        "tile_id": "J25",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "82",
+        "tile_id": "B1",
+        "unit_type": "army",
+        "strength": {
+          "inf": 2,
+          "arm": 1
+        }
+      },
+      {
+        "id": "11",
+        "tile_id": "U1",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "12",
+        "tile_id": "U2",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "13",
+        "tile_id": "U3",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "16",
+        "tile_id": "U6",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "17",
+        "tile_id": "U7",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2
+        }
+      },
+      {
+        "id": "15",
+        "tile_id": "U10",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 1,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "14",
+        "tile_id": "B1",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 1,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "1",
+        "tile_id": "A-10",
+        "unit_type": "navy",
+        "strength": {
+          "BB": 1,
+          "CR": 1
+        }
+      },
+      {
+        "id": "2",
+        "tile_id": "P-5",
+        "unit_type": "navy",
+        "strength": {
+          "BB": 1,
+          "CR": 1,
+          "SS": 1
+        }
+      },
+      {
+        "id": "3",
+        "tile_id": "P-9",
+        "unit_type": "navy",
+        "strength": {
+          "CV": 1,
+          "CR": 1,
+          "SS": 1
+        }
+      },
+      {
+        "id": "4",
+        "tile_id": "P-19",
+        "unit_type": "navy",
+        "strength": {
+          "CV": 1,
+          "CR": 2,
+          "SS": 1
+        }
+      }
+    ],
+    "UK": [
+      {
+        "id": "53",
+        "tile_id": "B1",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "47",
+        "tile_id": "B5",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 2,
+          "arm": 2
+        }
+      },
+      {
+        "id": "63",
+        "tile_id": "B16",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "60",
+        "tile_id": "B18",
+        "unit_type": "army",
+        "strength": {
+          "inf": 3,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "68",
+        "tile_id": "B22",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1
+        }
+      },
+      {
+        "id": "80",
+        "tile_id": "B23",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "36",
+        "tile_id": "B24",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "90",
+        "tile_id": "B28",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "45",
+        "tile_id": "B29",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1,
+          "arm": 1
+        }
+      },
+      {
+        "id": "75",
+        "tile_id": "B10",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      },
+      {
+        "id": "11",
+        "tile_id": "B1",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 3,
+          "bmr": 1
+        }
+      },
+      {
+        "id": "13",
+        "tile_id": "B3",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2
+        }
+      },
+      {
+        "id": "15",
+        "tile_id": "B5",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 1
+        }
+      },
+      {
+        "id": "16",
+        "tile_id": "B18",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2
+        }
+      },
+      {
+        "id": "12",
+        "tile_id": "B22",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 2
+        }
+      },
+      {
+        "id": "14",
+        "tile_id": "B29",
+        "unit_type": "air_force",
+        "strength": {
+          "ftr": 1
+        }
+      },
+      {
+        "id": "6",
+        "tile_id": "A-6",
+        "unit_type": "navy",
+        "strength": {
+          "BB": 1,
+          "CR": 1
+        }
+      },
+      {
+        "id": "7",
+        "tile_id": "A-7",
+        "unit_type": "navy",
+        "strength": {
+          "BB": 1,
+          "CR": 1
+        }
+      },
+      {
+        "id": "9",
+        "tile_id": "A-19",
+        "unit_type": "navy",
+        "strength": {
+          "CR": 1,
+          "SS": 1
+        }
+      },
+      {
+        "id": "2",
+        "tile_id": "I-2",
+        "unit_type": "navy",
+        "strength": {
+          "CV": 1,
+          "CR": 1,
+          "SS": 1
+        }
+      },
+      {
+        "id": "8",
+        "tile_id": "P-18",
+        "unit_type": "navy",
+        "strength": {
+          "CR": 1,
+          "SS": 1
+        }
+      },
+      {
+        "id": "3",
+        "tile_id": "M-3",
+        "unit_type": "navy",
+        "strength": {
+          "CR": 1,
+          "SS": 1
+        }
+      },
+      {
+        "id": "77",
+        "tile_id": "B25",
+        "unit_type": "army",
+        "strength": {
+          "inf": 1,
+          "art": 1
+        }
+      }
+    ]
+  }
+}

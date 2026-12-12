@@ -6,10 +6,11 @@ class Phase(IntEnum):
     ECONOMY = 1
     PLANNING = 2
     MOVEMENT = 3
-    COMBAT = 4
-    REFIT_DEPLOY = 5
-    MORALE = 6
-    PRODUCTION = 7
+    CARRIER_AIRCRAFT = 4
+    COMBAT = 5
+    REFIT_DEPLOY = 6
+    MORALE = 7
+    PRODUCTION = 8
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,7 @@ class OfficerAssignments:
             raise ValueError("The three optional officers must be different players.")
 
     def lead_for(self, phase: Phase) -> str:
-        if phase in (Phase.PLANNING, Phase.MOVEMENT):
+        if phase in (Phase.PLANNING, Phase.MOVEMENT, Phase.CARRIER_AIRCRAFT):
             return self.planning or self.scheduler
         if phase in (Phase.COMBAT, Phase.REFIT_DEPLOY):
             return self.combat or self.scheduler

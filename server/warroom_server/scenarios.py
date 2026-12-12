@@ -1,14 +1,19 @@
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from .game.models import Country, CountryStatus, Resources, Tile, Unit, UnitType
+from .game.models import Convoy, Country, CountryStatus, Port, Resources, Tile, Unit, UnitType
 from .game.phases import OfficerAssignments, RoundState
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SCENARIO = _PROJECT_ROOT / "warroom/data/eastern_front.json"
+DEFAULT_RAILWAYS = _PROJECT_ROOT / "warroom/data/railways.json"
+DEFAULT_PORTS = _PROJECT_ROOT / "warroom/data/ports.json"
+DEFAULT_CONVOYS = _PROJECT_ROOT / "warroom/data/convoys.json"
+DEFAULT_NEUTRALS = _PROJECT_ROOT / "warroom/data/neutrals.json"
+DEFAULT_UNITS = _PROJECT_ROOT / "warroom/data/units.json"
 
 
 @dataclass
@@ -18,6 +23,7 @@ class InitialSetup:
     countries: dict[str, Country]
     tiles: dict[str, Tile]
     units: dict[tuple[str, str], Unit]
+    railways: dict[str, tuple[str, ...]]
 
 
 def load_setup(
@@ -27,6 +33,7 @@ def load_setup(
     scenario_path: Path = DEFAULT_SCENARIO,
     common_path: Path = _PROJECT_ROOT / "warroom/data/common.json",
     board_path: Path = _PROJECT_ROOT / "warroom/data/board_tiles.json",
+    railways_path: Path = DEFAULT_RAILWAYS,
 ) -> InitialSetup:
     """Build a fresh match from the scenario and its country-to-player assignments."""
     scenario = _read_config(scenario_path)
@@ -54,19 +61,59 @@ def load_setup(
             _enable_tile(owners, board_tiles, tile_id, country_id, is_sea=False)
     for tile_id in scenario["neutral_tiles"]:
         _enable_tile(owners, board_tiles, tile_id, None, is_sea=False)
+    for tile_id in scenario.get("impassable_tiles", []):
+        _enable_tile(owners, board_tiles, tile_id, None, is_sea=False)
     for tile_id in scenario["sea_tiles"]:
         _enable_tile(owners, board_tiles, tile_id, None, is_sea=True)
 
+    ports_by_land: dict[str, list[dict]] = {}
+    if DEFAULT_PORTS.exists():
+        for p_entry in _read_config(DEFAULT_PORTS).get("ports", []):
+            ports_by_land.setdefault(str(p_entry["land_tile"]), []).append(p_entry)
+
+    convoys_by_sea: dict[str, list[dict]] = {}
+    if DEFAULT_CONVOYS.exists():
+        for c_entry in _read_config(DEFAULT_CONVOYS).get("convoys", []):
+            convoys_by_sea.setdefault(str(c_entry["sea_tile"]), []).append(c_entry)
+
+    neutrals_by_tile: dict[str, dict] = {}
+    if DEFAULT_NEUTRALS.exists():
+        neutrals_by_tile = dict(_read_config(DEFAULT_NEUTRALS).get("neutrals", {}))
+
     tiles = {
-        tile_id: _make_tile(tile_id, owner, board_tiles[tile_id], common["tiles"])
+        tile_id: _make_tile(
+            tile_id,
+            owner,
+            board_tiles[tile_id],
+            common["tiles"],
+            ports_by_land.get(tile_id, ()),
+            convoys_by_sea.get(tile_id, ()),
+            neutrals_by_tile.get(tile_id),
+        )
         for tile_id, owner in owners.items()
     }
+    for sea_a, sea_b in (("M-3", "M-5"), ("P-7", "A-12")):
+        if sea_a in tiles and sea_b in tiles:
+            if sea_b not in tiles[sea_a].neighbor_ids:
+                tiles[sea_a].neighbor_ids.append(sea_b)
+            if sea_a not in tiles[sea_b].neighbor_ids:
+                tiles[sea_b].neighbor_ids.append(sea_a)
+
+    global_units_by_country: dict[str, list[dict]] = {}
+    if DEFAULT_UNITS.exists():
+        global_units_by_country = dict(_read_config(DEFAULT_UNITS).get("units", {}))
 
     countries: dict[str, Country] = {}
     units: dict[tuple[str, str], Unit] = {}
     for country_id, entry in scenario_countries.items():
         unit_ids: list[str] = []
-        for data in entry["units"]:
+        raw_units = entry.get("units")
+        if raw_units is None:
+            raw_units = [
+                u for u in global_units_by_country.get(country_id, [])
+                if u.get("tile_id") in owners
+            ]
+        for data in raw_units:
             unit = Unit(data["id"], data["tile_id"], UnitType(data["unit_type"]),
                         data["strength"], used=False)
             unit_key = (country_id, unit.id)
@@ -79,6 +126,12 @@ def load_setup(
             units[unit_key] = unit
             unit_ids.append(unit.id)
 
+        default_max_orders = 9
+        if country_id in ("CHN", "ITA"):
+            default_max_orders = 6
+        elif country_id in ("USA", "UK") and scenario["id"] != "global_war":
+            default_max_orders = 6
+        base_orders = _nonnegative_int(entry.get("max_planning_orders", default_max_orders))
         countries[country_id] = Country(
             player_id=players[country_id],
             status=CountryStatus.START,
@@ -86,16 +139,51 @@ def load_setup(
             unit_ids=unit_ids,
             tile_ids=list(entry["controlled_tiles"]),
             pressure_limit=_nonnegative_int(entry["pressure_limit"]),
+            max_planning_orders=base_orders,
+            base_max_orders=base_orders,
             stockpile=_resources(entry["initial_stockpile"]),
             can_gain_oil=common["countries"][country_id].get("can_gain_oil", True),
         )
 
-    return InitialSetup(scenario["id"], RoundState(officers), countries, tiles, units)
+    from dataclasses import replace as _dc_replace
+    from .game.movement import are_enemies as _are_enemies
+
+    pact_active = "SOV" in countries and "JPN" in countries
+    countries_by_tile: dict[str, set[str]] = {}
+    for (cid, _), unit in units.items():
+        if sum(unit.strength.values()) > 0:
+            countries_by_tile.setdefault(unit.tile_id, set()).add(cid)
+    for tid, present_set in countries_by_tile.items():
+        present = list(present_set)
+        if any(
+            _are_enemies(present[i], present[j], pact_active=pact_active)
+            for i in range(len(present))
+            for j in range(i + 1, len(present))
+        ):
+            tiles[tid] = _dc_replace(tiles[tid], in_conflict=True, conflict_flipped=True)
+
+    railways = _load_railways(railways_path, set(tiles))
+    return InitialSetup(scenario["id"], RoundState(officers), countries, tiles, units, railways)
+
+
+def _load_railways(path: Path, enabled_tiles: set[str]) -> dict[str, tuple[str, ...]]:
+    if not path.exists():
+        return {}
+    data = _read_config(path)
+    raw_adj = data.get("adjacency", {})
+    railways: dict[str, tuple[str, ...]] = {}
+    for tile_id, neighbors in raw_adj.items():
+        if tile_id not in enabled_tiles:
+            continue
+        filtered = tuple(nb for nb in neighbors if nb in enabled_tiles)
+        if filtered:
+            railways[tile_id] = filtered
+    return railways
 
 
 def _read_config(path: Path) -> dict:
     data = json.loads(path.read_text(encoding="utf-8-sig"))
-    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
+    if not isinstance(data, dict) or data.get("version") not in (1, 1.0):
         raise ValueError(f"Unsupported configuration version in {path}.")
     return data
 
@@ -116,22 +204,42 @@ def _enable_tile(
 
 
 def _make_tile(
-    tile_id: str, owner: str | None, board_tile: dict, shared_tiles: Mapping[str, dict]
+    tile_id: str,
+    owner: str | None,
+    board_tile: dict,
+    shared_tiles: Mapping[str, dict],
+    port_entries: Sequence[Mapping] = (),
+    convoy_entries: Sequence[Mapping] = (),
+    neutral_entry: Mapping | None = None,
 ) -> Tile:
     is_sea = board_tile["kind"] == "sea"
-    if not is_sea and tile_id not in shared_tiles:
+    is_impassable = (
+        board_tile.get("terrain") == "impassable"
+        or board_tile.get("faction") == "Impassable"
+    )
+    if not is_sea and not is_impassable and owner is not None and tile_id not in shared_tiles:
         raise ValueError(f"Tile {tile_id} lacks shared production data.")
     definition = shared_tiles.get(tile_id, {})
     conflict_production = definition.get("conflict_production")
     can_produce_units = definition.get("can_produce_units", False)
     if type(can_produce_units) is not bool:
         raise ValueError(f"Tile {tile_id} production flag must be a boolean.")
+    vp = _nonnegative_int(definition.get("victory_points", 0))
+    prod_limit = (
+        _nonnegative_int(definition.get("production_unit_limit", vp))
+        if can_produce_units
+        else 0
+    )
+    is_capital = bool(definition.get("is_capital", tile_id in {"G1", "T1", "J1", "R1", "B1", "U1", "C1"}))
+    base_prod_raw = definition.get("base_production")
     return Tile(
         id=tile_id,
         neighbor_ids=list(board_tile.get("neighbors", [])),
-        victory_points=_nonnegative_int(definition.get("victory_points", 0)),
+        victory_points=vp,
         base_production=(
-            Resources(0, 0, 0) if is_sea else _resources(definition["base_production"])
+            Resources(0, 0, 0)
+            if (is_sea or is_impassable or base_prod_raw is None)
+            else _resources(base_prod_raw)
         ),
         can_produce_units=can_produce_units,
         in_conflict=False,
@@ -140,6 +248,21 @@ def _make_tile(
         ),
         original_country_id=owner,
         is_sea=is_sea,
+        production_unit_limit=prod_limit,
+        ports=tuple(
+            Port(str(pe["sea_tile"]), _resources(pe["resources"]))
+            for pe in port_entries
+        ),
+        port_usable=True,
+        convoys=tuple(
+            Convoy(str(ce["country_id"]), str(ce["sea_tile"]), _resources(ce["resources"]))
+            for ce in convoy_entries
+        ),
+        trade_resource=neutral_entry.get("trade_resource") if neutral_entry else None,
+        pro_allied=bool(neutral_entry.get("pro_allied", False)) if neutral_entry else False,
+        neutral_garrison=dict(neutral_entry.get("garrison", {})) if neutral_entry else {},
+        is_impassable=is_impassable,
+        is_capital=is_capital,
     )
 
 

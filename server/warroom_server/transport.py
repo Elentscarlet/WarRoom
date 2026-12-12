@@ -2,28 +2,150 @@ import asyncio
 import base64
 import hashlib
 import json
+import secrets
 import struct
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .game.engine import GameEngine
 from .game.phases import OfficerAssignments
-from .scenarios import DEFAULT_SCENARIO, _read_config
+from .scenarios import DEFAULT_SCENARIO, _PROJECT_ROOT, _read_config
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _SCENARIOS: dict[str, Path] = {
     "eastern_front": DEFAULT_SCENARIO,
+    "war_in_europe": _PROJECT_ROOT / "warroom/data/war_in_europe.json",
+    "war_in_the_pacific": _PROJECT_ROOT / "warroom/data/war_in_the_pacific.json",
+    "global_war": _PROJECT_ROOT / "warroom/data/global_war.json",
 }
 
 
-class ClientSession:
-    """Tracks one WebSocket connection and its active match engine."""
+@dataclass
+class Room:
+    room_id: str
+    host_player_id: str
+    scenario_id: str = "eastern_front"
+    players: dict[str, str] = field(default_factory=dict)
+    country_assignments: dict[str, str | None] = field(default_factory=dict)
+    engine: GameEngine | None = None
+    clients: dict[asyncio.StreamWriter, str] = field(default_factory=dict)
 
-    def __init__(self, player_id: str = "local_player") -> None:
+    def reset_country_assignments(self) -> None:
+        sc_path = _SCENARIOS.get(self.scenario_id, DEFAULT_SCENARIO)
+        sc_data = _read_config(sc_path)
+        self.country_assignments = {cid: None for cid in sc_data["countries"]}
+
+    def to_lobby_dict(self, viewer_player_id: str) -> dict:
+        return {
+            "room_id": self.room_id,
+            "host_player_id": self.host_player_id,
+            "my_player_id": viewer_player_id,
+            "scenario_id": self.scenario_id,
+            "started": self.engine is not None,
+            "players": dict(self.players),
+            "country_assignments": dict(self.country_assignments),
+        }
+
+
+class RoomManager:
+    def __init__(self) -> None:
+        self.rooms: dict[str, Room] = {}
+
+    def create_room(
+        self, host_player_id: str, player_name: str, scenario_id: str = "eastern_front"
+    ) -> Room:
+        if scenario_id not in _SCENARIOS:
+            raise ValueError(f"Unknown scenario {scenario_id!r}.")
+        for _ in range(32):
+            code = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(4))
+            if code not in self.rooms:
+                room = Room(room_id=code, host_player_id=host_player_id, scenario_id=scenario_id)
+                room.players[host_player_id] = player_name or host_player_id
+                room.reset_country_assignments()
+                self.rooms[code] = room
+                return room
+        raise RuntimeError("Failed to allocate room code.")
+
+    def get_room(self, room_id: str) -> Room:
+        room = self.rooms.get(room_id.strip().upper())
+        if room is None:
+            raise ValueError(f"Room {room_id!r} not found.")
+        return room
+
+    def remove_client(self, room: Room, writer: asyncio.StreamWriter) -> None:
+        room.clients.pop(writer, None)
+        if not room.clients and room.engine is None:
+            self.rooms.pop(room.room_id, None)
+
+
+_GLOBAL_ROOMS = RoomManager()
+
+
+class ClientSession:
+    """Tracks one WebSocket connection and its active match engine or multiplayer room."""
+
+    def __init__(
+        self,
+        player_id: str = "local_player",
+        room_manager: RoomManager | None = None,
+        writer: asyncio.StreamWriter | None = None,
+    ) -> None:
         self.player_id = player_id
         self.engine: GameEngine | None = None
+        self.room: Room | None = None
+        self._room_manager = room_manager or _GLOBAL_ROOMS
+        self._writer = writer
+
+    @property
+    def active_engine(self) -> GameEngine | None:
+        if self.room is not None:
+            return self.room.engine
+        return self.engine
+
+    def _require_engine(self) -> GameEngine:
+        eng = self.active_engine
+        if eng is None:
+            raise ValueError("No active match.")
+        return eng
+
+    def _require_country_owner(self, country_id: str) -> GameEngine:
+        eng = self._require_engine()
+        if self.room is not None:
+            country = eng.state.countries.get(country_id)
+            if country is None:
+                raise ValueError(f"Unknown country {country_id!r}.")
+            if country.player_id != self.player_id:
+                raise PermissionError(f"Player {self.player_id!r} does not control {country_id!r}.")
+        return eng
+
+    def _advance_actor(self, eng: GameEngine) -> str:
+        if self.room is not None:
+            return eng.state.round_state.officers.scheduler
+        return self.player_id
+
+    def _snapshot_reply(self) -> dict:
+        eng = self._require_engine()
+        viewer = self.player_id if self.room is not None else None
+        return {"type": "state_snapshot", "state": eng.state.to_snapshot(viewer_player_id=viewer)}
 
     def handle_message(self, payload: dict) -> dict:
         msg_type = payload.get("type")
+        if msg_type == "create_room":
+            return self._handle_create_room(payload)
+        if msg_type == "join_room":
+            return self._handle_join_room(payload)
+        if msg_type == "leave_room":
+            return self._handle_leave_room()
+        if msg_type == "set_room_scenario":
+            return self._handle_set_room_scenario(payload)
+        if msg_type == "select_room_country":
+            return self._handle_select_room_country(payload)
+        if msg_type == "start_room_match":
+            return self._handle_start_room_match(payload)
+        if msg_type == "get_lobby_state":
+            if self.room is None:
+                raise ValueError("Not in a room.")
+            return {"type": "lobby_state", "lobby": self.room.to_lobby_dict(self.player_id)}
         if msg_type == "start_solo":
             return self._handle_start_solo(payload)
         if msg_type == "settle_economy":
@@ -34,11 +156,179 @@ class ClientSession:
             return self._handle_cancel_planning(payload)
         if msg_type == "pick_turn_order_slot":
             return self._handle_pick_turn_order_slot(payload)
+        if msg_type == "resolve_movement":
+            return self._handle_resolve_movement(payload)
+        if msg_type == "execute_movement_order":
+            return self._handle_execute_movement_order(payload)
+        if msg_type == "skip_movement_order":
+            return self._handle_skip_movement_order(payload)
+        if msg_type == "dispatch_carrier_aircraft":
+            return self._handle_dispatch_carrier_aircraft(payload)
+        if msg_type == "finish_carrier_phase":
+            return self._handle_finish_carrier_phase(payload)
+        if msg_type == "deduct_country_resources":
+            return self._handle_deduct_country_resources(payload)
+        if msg_type == "destroy_tile_infrastructure":
+            return self._handle_destroy_tile_infrastructure(payload)
+        if msg_type == "destroy_pending_deployment":
+            return self._handle_destroy_pending_deployment(payload)
+        if msg_type == "resolve_tile_battle":
+            return self._handle_resolve_tile_battle(payload)
+        if msg_type == "finish_combat_phase":
+            return self._handle_finish_combat_phase(payload)
+        if msg_type == "append_battle_report":
+            return self._handle_append_battle_report(payload)
+        if msg_type == "execute_sea_raid":
+            return self._handle_execute_sea_raid(payload)
+        if msg_type == "land_air_unit":
+            return self._handle_land_air_unit(payload)
+        if msg_type == "merge_units":
+            return self._handle_merge_units(payload)
+        if msg_type == "split_unit":
+            return self._handle_split_unit(payload)
+        if msg_type == "finish_refit_phase":
+            return self._handle_finish_refit_phase(payload)
+        if msg_type == "resolve_morale":
+            return self._handle_resolve_morale(payload)
+        if msg_type == "spend_medal_reduce_stress":
+            return self._handle_spend_medal_reduce_stress(payload)
+        if msg_type == "spend_medals_reduce_status":
+            return self._handle_spend_medals_reduce_status(payload)
+        if msg_type == "discard_morale_resources":
+            return self._handle_discard_morale_resources(payload)
+        if msg_type == "desert_morale_troop":
+            return self._handle_desert_morale_troop(payload)
+        if msg_type == "finish_morale_penalties":
+            return self._handle_finish_morale_penalties(payload)
+        if msg_type == "submit_production":
+            return self._handle_submit_production(payload)
+        if msg_type == "cancel_production":
+            return self._handle_cancel_production(payload)
+        if msg_type == "execute_trade":
+            return self._handle_execute_trade(payload)
+        if msg_type == "assign_production_unit":
+            return self._handle_assign_production_unit(payload)
+        if msg_type == "unassign_production_unit":
+            return self._handle_unassign_production_unit(payload)
+        if msg_type == "finish_production_assignment":
+            return self._handle_finish_production_assignment(payload)
+        if msg_type == "deploy_create_unit":
+            return self._handle_deploy_create_unit(payload)
+        if msg_type == "deploy_add_to_unit":
+            return self._handle_deploy_add_to_unit(payload)
+        if msg_type == "break_soviet_japanese_pact":
+            return self._handle_break_soviet_japanese_pact(payload)
+        if msg_type == "combat_open_session":
+            return self._handle_combat_open_session(payload)
+        if msg_type == "combat_set_stance":
+            return self._handle_combat_set_stance(payload)
+        if msg_type == "combat_confirm":
+            return self._handle_combat_confirm(payload)
+        if msg_type == "combat_roll_or_advance":
+            return self._handle_combat_roll_or_advance(payload)
+        if msg_type == "combat_assign_hit":
+            return self._handle_combat_assign_hit(payload)
+        if msg_type == "combat_repair_unit":
+            return self._handle_combat_repair_unit(payload)
+        if msg_type == "combat_finalize":
+            return self._handle_combat_finalize(payload)
         if msg_type == "get_state":
-            if self.engine is None:
-                raise ValueError("No active match.")
-            return {"type": "state_snapshot", "state": self.engine.state.to_snapshot()}
+            return self._snapshot_reply()
         raise ValueError(f"Unsupported message type: {msg_type!r}.")
+
+    def _handle_create_room(self, payload: dict) -> dict:
+        player_name = str(payload.get("player_name", "房主")).strip() or "房主"
+        scenario_id = str(payload.get("scenario_id", "eastern_front"))
+        if payload.get("player_id"):
+            self.player_id = str(payload["player_id"])
+        room = self._room_manager.create_room(self.player_id, player_name, scenario_id)
+        self.room = room
+        self.engine = None
+        if self._writer is not None:
+            room.clients[self._writer] = self.player_id
+        return {"type": "lobby_state", "lobby": room.to_lobby_dict(self.player_id)}
+
+    def _handle_join_room(self, payload: dict) -> dict:
+        room_id = str(payload.get("room_id", ""))
+        player_name = str(payload.get("player_name", "玩家")).strip() or "玩家"
+        if payload.get("player_id"):
+            self.player_id = str(payload["player_id"])
+        room = self._room_manager.get_room(room_id)
+        room.players[self.player_id] = player_name
+        self.room = room
+        self.engine = None
+        if self._writer is not None:
+            room.clients[self._writer] = self.player_id
+        if room.engine is not None:
+            return self._snapshot_reply()
+        return {"type": "lobby_state", "lobby": room.to_lobby_dict(self.player_id)}
+
+    def _handle_leave_room(self) -> dict:
+        if self.room is not None:
+            room = self.room
+            if self._writer is not None:
+                self._room_manager.remove_client(room, self._writer)
+            if room.engine is None:
+                room.players.pop(self.player_id, None)
+                for cid, pid in list(room.country_assignments.items()):
+                    if pid == self.player_id:
+                        room.country_assignments[cid] = None
+            self.room = None
+        return {"type": "left_room"}
+
+    def _handle_set_room_scenario(self, payload: dict) -> dict:
+        if self.room is None:
+            raise ValueError("Not in a room.")
+        if self.room.host_player_id != self.player_id:
+            raise PermissionError("Only the room host can change the scenario.")
+        if self.room.engine is not None:
+            raise ValueError("Match has already started.")
+        scenario_id = str(payload.get("scenario_id", ""))
+        if scenario_id not in _SCENARIOS:
+            raise ValueError(f"Unknown scenario {scenario_id!r}.")
+        self.room.scenario_id = scenario_id
+        self.room.reset_country_assignments()
+        return {"type": "lobby_state", "lobby": self.room.to_lobby_dict(self.player_id)}
+
+    def _handle_select_room_country(self, payload: dict) -> dict:
+        if self.room is None:
+            raise ValueError("Not in a room.")
+        if self.room.engine is not None:
+            raise ValueError("Match has already started.")
+        cid = str(payload.get("country_id", ""))
+        if cid not in self.room.country_assignments:
+            raise ValueError(f"Unknown country {cid!r} for scenario {self.room.scenario_id!r}.")
+        claim = bool(payload.get("claim", True))
+        curr = self.room.country_assignments[cid]
+        if claim:
+            if curr is not None and curr != self.player_id:
+                raise ValueError(f"{cid} is already claimed by another player.")
+            self.room.country_assignments[cid] = self.player_id
+        else:
+            if curr == self.player_id or self.room.host_player_id == self.player_id:
+                self.room.country_assignments[cid] = None
+        return {"type": "lobby_state", "lobby": self.room.to_lobby_dict(self.player_id)}
+
+    def _handle_start_room_match(self, payload: dict) -> dict:
+        if self.room is None:
+            raise ValueError("Not in a room.")
+        if self.room.host_player_id != self.player_id:
+            raise PermissionError("Only the room host can start the match.")
+        if self.room.engine is not None:
+            return self._snapshot_reply()
+        if not any(pid is not None for pid in self.room.country_assignments.values()):
+            raise ValueError("At least one country must be claimed by a player.")
+        scenario_path = _SCENARIOS[self.room.scenario_id]
+        players = {
+            cid: (pid if pid is not None else f"ai_{cid}")
+            for cid, pid in self.room.country_assignments.items()
+        }
+        officers = OfficerAssignments(scheduler=self.room.host_player_id)
+        engine = GameEngine.from_scenario(players, officers, scenario_path=scenario_path)
+        if payload.get("auto_settle_economy", True):
+            engine.settle_economy(self.room.host_player_id, expected_round=1)
+        self.room.engine = engine
+        return self._snapshot_reply()
 
     def _handle_start_solo(self, payload: dict) -> dict:
         scenario_id = payload.get("scenario_id", "eastern_front")
@@ -64,43 +354,397 @@ class ClientSession:
         return {"type": "state_snapshot", "state": engine.state.to_snapshot()}
 
     def _handle_settle_economy(self, payload: dict) -> dict:
-        if self.engine is None:
-            raise ValueError("No active match.")
+        eng = self._require_engine()
         expected_round = payload.get("expected_round")
         if type(expected_round) is not int:
             raise ValueError("expected_round must be an integer.")
-        state = self.engine.settle_economy(self.player_id, expected_round=expected_round)
-        return {"type": "state_snapshot", "state": state.to_snapshot()}
+        eng.settle_economy(self.player_id, expected_round=expected_round)
+        return self._snapshot_reply()
 
     def _handle_submit_planning(self, payload: dict) -> dict:
-        if self.engine is None:
-            raise ValueError("No active match.")
         country_id = payload.get("country_id")
         oil_bid = payload.get("oil_bid", 0)
         orders = payload.get("orders", [])
         if not isinstance(country_id, str) or not isinstance(orders, list):
             raise ValueError("Invalid planning payload.")
-        state = self.engine.submit_planning(country_id, int(oil_bid), orders)
-        return {"type": "state_snapshot", "state": state.to_snapshot()}
+        eng = self._require_country_owner(country_id)
+        eng.submit_planning(country_id, int(oil_bid), orders)
+        return self._snapshot_reply()
 
     def _handle_cancel_planning(self, payload: dict) -> dict:
-        if self.engine is None:
-            raise ValueError("No active match.")
         country_id = payload.get("country_id")
         if not isinstance(country_id, str):
             raise ValueError("Invalid country_id.")
-        state = self.engine.cancel_planning(country_id)
-        return {"type": "state_snapshot", "state": state.to_snapshot()}
+        eng = self._require_country_owner(country_id)
+        eng.cancel_planning(country_id)
+        return self._snapshot_reply()
 
     def _handle_pick_turn_order_slot(self, payload: dict) -> dict:
-        if self.engine is None:
-            raise ValueError("No active match.")
         country_id = payload.get("country_id")
         slot_index = payload.get("slot_index")
         if not isinstance(country_id, str) or type(slot_index) is not int:
             raise ValueError("Invalid turn-order pick payload.")
-        state = self.engine.pick_turn_order_slot(self.player_id, country_id, slot_index)
-        return {"type": "state_snapshot", "state": state.to_snapshot()}
+        eng = self._require_country_owner(country_id)
+        eng.pick_turn_order_slot(self._advance_actor(eng), country_id, slot_index)
+        return self._snapshot_reply()
+
+    def _handle_resolve_movement(self, payload: dict) -> dict:
+        eng = self._require_engine()
+        expected_round = payload.get("expected_round")
+        if type(expected_round) is not int:
+            raise ValueError("expected_round must be an integer.")
+        eng.resolve_movement(self.player_id, expected_round=expected_round)
+        return self._snapshot_reply()
+
+    def _handle_execute_movement_order(self, payload: dict) -> dict:
+        country_id = payload.get("country_id")
+        order_index = payload.get("order_index")
+        if not isinstance(country_id, str) or type(order_index) is not int:
+            raise ValueError("Invalid execute_movement_order payload.")
+        eng = self._require_country_owner(country_id)
+        eng.execute_movement_order(self._advance_actor(eng), country_id, order_index)
+        return self._snapshot_reply()
+
+    def _handle_skip_movement_order(self, payload: dict) -> dict:
+        country_id = payload.get("country_id")
+        order_index = payload.get("order_index")
+        if not isinstance(country_id, str) or type(order_index) is not int:
+            raise ValueError("Invalid skip_movement_order payload.")
+        eng = self._require_country_owner(country_id)
+        eng.skip_movement_order(self._advance_actor(eng), country_id, order_index)
+        return self._snapshot_reply()
+
+    def _handle_dispatch_carrier_aircraft(self, payload: dict) -> dict:
+        country_id = payload.get("country_id")
+        fleet_unit_id = payload.get("fleet_unit_id")
+        to_tile_id = payload.get("to_tile_id")
+        if not isinstance(country_id, str) or not isinstance(fleet_unit_id, str) or not isinstance(to_tile_id, str):
+            raise ValueError("Invalid dispatch_carrier_aircraft payload.")
+        eng = self._require_country_owner(country_id)
+        eng.dispatch_carrier_aircraft(self._advance_actor(eng), country_id, fleet_unit_id, to_tile_id)
+        return self._snapshot_reply()
+
+    def _handle_finish_carrier_phase(self, payload: dict | None = None) -> dict:
+        cid = payload.get("country_id") if isinstance(payload, dict) else None
+        eng = self._require_country_owner(cid) if isinstance(cid, str) and cid else self._require_engine()
+        eng.finish_carrier_phase(self._advance_actor(eng), cid if isinstance(cid, str) else None)
+        return self._snapshot_reply()
+
+    def _handle_deduct_country_resources(self, payload: dict) -> dict:
+        eng = self._require_engine()
+        country_id = payload.get("country_id")
+        deltas = payload.get("deltas")
+        if not isinstance(country_id, str) or not isinstance(deltas, dict):
+            raise ValueError("Invalid deduct_country_resources payload.")
+        eng.deduct_country_resources(country_id, deltas)
+        return self._snapshot_reply()
+
+    def _handle_destroy_tile_infrastructure(self, payload: dict) -> dict:
+        eng = self._require_engine()
+        tid = payload.get("tile_id")
+        if not isinstance(tid, str):
+            raise ValueError("Invalid destroy_tile_infrastructure payload.")
+        eng.destroy_tile_infrastructure(tid)
+        return self._snapshot_reply()
+
+    def _handle_destroy_pending_deployment(self, payload: dict) -> dict:
+        eng = self._require_engine()
+        cid = payload.get("country_id")
+        tid = payload.get("tile_id")
+        troop = payload.get("troop", "")
+        if not isinstance(cid, str) or not isinstance(tid, str) or not isinstance(troop, str):
+            raise ValueError("Invalid destroy_pending_deployment payload.")
+        eng.destroy_pending_deployment(cid, tid, troop)
+        return self._snapshot_reply()
+
+    def _handle_resolve_tile_battle(self, payload: dict) -> dict:
+        eng = self._require_engine()
+        tile_id = payload.get("tile_id")
+        surviving_units = payload.get("surviving_units")
+        if not isinstance(tile_id, str) or not isinstance(surviving_units, list):
+            raise ValueError("Invalid resolve_tile_battle payload.")
+        eng.resolve_tile_battle(tile_id, surviving_units)
+        return self._snapshot_reply()
+
+    def _handle_finish_combat_phase(self, payload: dict | None = None) -> dict:
+        cid = payload.get("country_id") if isinstance(payload, dict) else None
+        eng = self._require_country_owner(cid) if isinstance(cid, str) and cid else self._require_engine()
+        eng.finish_combat_phase(self._advance_actor(eng), cid if isinstance(cid, str) else None)
+        return self._snapshot_reply()
+
+    def _handle_append_battle_report(self, payload: dict) -> dict:
+        eng = self._require_engine()
+        report = payload.get("report")
+        if not isinstance(report, dict):
+            raise ValueError("Invalid append_battle_report payload.")
+        eng.append_battle_report(report)
+        return self._snapshot_reply()
+
+    def _handle_execute_sea_raid(self, payload: dict) -> dict:
+        eng = self._require_engine()
+        sea_tid = payload.get("sea_tile_id")
+        if not isinstance(sea_tid, str):
+            raise ValueError("Invalid execute_sea_raid payload.")
+        if self.room is not None:
+            raids = eng.state._compute_pending_sea_raids()
+            target_raid = next((r for r in raids if r["sea_tile_id"] == sea_tid), None)
+            if target_raid is None:
+                raise ValueError(f"No pending sea raid on {sea_tid!r}.")
+            raiders = target_raid.get("raider_countries", [])
+            if not any(
+                eng.state.countries[cid].player_id == self.player_id
+                for cid in raiders
+                if cid in eng.state.countries
+            ):
+                raise PermissionError("Only the raiding fleet/air owner can execute this raid.")
+        eng.execute_sea_raid(sea_tid)
+        return self._snapshot_reply()
+
+    def _handle_land_air_unit(self, payload: dict) -> dict:
+        country_id = payload.get("country_id")
+        unit_id = payload.get("unit_id")
+        to_tile_id = payload.get("to_tile_id")
+        if not isinstance(country_id, str) or not isinstance(unit_id, str) or not isinstance(to_tile_id, str):
+            raise ValueError("Invalid land_air_unit payload.")
+        eng = self._require_country_owner(country_id)
+        eng.land_air_unit(country_id, unit_id, to_tile_id)
+        return self._snapshot_reply()
+
+    def _handle_merge_units(self, payload: dict) -> dict:
+        country_id = payload.get("country_id")
+        source_unit_id = payload.get("source_unit_id")
+        target_unit_id = payload.get("target_unit_id")
+        if not isinstance(country_id, str) or not isinstance(source_unit_id, str) or not isinstance(target_unit_id, str):
+            raise ValueError("Invalid merge_units payload.")
+        eng = self._require_country_owner(country_id)
+        eng.merge_units(country_id, source_unit_id, target_unit_id)
+        return self._snapshot_reply()
+
+    def _handle_split_unit(self, payload: dict) -> dict:
+        country_id = payload.get("country_id")
+        source_unit_id = payload.get("source_unit_id")
+        split_strength = payload.get("split_strength")
+        if not isinstance(country_id, str) or not isinstance(source_unit_id, str) or not isinstance(split_strength, dict):
+            raise ValueError("Invalid split_unit payload.")
+        eng = self._require_country_owner(country_id)
+        eng.split_unit(country_id, source_unit_id, split_strength)
+        return self._snapshot_reply()
+
+    def _handle_finish_refit_phase(self, payload: dict | None = None) -> dict:
+        cid = payload.get("country_id") if isinstance(payload, dict) else None
+        eng = self._require_country_owner(cid) if isinstance(cid, str) and cid else self._require_engine()
+        eng.finish_refit_phase(self._advance_actor(eng), cid if isinstance(cid, str) else None)
+        return self._snapshot_reply()
+
+    def _handle_resolve_morale(self, payload: dict | None = None) -> dict:
+        cid = payload.get("country_id") if isinstance(payload, dict) else None
+        eng = self._require_country_owner(cid) if isinstance(cid, str) and cid else self._require_engine()
+        eng.resolve_morale(self._advance_actor(eng), cid if isinstance(cid, str) else None)
+        return self._snapshot_reply()
+
+    def _handle_spend_medal_reduce_stress(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        count = payload.get("count", 1)
+        if not isinstance(cid, str) or type(count) is not int:
+            raise ValueError("Invalid spend_medal_reduce_stress payload.")
+        eng = self._require_country_owner(cid)
+        eng.spend_medal_reduce_stress(cid, count)
+        return self._snapshot_reply()
+
+    def _handle_spend_medals_reduce_status(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        if not isinstance(cid, str):
+            raise ValueError("Invalid spend_medals_reduce_status payload.")
+        eng = self._require_country_owner(cid)
+        eng.spend_medals_reduce_status(cid)
+        return self._snapshot_reply()
+
+    def _handle_discard_morale_resources(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        payment = payload.get("payment")
+        if not isinstance(cid, str) or not isinstance(payment, dict):
+            raise ValueError("Invalid discard_morale_resources payload.")
+        eng = self._require_country_owner(cid)
+        eng.discard_morale_resources(cid, payment)
+        return self._snapshot_reply()
+
+    def _handle_desert_morale_troop(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        uid = payload.get("unit_id")
+        troop = payload.get("troop")
+        count = payload.get("count", 1)
+        if not isinstance(cid, str) or not isinstance(uid, str) or not isinstance(troop, str) or type(count) is not int:
+            raise ValueError("Invalid desert_morale_troop payload.")
+        eng = self._require_country_owner(cid)
+        eng.desert_morale_troop(cid, uid, troop, count)
+        return self._snapshot_reply()
+
+    def _handle_finish_morale_penalties(self, payload: dict | None = None) -> dict:
+        cid = payload.get("country_id") if isinstance(payload, dict) else None
+        eng = self._require_country_owner(cid) if isinstance(cid, str) and cid else self._require_engine()
+        eng.finish_morale_penalties(self._advance_actor(eng), cid if isinstance(cid, str) else None)
+        return self._snapshot_reply()
+
+    def _handle_submit_production(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        units = payload.get("units", {})
+        relief_count = payload.get("relief_count", 0)
+        relief_payment = payload.get("relief_payment", {})
+        if (
+            not isinstance(cid, str)
+            or not isinstance(units, dict)
+            or type(relief_count) is not int
+            or not isinstance(relief_payment, dict)
+        ):
+            raise ValueError("Invalid submit_production payload.")
+        eng = self._require_country_owner(cid)
+        eng.submit_production(
+            self._advance_actor(eng), cid, units, relief_count, relief_payment
+        )
+        return self._snapshot_reply()
+
+    def _handle_cancel_production(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        if not isinstance(cid, str):
+            raise ValueError("Invalid cancel_production payload.")
+        eng = self._require_country_owner(cid)
+        eng.cancel_production(cid)
+        return self._snapshot_reply()
+
+    def _handle_execute_trade(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        tid = payload.get("neutral_tile_id")
+        give_res = payload.get("give_resource")
+        if not isinstance(cid, str) or not isinstance(tid, str) or not isinstance(give_res, str):
+            raise ValueError("Invalid execute_trade payload.")
+        eng = self._require_country_owner(cid)
+        eng.execute_trade(cid, tid, give_res)
+        return self._snapshot_reply()
+
+    def _handle_break_soviet_japanese_pact(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        if not isinstance(cid, str):
+            raise ValueError("Invalid break_soviet_japanese_pact payload.")
+        eng = self._require_country_owner(cid)
+        eng.break_soviet_japanese_pact(cid)
+        return self._snapshot_reply()
+
+    def _handle_combat_open_session(self, payload: dict) -> dict:
+        tid = payload.get("tile_id")
+        if not isinstance(tid, str):
+            raise ValueError("Invalid combat_open_session payload.")
+        eng = self._require_engine()
+        eng.combat_open_session(tid)
+        return self._snapshot_reply()
+
+    def _handle_combat_set_stance(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        tid = payload.get("tile_id")
+        updates = payload.get("updates", [])
+        if not isinstance(cid, str) or not isinstance(tid, str) or not isinstance(updates, list):
+            raise ValueError("Invalid combat_set_stance payload.")
+        eng = self._require_country_owner(cid)
+        eng.combat_set_stance(cid, tid, updates)
+        return self._snapshot_reply()
+
+    def _handle_combat_confirm(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        tid = payload.get("tile_id")
+        confirmed = bool(payload.get("confirmed", True))
+        if not isinstance(cid, str) or not isinstance(tid, str):
+            raise ValueError("Invalid combat_confirm payload.")
+        eng = self._require_country_owner(cid)
+        eng.combat_confirm(cid, tid, confirmed)
+        return self._snapshot_reply()
+
+    def _handle_combat_roll_or_advance(self, payload: dict) -> dict:
+        tid = payload.get("tile_id")
+        if not isinstance(tid, str):
+            raise ValueError("Invalid combat_roll_or_advance payload.")
+        eng = self._require_engine()
+        eng.combat_roll_or_advance(tid)
+        return self._snapshot_reply()
+
+    def _handle_combat_assign_hit(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        tid = payload.get("tile_id")
+        color = payload.get("color")
+        troop = payload.get("troop")
+        stance = payload.get("stance")
+        if not all(isinstance(x, str) for x in (cid, tid, color, troop, stance)):
+            raise ValueError("Invalid combat_assign_hit payload.")
+        eng = self._require_country_owner(cid)
+        eng.combat_assign_hit(cid, tid, color, troop, stance)
+        return self._snapshot_reply()
+
+    def _handle_combat_repair_unit(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        tid = payload.get("tile_id")
+        troop = payload.get("troop")
+        stance = payload.get("stance")
+        resource = payload.get("resource", "osr")
+        if not all(isinstance(x, str) for x in (cid, tid, troop, stance, resource)):
+            raise ValueError("Invalid combat_repair_unit payload.")
+        eng = self._require_country_owner(cid)
+        eng.combat_repair_unit(cid, tid, troop, stance, resource)
+        return self._snapshot_reply()
+
+    def _handle_combat_finalize(self, payload: dict) -> dict:
+        tid = payload.get("tile_id")
+        if not isinstance(tid, str):
+            raise ValueError("Invalid combat_finalize payload.")
+        eng = self._require_engine()
+        eng.combat_finalize(tid)
+        return self._snapshot_reply()
+
+    def _handle_assign_production_unit(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        tid = payload.get("tile_id")
+        troop = payload.get("troop")
+        count = payload.get("count", 1)
+        if not isinstance(cid, str) or not isinstance(tid, str) or not isinstance(troop, str) or type(count) is not int:
+            raise ValueError("Invalid assign_production_unit payload.")
+        eng = self._require_country_owner(cid)
+        eng.assign_production_unit(cid, tid, troop, count)
+        return self._snapshot_reply()
+
+    def _handle_unassign_production_unit(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        tid = payload.get("tile_id")
+        troop = payload.get("troop")
+        count = payload.get("count", 1)
+        if not isinstance(cid, str) or not isinstance(tid, str) or not isinstance(troop, str) or type(count) is not int:
+            raise ValueError("Invalid unassign_production_unit payload.")
+        eng = self._require_country_owner(cid)
+        eng.unassign_production_unit(cid, tid, troop, count)
+        return self._snapshot_reply()
+
+    def _handle_finish_production_assignment(self, payload: dict | None = None) -> dict:
+        cid = payload.get("country_id") if isinstance(payload, dict) else None
+        eng = self._require_country_owner(cid) if isinstance(cid, str) and cid else self._require_engine()
+        eng.finish_production_assignment(self._advance_actor(eng), cid if isinstance(cid, str) else None)
+        return self._snapshot_reply()
+
+    def _handle_deploy_create_unit(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        tid = payload.get("tile_id")
+        strength = payload.get("deploy_strength")
+        if not isinstance(cid, str) or not isinstance(tid, str) or not isinstance(strength, dict):
+            raise ValueError("Invalid deploy_create_unit payload.")
+        eng = self._require_country_owner(cid)
+        eng.deploy_create_unit(cid, tid, strength)
+        return self._snapshot_reply()
+
+    def _handle_deploy_add_to_unit(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        tid = payload.get("tile_id")
+        target_uid = payload.get("target_unit_id")
+        strength = payload.get("deploy_strength")
+        if not isinstance(cid, str) or not isinstance(tid, str) or not isinstance(target_uid, str) or not isinstance(strength, dict):
+            raise ValueError("Invalid deploy_add_to_unit payload.")
+        eng = self._require_country_owner(cid)
+        eng.deploy_add_to_unit(cid, tid, target_uid, strength)
+        return self._snapshot_reply()
 
 
 def encode_ws_frame(opcode: int, data: bytes) -> bytes:
@@ -171,10 +815,33 @@ async def _perform_handshake(
     return True
 
 
+async def _send_ws_json(writer: asyncio.StreamWriter, obj: dict) -> None:
+    writer.write(encode_ws_frame(0x1, json.dumps(obj).encode("utf-8")))
+    await writer.drain()
+
+
+async def _broadcast_room(room: Room, msg_type: str) -> None:
+    for peer_writer, pid in list(room.clients.items()):
+        try:
+            if msg_type == "state_snapshot" and room.engine is not None:
+                await _send_ws_json(
+                    peer_writer,
+                    {"type": "state_snapshot", "state": room.engine.state.to_snapshot(viewer_player_id=pid)},
+                )
+            elif msg_type == "lobby_state":
+                await _send_ws_json(
+                    peer_writer,
+                    {"type": "lobby_state", "lobby": room.to_lobby_dict(pid)},
+                )
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            _GLOBAL_ROOMS.remove_client(room, peer_writer)
+
+
 async def _handle_client(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter
 ) -> None:
-    session = ClientSession()
+    conn_player_id = f"player_{secrets.token_hex(4)}"
+    session = ClientSession(player_id=conn_player_id, room_manager=_GLOBAL_ROOMS, writer=writer)
     try:
         if not await _perform_handshake(reader, writer):
             return
@@ -205,27 +872,38 @@ async def _handle_client(
                     fragments.clear()
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     fragments.clear()
-                    reply = {
-                        "type": "error",
-                        "code": "invalid_json",
-                        "message": str(exc),
-                    }
-                    writer.write(encode_ws_frame(0x1, json.dumps(reply).encode("utf-8")))
-                    await writer.drain()
+                    await _send_ws_json(writer, {"type": "error", "code": "invalid_json", "message": str(exc)})
                     continue
 
+                prev_room = session.room
                 try:
                     reply = session.handle_message(message)
                 except PermissionError as exc:
-                    reply = {"type": "error", "code": "permission_denied", "message": str(exc)}
+                    await _send_ws_json(writer, {"type": "error", "code": "permission_denied", "message": str(exc)})
+                    continue
                 except ValueError as exc:
-                    reply = {"type": "error", "code": "invalid_request", "message": str(exc)}
+                    await _send_ws_json(writer, {"type": "error", "code": "invalid_request", "message": str(exc)})
+                    continue
+                except Exception as exc:
+                    await _send_ws_json(writer, {"type": "error", "code": "internal_error", "message": f"{type(exc).__name__}: {exc}"})
+                    continue
 
-                writer.write(encode_ws_frame(0x1, json.dumps(reply).encode("utf-8")))
-                await writer.drain()
+                rtype = reply.get("type")
+                if rtype in ("state_snapshot", "lobby_state") and session.room is not None:
+                    await _broadcast_room(session.room, rtype)
+                elif rtype == "left_room" and prev_room is not None:
+                    await _send_ws_json(writer, reply)
+                    await _broadcast_room(prev_room, "lobby_state")
+                else:
+                    await _send_ws_json(writer, reply)
     except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
         pass
     finally:
+        if session.room is not None:
+            old_room = session.room
+            _GLOBAL_ROOMS.remove_client(old_room, writer)
+            if old_room.clients and old_room.engine is None:
+                await _broadcast_room(old_room, "lobby_state")
         writer.close()
         try:
             await writer.wait_closed()
