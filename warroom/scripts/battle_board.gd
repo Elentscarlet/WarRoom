@@ -162,10 +162,10 @@ class BattleSlotControl extends Control:
 				label_str = "%s·%s" % [str(TROOP_LABELS.get(troop, troop)), stance] if c_idx == (col_count - 1 if side == "axis" else 0) else "完整"
 			elif hp_val == 1:
 				cell_bg = Color(accent.r * 0.16, accent.g * 0.12, accent.b * 0.12, 0.90)
-				label_str = "受伤(1)"
+				label_str = "受伤"
 			else:
 				cell_bg = Color(accent.r * 0.19, accent.g * 0.17, accent.b * 0.12, 0.90)
-				label_str = "受损(2)"
+				label_str = "受损"
 
 			draw_rect(cell_rect, cell_bg, true)
 			draw_rect(cell_rect, Color(accent, 0.45), false, 1.0)
@@ -211,7 +211,7 @@ var _owner_label: Label
 var _power_label: Label
 var _stage_label: Label
 var _hits_box: HBoxContainer
-var _dice_bar: HBoxContainer
+var _dice_bar: VBoxContainer
 var _repair_box: HBoxContainer
 var _sfx: Node
 var _reset_btn: Button
@@ -254,18 +254,20 @@ func _ready() -> void:
 	panel.custom_minimum_size = Vector2(1220.0, 740.0)
 	var style := StyleBoxFlat.new()
 	style.bg_color = PANEL_BG
-	style.border_color = PANEL_BORDER
+	style.border_color = Color("4b6f86")
 	style.set_border_width_all(2)
-	style.set_corner_radius_all(8)
-	style.content_margin_left = 16
-	style.content_margin_right = 16
-	style.content_margin_top = 12
-	style.content_margin_bottom = 12
+	style.set_corner_radius_all(10)
+	style.shadow_color = Color(0.0, 0.0, 0.0, 0.45)
+	style.shadow_size = 12
+	style.content_margin_left = 18
+	style.content_margin_right = 18
+	style.content_margin_top = 14
+	style.content_margin_bottom = 14
 	panel.add_theme_stylebox_override("panel", style)
 	center.add_child(panel)
 
 	var vbox := VBoxContainer.new()
-	vbox.add_theme_constant_override("separation", 8)
+	vbox.add_theme_constant_override("separation", 10)
 	panel.add_child(vbox)
 
 	var top_bar := HBoxContainer.new()
@@ -273,7 +275,7 @@ func _ready() -> void:
 	vbox.add_child(top_bar)
 
 	_title_label = Label.new()
-	_title_label.add_theme_font_size_override("font_size", 19)
+	_title_label.add_theme_font_size_override("font_size", 20)
 	_title_label.add_theme_color_override("font_color", TITLE_COLOR)
 	top_bar.add_child(_title_label)
 
@@ -286,36 +288,39 @@ func _ready() -> void:
 
 	_reset_btn = Button.new()
 	_reset_btn.text = "重置己方"
-	_reset_btn.custom_minimum_size = Vector2(86.0, 30.0)
+	_reset_btn.custom_minimum_size = Vector2(88.0, 32.0)
 	_reset_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_style_action_button(_reset_btn, Color("1a3042"), Color("48697e"))
 	_reset_btn.pressed.connect(_reset_my_placements)
 	top_bar.add_child(_reset_btn)
 
 	_confirm_btn = Button.new()
 	_confirm_btn.text = "确认"
-	_confirm_btn.custom_minimum_size = Vector2(86.0, 30.0)
+	_confirm_btn.custom_minimum_size = Vector2(88.0, 32.0)
 	_confirm_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_style_action_button(_confirm_btn, Color("1e4d3a"), Color("40916c"))
 	_confirm_btn.pressed.connect(_toggle_confirm)
 	top_bar.add_child(_confirm_btn)
 
 	var close_btn := Button.new()
 	close_btn.text = "返回地图"
-	close_btn.custom_minimum_size = Vector2(86.0, 30.0)
+	close_btn.custom_minimum_size = Vector2(88.0, 32.0)
 	close_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_style_action_button(close_btn, Color("1e2c3a"), Color("496173"))
 	close_btn.pressed.connect(close_board)
 	top_bar.add_child(close_btn)
 
 	# Combat bar: live power, stage, roll button, pending hit pills
 	var combat_panel := PanelContainer.new()
 	var cp_style := StyleBoxFlat.new()
-	cp_style.bg_color = Color("102232")
-	cp_style.border_color = PANEL_BORDER
+	cp_style.bg_color = Color("0e1f2f")
+	cp_style.border_color = Color("46687d")
 	cp_style.set_border_width_all(1)
-	cp_style.set_corner_radius_all(4)
-	cp_style.content_margin_left = 10
-	cp_style.content_margin_right = 10
-	cp_style.content_margin_top = 6
-	cp_style.content_margin_bottom = 6
+	cp_style.set_corner_radius_all(6)
+	cp_style.content_margin_left = 12
+	cp_style.content_margin_right = 12
+	cp_style.content_margin_top = 8
+	cp_style.content_margin_bottom = 8
 	combat_panel.add_theme_stylebox_override("panel", cp_style)
 	vbox.add_child(combat_panel)
 
@@ -340,13 +345,14 @@ func _ready() -> void:
 
 	_roll_btn = Button.new()
 	_roll_btn.text = "掷骰"
-	_roll_btn.custom_minimum_size = Vector2(100.0, 28.0)
+	_roll_btn.custom_minimum_size = Vector2(124.0, 30.0)
 	_roll_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_style_action_button(_roll_btn, Color("5a4114"), Color("d4a038"))
 	_roll_btn.pressed.connect(_on_roll_or_advance)
 	cb_top.add_child(_roll_btn)
 
-	_dice_bar = HBoxContainer.new()
-	_dice_bar.add_theme_constant_override("separation", 6)
+	_dice_bar = VBoxContainer.new()
+	_dice_bar.add_theme_constant_override("separation", 4)
 	_dice_bar.visible = false
 	cb_box.add_child(_dice_bar)
 
@@ -377,6 +383,34 @@ func _ready() -> void:
 	_rows_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_rows_box.add_theme_constant_override("separation", 4)
 	scroll.add_child(_rows_box)
+
+
+func _style_action_button(btn: Button, bg: Color, border: Color) -> void:
+	for state_name in ["normal", "hover", "pressed", "disabled"]:
+		var sb := StyleBoxFlat.new()
+		sb.set_corner_radius_all(5)
+		sb.set_border_width_all(1)
+		sb.content_margin_left = 10
+		sb.content_margin_right = 10
+		sb.content_margin_top = 4
+		sb.content_margin_bottom = 4
+		match state_name:
+			"normal":
+				sb.bg_color = bg
+				sb.border_color = border
+			"hover":
+				sb.bg_color = bg.lightened(0.14)
+				sb.border_color = border.lightened(0.2)
+			"pressed":
+				sb.bg_color = bg.darkened(0.15)
+				sb.border_color = border
+			"disabled":
+				sb.bg_color = Color("162430")
+				sb.border_color = Color("2d4252")
+		btn.add_theme_stylebox_override(state_name, sb)
+	btn.add_theme_font_size_override("font_size", 12)
+	btn.add_theme_color_override("font_color", TEXT_COLOR)
+	btn.add_theme_color_override("font_disabled_color", Color("6b8290"))
 
 
 func _make_hdr_label(text_val: String, min_w: float, expand: bool = false) -> Label:
@@ -707,7 +741,13 @@ func _refresh_all() -> void:
 		elif not any_pending:
 			_roll_btn.visible = true
 			_roll_btn.disabled = false
-			_roll_btn.text = "下一阶段"
+			var rem_dice: Dictionary = st_dict.get("remaining_dice", {"axis": 0, "allies": 0})
+			var rem_ax_d := int(rem_dice.get("axis", 0))
+			var rem_al_d := int(rem_dice.get("allies", 0))
+			if rem_ax_d > 0 or rem_al_d > 0:
+				_roll_btn.text = "下一批骰子 (剩%d/%d)" % [rem_ax_d, rem_al_d]
+			else:
+				_roll_btn.text = "下一阶段"
 		else:
 			_roll_btn.visible = true
 			_roll_btn.disabled = true
@@ -732,7 +772,7 @@ func _refresh_all() -> void:
 
 		if _total_hits(my_hits) > 0:
 			var shown_batch := 0
-			for c in ["yellow", "blue", "green", "red", "white", "black"]:
+			for c in ["yellow", "blue", "green", "red", "black", "white"]:
 				var cnt := int(my_hits.get(c, 0))
 				if cnt <= 0 or shown_batch >= COMBAT.MAX_CASUALTY_BATCH:
 					continue
@@ -877,41 +917,55 @@ func _toggle_confirm() -> void:
 			var by_side := _tokens_by_side()
 			var has_ax: bool = not (by_side["axis"] as Array).is_empty()
 			var has_al: bool = not (by_side["allies"] as Array).is_empty()
+			var ax_bmb_setup := COMBAT.compute_stage_power(by_side["axis"], "bombing", _slot_stats)
+			var al_bmb_setup := COMBAT.compute_stage_power(by_side["allies"], "bombing", _slot_stats)
 			if _current_is_sea and (not has_ax or not has_al):
-				st_dict["stage"] = "bombing"
+				st_dict["stage"] = "bombing" if (ax_bmb_setup > 0 or al_bmb_setup > 0) else "done"
 				st_dict["rolled"] = false
 			elif not _current_is_sea and (not has_ax or not has_al):
 				var inv_side := "axis" if has_ax else "allies"
-				var g_roll := COMBAT.roll_d12_batch(2)
-				var g_hit_troop := ""
-				var color_to_troop := {"yellow": "inf", "blue": "art", "green": "arm"}
-				var blacks := int(g_roll.get("black", 0))
-				for c in ["yellow", "blue", "green"]:
-					if int(g_roll.get(c, 0)) + blacks >= 2:
-						var tr: String = str(color_to_troop[c])
+				var has_land_inv := false
+				for tok in by_side[inv_side]:
+					if str(tok.get("troop", "")) in ["inf", "art", "arm"] and int(tok.get("hp", 0)) > 0:
+						has_land_inv = true
+						break
+				var g_note := ""
+				if has_land_inv:
+					var g_roll := COMBAT.roll_d12_batch(2)
+					var g_hit_troop := ""
+					var color_to_troop := {"yellow": "inf", "blue": "art", "green": "arm"}
+					var blacks := int(g_roll.get("black", 0))
+					for c in ["yellow", "blue", "green"]:
+						if int(g_roll.get(c, 0)) + blacks >= 2:
+							var tr: String = str(color_to_troop[c])
+							for tok in by_side[inv_side]:
+								if str(tok.get("troop", "")) == tr and int(tok.get("hp", 0)) > 0:
+									g_hit_troop = tr
+									tok["hp"] = 0
+									break
+							if not g_hit_troop.is_empty():
+								break
+					if g_hit_troop.is_empty() and blacks >= 2:
 						for tok in by_side[inv_side]:
-							if str(tok.get("troop", "")) == tr and int(tok.get("hp", 0)) > 0:
-								g_hit_troop = tr
+							if str(tok.get("troop", "")) in ["inf", "art", "arm"] and int(tok.get("hp", 0)) > 0:
+								g_hit_troop = str(tok.get("troop", ""))
 								tok["hp"] = 0
 								break
-						if not g_hit_troop.is_empty():
-							break
-				if g_hit_troop.is_empty() and blacks >= 2:
-					for tok in by_side[inv_side]:
-						if str(tok.get("troop", "")) in ["inf", "art", "arm"] and int(tok.get("hp", 0)) > 0:
-							g_hit_troop = str(tok.get("troop", ""))
-							tok["hp"] = 0
-							break
-				var g_str := _format_roll_summary(g_roll)
-				var g_note := "驻防部队掷2骰:[%s] → %s" % [
-					g_str,
-					("击毁1个%s" % str(TROOP_LABELS.get(g_hit_troop, g_hit_troop))) if not g_hit_troop.is_empty() else "未命中",
-				]
-				st_dict["stage"] = "done"
-				st_dict["rolled"] = true
-				st_dict["raw_rolls"] = {"axis": g_roll if inv_side == "allies" else {}, "allies": g_roll if inv_side == "axis" else {}}
-				st_dict["note"] = g_note
-				_emit_report("驻防", g_note)
+					var g_str := _format_roll_summary(g_roll)
+					g_note = "驻防部队掷2骰:[%s] → %s" % [
+						g_str,
+						("击毁1个%s" % str(TROOP_LABELS.get(g_hit_troop, g_hit_troop))) if not g_hit_troop.is_empty() else "未命中",
+					]
+					st_dict["raw_rolls"] = {"axis": g_roll if inv_side == "allies" else {}, "allies": g_roll if inv_side == "axis" else {}}
+					_emit_report("驻防", g_note)
+				if ax_bmb_setup > 0 or al_bmb_setup > 0:
+					st_dict["stage"] = "bombing"
+					st_dict["rolled"] = false
+					st_dict["note"] = g_note
+				else:
+					st_dict["stage"] = "done"
+					st_dict["rolled"] = has_land_inv
+					st_dict["note"] = g_note if not g_note.is_empty() else "无轰炸或地面交战兵力，战斗结束"
 			else:
 				st_dict["stage"] = "air"
 				st_dict["rolled"] = false
@@ -939,7 +993,6 @@ func _on_roll_or_advance() -> void:
 		return
 	if not bool(st_dict.get("rolled", false)):
 		var by_side := _tokens_by_side()
-		var adv := COMBAT.compute_force_advantage(by_side, _current_is_sea)
 		var ax_pow := COMBAT.compute_stage_power(by_side["axis"], stage, _slot_stats)
 		var al_pow := COMBAT.compute_stage_power(by_side["allies"], stage, _slot_stats)
 		if stage == "surface" and _current_is_sea:
@@ -947,73 +1000,32 @@ func _on_roll_or_advance() -> void:
 				ax_pow = mini(COMBAT.MAX_DICE_PER_STAGE, ax_pow + 2)
 			if _has_port_support("allies") and _has_alive_tokens(by_side["allies"]):
 				al_pow = mini(COMBAT.MAX_DICE_PER_STAGE, al_pow + 2)
-		var ax_raw := COMBAT.roll_d12_batch(ax_pow)
-		var al_raw := COMBAT.roll_d12_batch(al_pow)
-
-		var ax_roll_str := _format_roll_summary(ax_raw)
-		var al_roll_str := _format_roll_summary(al_raw)
-
-		if stage == "bombing":
-			_play_sfx("bombing")
-			var ax_raid := _apply_bombing_raids("axis", ax_raw)
-			var al_raid := _apply_bombing_raids("allies", al_raw)
-			var white_hits := int(ax_raw.get("white", 0)) + int(al_raw.get("white", 0))
-			var infra_txt := ""
-			if white_hits > 0 and not _current_is_sea:
-				infrastructure_destroyed.emit(_current_tile_id)
-				infra_txt = " | 白骰破坏当地基础设施"
-			st_dict["rolled"] = true
-			st_dict["raw_rolls"] = {"axis": ax_raw, "allies": al_raw}
-			st_dict["pending_hits"] = {"axis": {}, "allies": {}}
-			st_dict["pending_black_bombing"] = {
-				"axis": int(ax_raw.get("black", 0)),
-				"allies": int(al_raw.get("black", 0)),
-			}
-			st_dict["active_color"] = ""
-			var b_note := "轰炸掷骰 轴心(%d):[%s] 扣同盟[油-%d 钢-%d 物资-%d] | 同盟(%d):[%s] 扣轴心[油-%d 钢-%d 物资-%d]%s" % [
-				ax_pow, ax_roll_str, int(ax_raid["oil"]), int(ax_raid["iron"]), int(ax_raid["osr"]),
-				al_pow, al_roll_str, int(al_raid["oil"]), int(al_raid["iron"]), int(al_raid["osr"]),
-				infra_txt,
-			]
-			st_dict["note"] = b_note
-			_emit_report("轰炸", b_note)
-			_refresh_all()
+		var ax_batch := mini(10, ax_pow)
+		var al_batch := mini(10, al_pow)
+		st_dict["remaining_dice"] = {"axis": ax_pow - ax_batch, "allies": al_pow - al_batch}
+		st_dict["batch_index"] = 1
+		_resolve_local_dice_batch(st_dict, stage, by_side, ax_batch, al_batch)
+	else:
+		var rem_dice: Dictionary = st_dict.get("remaining_dice", {"axis": 0, "allies": 0})
+		var rem_ax := maxi(0, int(rem_dice.get("axis", 0)))
+		var rem_al := maxi(0, int(rem_dice.get("allies", 0)))
+		if rem_ax > 0 or rem_al > 0:
+			var by_side := _tokens_by_side()
+			var ax_batch := mini(10, rem_ax)
+			var al_batch := mini(10, rem_al)
+			st_dict["remaining_dice"] = {"axis": rem_ax - ax_batch, "allies": rem_al - al_batch}
+			st_dict["batch_index"] = int(st_dict.get("batch_index", 1)) + 1
+			_resolve_local_dice_batch(st_dict, stage, by_side, ax_batch, al_batch)
 			return
 
-		_play_sfx("dice_roll")
-		var ax_miss_bw := (stage == "surface" and adv == "allies")
-		var al_miss_bw := (stage == "surface" and adv == "axis")
-		var hits_to_allies := COMBAT.filter_allocatable_hits(ax_raw, by_side["allies"], stage, ax_miss_bw)
-		var hits_to_axis := COMBAT.filter_allocatable_hits(al_raw, by_side["axis"], stage, al_miss_bw)
-
-		var auto_allies := COMBAT.auto_allocate_unambiguous_hits(hits_to_allies["effective"], by_side["allies"], stage)
-		var auto_axis := COMBAT.auto_allocate_unambiguous_hits(hits_to_axis["effective"], by_side["axis"], stage)
-
-		st_dict["rolled"] = true
-		st_dict["raw_rolls"] = {"axis": ax_raw, "allies": al_raw}
-		st_dict["pending_hits"] = {
-			"axis": auto_axis["remaining"],
-			"allies": auto_allies["remaining"],
-		}
-		var fled_al := COMBAT.flee_damaged_submarines(by_side["allies"]) if auto_allies["remaining"].is_empty() else 0
-		var fled_ax := COMBAT.flee_damaged_submarines(by_side["axis"]) if auto_axis["remaining"].is_empty() else 0
-		var dive_note := ""
-		if fled_al + fled_ax > 0:
-			dive_note = " | 潜艇下潜撤离×%d" % (fled_al + fled_ax)
-		var r_note := "轴心(%d骰:[%s]→自动%d/待选%d) | 同盟(%d骰:[%s]→自动%d/待选%d)%s" % [
-			ax_pow, ax_roll_str, int(auto_allies["auto_applied"]), _total_hits(auto_allies["remaining"]),
-			al_pow, al_roll_str, int(auto_axis["auto_applied"]), _total_hits(auto_axis["remaining"]),
-			dive_note,
-		]
-		st_dict["note"] = r_note
-		_emit_report("空战" if stage == "air" else "陆/海战", r_note)
-		_auto_pick_active_color()
-		_refresh_all()
-	else:
 		# Advance to next stage
 		_repair_mode = false
 		st_dict["rolled"] = false
 		st_dict["active_color"] = ""
+		st_dict["raw_rolls"] = {}
+		st_dict["roll_batches"] = []
+		st_dict["remaining_dice"] = {"axis": 0, "allies": 0}
+		st_dict["batch_index"] = 0
 		st_dict["note"] = ""
 		match stage:
 			"air":
@@ -1028,7 +1040,7 @@ func _on_roll_or_advance() -> void:
 					st_dict["stage"] = "bombing"
 			"bombing":
 				var by_side_s := _tokens_by_side()
-				if _current_is_sea and (by_side_s["axis"].is_empty() or by_side_s["allies"].is_empty()):
+				if by_side_s["axis"].is_empty() or by_side_s["allies"].is_empty():
 					st_dict["stage"] = "done"
 				else:
 					st_dict["stage"] = "surface"
@@ -1037,11 +1049,87 @@ func _on_roll_or_advance() -> void:
 		_refresh_all()
 
 
+func _resolve_local_dice_batch(st_dict: Dictionary, stage: String, by_side: Dictionary, ax_batch: int, al_batch: int) -> void:
+	var adv := COMBAT.compute_force_advantage(by_side, _current_is_sea)
+	var ax_raw := COMBAT.roll_d12_batch(ax_batch)
+	var al_raw := COMBAT.roll_d12_batch(al_batch)
+	var ax_roll_str := _format_roll_summary(ax_raw)
+	var al_roll_str := _format_roll_summary(al_raw)
+	var b_idx := int(st_dict.get("batch_index", 1))
+	var rem: Dictionary = st_dict.get("remaining_dice", {"axis": 0, "allies": 0})
+	var rem_ax := int(rem.get("axis", 0))
+	var rem_al := int(rem.get("allies", 0))
+	var batch_prefix := ("第%d批 " % b_idx) if (b_idx > 1 or rem_ax > 0 or rem_al > 0) else ""
+	var batches: Array = st_dict.get("roll_batches", []).duplicate() if st_dict.get("roll_batches") is Array else []
+	batches.append({"batch": b_idx, "axis": ax_raw.duplicate(), "allies": al_raw.duplicate()})
+	st_dict["roll_batches"] = batches
+
+	if stage == "bombing":
+		_play_sfx("bombing")
+		var ax_raid := _apply_bombing_raids("axis", ax_raw)
+		var al_raid := _apply_bombing_raids("allies", al_raw)
+		var white_hits := int(ax_raw.get("white", 0)) + int(al_raw.get("white", 0))
+		var infra_txt := ""
+		if white_hits > 0 and not _current_is_sea:
+			infrastructure_destroyed.emit(_current_tile_id)
+			infra_txt = " | 白骰破坏当地基础设施"
+		st_dict["rolled"] = true
+		st_dict["raw_rolls"] = {"axis": ax_raw, "allies": al_raw}
+		st_dict["pending_hits"] = {"axis": {}, "allies": {}}
+		st_dict["pending_black_bombing"] = {
+			"axis": int(ax_raw.get("black", 0)),
+			"allies": int(al_raw.get("black", 0)),
+		}
+		st_dict["active_color"] = ""
+		var b_note := "%s轰炸掷骰 轴心(%d):[%s] 扣同盟[油-%d 钢-%d 物资-%d] | 同盟(%d):[%s] 扣轴心[油-%d 钢-%d 物资-%d]%s" % [
+			batch_prefix,
+			ax_batch, ax_roll_str, int(ax_raid["oil"]), int(ax_raid["iron"]), int(ax_raid["osr"]),
+			al_batch, al_roll_str, int(al_raid["oil"]), int(al_raid["iron"]), int(al_raid["osr"]),
+			infra_txt,
+		]
+		st_dict["note"] = b_note
+		_emit_report("轰炸", b_note)
+		_refresh_all()
+		return
+
+	_play_sfx("dice_roll")
+	var ax_miss_bw := (stage == "surface" and adv == "allies")
+	var al_miss_bw := (stage == "surface" and adv == "axis")
+	var hits_to_allies := COMBAT.filter_allocatable_hits(ax_raw, by_side["allies"], stage, ax_miss_bw)
+	var hits_to_axis := COMBAT.filter_allocatable_hits(al_raw, by_side["axis"], stage, al_miss_bw)
+
+	var auto_allies := COMBAT.auto_allocate_unambiguous_hits(hits_to_allies["effective"], by_side["allies"], stage)
+	var auto_axis := COMBAT.auto_allocate_unambiguous_hits(hits_to_axis["effective"], by_side["axis"], stage)
+
+	st_dict["rolled"] = true
+	st_dict["raw_rolls"] = {"axis": ax_raw, "allies": al_raw}
+	st_dict["pending_hits"] = {
+		"axis": auto_axis["remaining"],
+		"allies": auto_allies["remaining"],
+	}
+	var fled_al := COMBAT.flee_damaged_submarines(by_side["allies"]) if auto_allies["remaining"].is_empty() else 0
+	var fled_ax := COMBAT.flee_damaged_submarines(by_side["axis"]) if auto_axis["remaining"].is_empty() else 0
+	var dive_note := ""
+	if fled_al + fled_ax > 0:
+		dive_note = " | 潜艇下潜撤离×%d" % (fled_al + fled_ax)
+	var rem_note := (" | 剩余待投: 轴心%d/同盟%d" % [rem_ax, rem_al]) if (rem_ax > 0 or rem_al > 0) else ""
+	var r_note := "%s轴心(%d骰:[%s]→自动%d/待选%d) | 同盟(%d骰:[%s]→自动%d/待选%d)%s%s" % [
+		batch_prefix,
+		ax_batch, ax_roll_str, int(auto_allies["auto_applied"]), _total_hits(auto_allies["remaining"]),
+		al_batch, al_roll_str, int(auto_axis["auto_applied"]), _total_hits(auto_axis["remaining"]),
+		dive_note, rem_note,
+	]
+	st_dict["note"] = r_note
+	_emit_report("空战" if stage == "air" else "陆/海战", r_note)
+	_auto_pick_active_color()
+	_refresh_all()
+
+
 func _auto_pick_active_color() -> void:
 	var st_dict: Dictionary = _combat_by_tile.get(_current_tile_id, {})
 	var my_side := "axis" if AXIS_COUNTRIES.has(_my_country_id) else "allies"
 	var my_hits: Dictionary = st_dict.get("pending_hits", {}).get(my_side, {})
-	for c in ["yellow", "blue", "green", "red", "white", "black"]:
+	for c in ["yellow", "blue", "green", "red", "black", "white"]:
 		if int(my_hits.get(c, 0)) > 0:
 			st_dict["active_color"] = c
 			return
@@ -1440,53 +1528,86 @@ func _refresh_dice_bar(st_dict: Dictionary) -> void:
 		_dice_bar.visible = false
 		return
 	var raw_rolls: Variant = st_dict.get("raw_rolls", {})
-	if not (raw_rolls is Dictionary) or raw_rolls.is_empty():
+	var roll_batches: Variant = st_dict.get("roll_batches", [])
+	var batch_list: Array = []
+	if roll_batches is Array and not roll_batches.is_empty():
+		batch_list = roll_batches
+	elif raw_rolls is Dictionary and not raw_rolls.is_empty():
+		batch_list = [{"batch": int(st_dict.get("batch_index", 1)), "axis": raw_rolls.get("axis", {}), "allies": raw_rolls.get("allies", {})}]
+	if batch_list.is_empty():
 		_dice_bar.visible = false
 		return
 	_dice_bar.visible = true
-	for side_pair in [["axis", "轴心掷骰:"], ["allies", "同盟掷骰:"]]:
-		var skey: String = str(side_pair[0])
-		var slbl := Label.new()
-		slbl.text = str(side_pair[1])
-		slbl.add_theme_font_size_override("font_size", 11)
-		slbl.add_theme_color_override("font_color", TITLE_COLOR)
-		_dice_bar.add_child(slbl)
-		var rdict: Dictionary = raw_rolls.get(skey, {})
-		var any_dice := false
-		for c in ["yellow", "blue", "green", "red", "white", "black"]:
-			var cnt := int(rdict.get(c, 0))
-			if cnt <= 0:
-				continue
-			any_dice = true
-			var badge := PanelContainer.new()
-			var b_style := StyleBoxFlat.new()
-			var col: Color = COMBAT.COLOR_HEX[c]
-			b_style.bg_color = Color(col.r * 0.25, col.g * 0.25, col.b * 0.25, 0.95)
-			b_style.border_color = col if c != "black" else Color("adb5bd")
-			b_style.set_border_width_all(1)
-			b_style.set_corner_radius_all(4)
-			b_style.content_margin_left = 6
-			b_style.content_margin_right = 6
-			b_style.content_margin_top = 1
-			b_style.content_margin_bottom = 1
-			badge.add_theme_stylebox_override("panel", b_style)
-			var bl := Label.new()
-			bl.text = "%s%d" % [str(COMBAT.COLOR_LABELS[c]), cnt]
-			bl.add_theme_font_size_override("font_size", 11)
-			bl.add_theme_color_override("font_color", col if c != "black" else Color("dee2e6"))
-			badge.add_child(bl)
-			_dice_bar.add_child(badge)
-		if not any_dice:
-			var none_lbl := Label.new()
-			none_lbl.text = "无"
-			none_lbl.add_theme_font_size_override("font_size", 11)
-			none_lbl.add_theme_color_override("font_color", MUTED_COLOR)
-			_dice_bar.add_child(none_lbl)
+	var rem_dice: Dictionary = st_dict.get("remaining_dice", {"axis": 0, "allies": 0})
+	var rem_ax := int(rem_dice.get("axis", 0))
+	var rem_al := int(rem_dice.get("allies", 0))
+	var show_batch_tag: bool = batch_list.size() > 1 or rem_ax > 0 or rem_al > 0
+	for b_idx_i in range(batch_list.size()):
+		var b_entry: Dictionary = batch_list[b_idx_i] if batch_list[b_idx_i] is Dictionary else {}
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 6)
+		_dice_bar.add_child(row)
+		if show_batch_tag:
+			var tag_panel := PanelContainer.new()
+			var t_style := StyleBoxFlat.new()
+			t_style.bg_color = Color("183044")
+			t_style.border_color = Color("4b6f86")
+			t_style.set_border_width_all(1)
+			t_style.set_corner_radius_all(4)
+			t_style.content_margin_left = 6
+			t_style.content_margin_right = 6
+			t_style.content_margin_top = 1
+			t_style.content_margin_bottom = 1
+			tag_panel.add_theme_stylebox_override("panel", t_style)
+			var tlbl := Label.new()
+			tlbl.text = "第%d批" % maxi(1, int(b_entry.get("batch", b_idx_i + 1)))
+			tlbl.add_theme_font_size_override("font_size", 11)
+			tlbl.add_theme_color_override("font_color", TITLE_COLOR)
+			tag_panel.add_child(tlbl)
+			row.add_child(tag_panel)
+		for side_pair in [["axis", "轴心掷骰:"], ["allies", "同盟掷骰:"]]:
+			var skey: String = str(side_pair[0])
+			var slbl := Label.new()
+			slbl.text = str(side_pair[1])
+			slbl.add_theme_font_size_override("font_size", 11)
+			slbl.add_theme_color_override("font_color", TITLE_COLOR)
+			row.add_child(slbl)
+			var rdict: Dictionary = b_entry.get(skey, {}) if b_entry.get(skey) is Dictionary else {}
+			var any_dice := false
+			for c in ["yellow", "blue", "green", "red", "black", "white"]:
+				var cnt := int(rdict.get(c, 0))
+				if cnt <= 0:
+					continue
+				any_dice = true
+				var badge := PanelContainer.new()
+				var b_style := StyleBoxFlat.new()
+				var col: Color = COMBAT.COLOR_HEX[c]
+				b_style.bg_color = Color(col.r * 0.25, col.g * 0.25, col.b * 0.25, 0.95)
+				b_style.border_color = col if c != "black" else Color("adb5bd")
+				b_style.set_border_width_all(1)
+				b_style.set_corner_radius_all(4)
+				b_style.content_margin_left = 6
+				b_style.content_margin_right = 6
+				b_style.content_margin_top = 1
+				b_style.content_margin_bottom = 1
+				badge.add_theme_stylebox_override("panel", b_style)
+				var bl := Label.new()
+				bl.text = "%s%d" % [str(COMBAT.COLOR_LABELS[c]), cnt]
+				bl.add_theme_font_size_override("font_size", 11)
+				bl.add_theme_color_override("font_color", col if c != "black" else Color("dee2e6"))
+				badge.add_child(bl)
+				row.add_child(badge)
+			if not any_dice:
+				var none_lbl := Label.new()
+				none_lbl.text = "无"
+				none_lbl.add_theme_font_size_override("font_size", 11)
+				none_lbl.add_theme_color_override("font_color", MUTED_COLOR)
+				row.add_child(none_lbl)
 
 
 func _format_roll_summary(raw: Dictionary) -> String:
 	var parts := []
-	for c in ["yellow", "blue", "green", "red", "white", "black"]:
+	for c in ["yellow", "blue", "green", "red", "black", "white"]:
 		var cnt := int(raw.get(c, 0))
 		if cnt > 0:
 			parts.append("%s%d" % [str(COMBAT.COLOR_LABELS[c]), cnt])

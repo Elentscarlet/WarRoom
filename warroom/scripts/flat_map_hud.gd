@@ -14,6 +14,7 @@ const STOCKPILE_ICONS := [
 	["iron", "钢", preload("res://assets/resources/iron.png")],
 	["osr", "民用物资", preload("res://assets/resources/osr.png")],
 	["medals", "勋章", preload("res://assets/resources/sv.png")],
+	["relief", "救济物资", null],
 ]
 const TURN_ORDER_SLOTS := 7
 const PHASE_LABELS := {
@@ -107,6 +108,9 @@ var _bid_input: LineEdit
 var _bid_by_country: Dictionary = {}
 var _last_planning_round := 0
 var _confirm_planning_button: Button
+var _orders_highlight_phase := 0.0
+var _orders_highlight_was_active := false
+var _orders_highlight_redraw_accum := 0.0
 var _switch_country_button: MenuButton
 var _turn_order_slots: Array[PanelContainer] = []
 
@@ -435,6 +439,8 @@ func _on_country_selected(country_id: String) -> void:
 			for idx in range(popup.item_count):
 				popup.set_item_checked(idx, str(popup.get_item_metadata(idx)) == country_id)
 			_switch_country_button.show()
+	if _edit_button != null and _map != null:
+		_edit_button.visible = not _map.is_multiplayer_match
 	if _turn_order_title != null and _map != null and _map.current_phase == "":
 		_turn_order_title.text = "第 1 轮 · 经济结算中..."
 
@@ -455,6 +461,8 @@ func _on_match_state_updated(state: Dictionary) -> void:
 		_refresh_stockpile(_map.selected_country_id)
 		_refresh_status_bar(_map.selected_country_id)
 	_refresh_battle_reports()
+	if _edit_button != null and _map != null:
+		_edit_button.visible = not _map.is_multiplayer_match
 	if _battle_board != null and _map != null:
 		if _map.is_multiplayer_match and _battle_board.has_method("sync_server_sessions"):
 			_battle_board.sync_server_sessions(_map.combat_sessions)
@@ -511,6 +519,7 @@ func _add_orders_panel(parent: HBoxContainer) -> void:
 	_orders_panel.size_flags_vertical = Control.SIZE_SHRINK_END
 	_orders_panel.custom_minimum_size = Vector2(260.0, 0.0)
 	_orders_panel.add_theme_stylebox_override("panel", _box(PANEL_BACKGROUND, PANEL_BORDER, 12.0, 10.0))
+	_orders_panel.draw.connect(_draw_orders_panel_highlight)
 	_orders_panel.hide()
 	parent.add_child(_orders_panel)
 
@@ -639,6 +648,38 @@ func _add_orders_panel(parent: HBoxContainer) -> void:
 	_orders_list.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_orders_list.add_theme_constant_override("separation", 4)
 	container.add_child(_orders_list)
+
+
+func _render_merge_selection_controls(hint_text: String) -> void:
+	var multi_sel: Array[Dictionary] = _map.get_refit_selected_units()
+	if multi_sel.size() >= 2:
+		var first_u: Dictionary = multi_sel[0]
+		var f_tid := str(first_u.get("tile_id", ""))
+		var f_type := str(first_u.get("unit_type", ""))
+		var can_merge := true
+		var sum_str := 0
+		var ids := []
+		for su in multi_sel:
+			if str(su.get("tile_id", "")) != f_tid or str(su.get("unit_type", "")) != f_type:
+				can_merge = false
+			for v in su.get("strength", {}).values():
+				sum_str += int(v)
+			ids.append("#" + str(su.get("id", "")))
+		if can_merge and sum_str <= 8:
+			var merge_sel_btn := Button.new()
+			merge_sel_btn.text = "合并已选 %d 支 (%s, 合计%d)" % [multi_sel.size(), ",".join(ids), sum_str]
+			merge_sel_btn.custom_minimum_size = Vector2(0.0, 26.0)
+			merge_sel_btn.add_theme_font_size_override("font_size", 11)
+			merge_sel_btn.pressed.connect(func() -> void:
+				var target_id := str(multi_sel[0].get("id", ""))
+				for idx in range(1, multi_sel.size()):
+					_map.merge_units(str(multi_sel[idx].get("id", "")), target_id)
+				_map.clear_refit_selection()
+			)
+			_orders_list.add_child(merge_sel_btn)
+		else:
+			_orders_list.add_child(_label("已选 %d 支无法合并（需同地块、同兵种且合计≤8）" % multi_sel.size(), 11, Color("ff8787")))
+	_orders_list.add_child(_label(hint_text, 11, MUTED_COLOR))
 
 
 func _refresh_orders_list() -> void:
@@ -835,38 +876,6 @@ func _refresh_orders_list() -> void:
 		_render_merge_selection_controls("提示：左键/Ctrl+点或框选部队合并；右键点击己方兵牌拆分")
 		return
 
-
-func _render_merge_selection_controls(hint_text: String) -> void:
-		var multi_sel: Array[Dictionary] = _map.get_refit_selected_units()
-		if multi_sel.size() >= 2:
-			var first_u: Dictionary = multi_sel[0]
-			var f_tid := str(first_u.get("tile_id", ""))
-			var f_type := str(first_u.get("unit_type", ""))
-			var can_merge := true
-			var sum_str := 0
-			var ids := []
-			for su in multi_sel:
-				if str(su.get("tile_id", "")) != f_tid or str(su.get("unit_type", "")) != f_type:
-					can_merge = false
-				for v in su.get("strength", {}).values():
-					sum_str += int(v)
-				ids.append("#" + str(su.get("id", "")))
-			if can_merge and sum_str <= 8:
-				var merge_sel_btn := Button.new()
-				merge_sel_btn.text = "合并已选 %d 支 (%s, 合计%d)" % [multi_sel.size(), ",".join(ids), sum_str]
-				merge_sel_btn.custom_minimum_size = Vector2(0.0, 26.0)
-				merge_sel_btn.add_theme_font_size_override("font_size", 11)
-				merge_sel_btn.pressed.connect(func() -> void:
-					var target_id := str(multi_sel[0].get("id", ""))
-					for idx in range(1, multi_sel.size()):
-						_map.merge_units(str(multi_sel[idx].get("id", "")), target_id)
-					_map.clear_refit_selection()
-				)
-				_orders_list.add_child(merge_sel_btn)
-			else:
-				_orders_list.add_child(_label("已选 %d 支无法合并（需同地块、同兵种且合计≤8）" % multi_sel.size(), 11, Color("ff8787")))
-		_orders_list.add_child(_label(hint_text, 11, MUTED_COLOR))
-
 	if is_carrier:
 		var pending: Array = _map.carrier_pending_fleets
 		var my_cid := str(_map.selected_country_id)
@@ -1055,7 +1064,9 @@ func _refresh_stockpile(country_id: String) -> void:
 	var morale: Dictionary = _map.get_country_morale(country_id)
 	for resource_id in _stockpile_amounts:
 		var amount: Label = _stockpile_amounts[resource_id]
-		var val := int(morale.get("medals", 0)) if resource_id == "medals" else int(stockpile.get(resource_id, 0))
+		var val := int(morale.get("medals", 0)) if resource_id == "medals" else (
+			int(morale.get("relief", stockpile.get("relief", 0))) if resource_id == "relief" else int(stockpile.get(resource_id, 0))
+		)
 		amount.text = "%d" % val
 		amount.add_theme_font_size_override("font_size", mini(19, floori(44.0 / amount.text.length())))
 
@@ -1116,7 +1127,16 @@ func _add_stockpile(parent: HBoxContainer) -> void:
 		_player_stockpile.add_child(entry)
 
 		var icon := TextureRect.new()
-		icon.texture = resource[2]
+		var tex: Texture2D = resource[2] as Texture2D
+		if tex == null and str(resource[0]) == "relief":
+			if ResourceLoader.exists("res://assets/resources/relief.png"):
+				tex = load("res://assets/resources/relief.png") as Texture2D
+			if tex == null:
+				var abs_path := ProjectSettings.globalize_path("res://assets/resources/relief.png")
+				var img := Image.load_from_file(abs_path)
+				if img != null and not img.is_empty():
+					tex = ImageTexture.create_from_image(img)
+		icon.texture = tex
 		icon.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 		icon.custom_minimum_size = Vector2(34.0, 34.0)
 		icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
@@ -1136,8 +1156,104 @@ func _add_stockpile(parent: HBoxContainer) -> void:
 		_stockpile_amounts[resource[0]] = amount
 
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
 	_update_coordinates()
+	if _orders_panel != null:
+		var active_hl := _is_orders_action_incomplete()
+		if active_hl:
+			_orders_highlight_phase = fmod(_orders_highlight_phase + delta * 2.8, TAU)
+			if not _orders_highlight_was_active:
+				_orders_highlight_was_active = true
+				_orders_highlight_redraw_accum = 0.0
+				_orders_panel.queue_redraw()
+			else:
+				_orders_highlight_redraw_accum += delta
+				if _orders_highlight_redraw_accum >= 0.04:
+					_orders_highlight_redraw_accum = 0.0
+					_orders_panel.queue_redraw()
+		elif _orders_highlight_was_active:
+			_orders_highlight_was_active = false
+			_orders_highlight_redraw_accum = 0.0
+			_orders_panel.queue_redraw()
+
+
+func _is_orders_action_incomplete() -> bool:
+	if _orders_panel == null or not _orders_panel.visible or _map == null:
+		return false
+	var my_cid := str(_map.selected_country_id)
+	if my_cid.is_empty():
+		return false
+	var phase := str(_map.current_phase)
+	match phase:
+		"PLANNING":
+			if not _map.pending_turn_order_country.is_empty():
+				return str(_map.pending_turn_order_country) == my_cid
+			return not _map.is_planning_confirmed()
+		"MOVEMENT":
+			return str(_map.active_movement_country) == my_cid
+		"CARRIER_AIRCRAFT", "COMBAT", "REFIT_DEPLOY", "MORALE", "PRODUCTION":
+			return not _map.phase_confirmations.has(my_cid)
+	return false
+
+
+func _draw_orders_panel_highlight() -> void:
+	if not _is_orders_action_incomplete():
+		return
+	var sz := _orders_panel.size
+	if sz.x < 16.0 or sz.y < 16.0:
+		return
+	var inset := 1.5
+	var x0 := inset
+	var y0 := inset
+	var x1 := sz.x - inset
+	var y1 := sz.y - inset
+	var r := minf(12.0, minf(x1 - x0, y1 - y0) * 0.5)
+	var pts := PackedVector2Array()
+	var arc_steps := 6
+	var corners := [
+		[Vector2(x1 - r, y0 + r), -PI * 0.5, 0.0],
+		[Vector2(x1 - r, y1 - r), 0.0, PI * 0.5],
+		[Vector2(x0 + r, y1 - r), PI * 0.5, PI],
+		[Vector2(x0 + r, y0 + r), PI, PI * 1.5],
+	]
+	for c in corners:
+		var center: Vector2 = c[0]
+		var a0: float = c[1]
+		var a1: float = c[2]
+		for i in range(arc_steps + 1):
+			var ang := lerpf(a0, a1, float(i) / float(arc_steps))
+			pts.append(center + Vector2(cos(ang), sin(ang)) * r)
+	pts.append(pts[0])
+
+	var dash_len := 12.0
+	var gap_len := 8.0
+	var cycle := dash_len + gap_len
+	var dist_acc := 0.0
+	var breath := 0.5 + 0.5 * sin(_orders_highlight_phase)
+	var glow_col := Color(1.0, 0.83, 0.23, lerpf(0.08, 0.42, breath))
+	var dash_col := Color(1.0, 0.83, 0.23, lerpf(0.45, 1.0, breath))
+	var glow_w := lerpf(3.2, 6.2, breath)
+	for i in range(pts.size() - 1):
+		var a := pts[i]
+		var b := pts[i + 1]
+		var seg_len := a.distance_to(b)
+		if seg_len <= 0.001:
+			continue
+		var dir := (b - a) / seg_len
+		var pos := 0.0
+		while pos < seg_len:
+			var cycle_pos := fposmod(dist_acc + pos, cycle)
+			if cycle_pos < dash_len:
+				var take := minf(dash_len - cycle_pos, seg_len - pos)
+				var p0 := a + dir * pos
+				var p1 := a + dir * (pos + take)
+				_orders_panel.draw_line(p0, p1, glow_col, glow_w, true)
+				_orders_panel.draw_line(p0, p1, dash_col, 2.2, true)
+				pos += take
+			else:
+				var skip := minf(cycle - cycle_pos, seg_len - pos)
+				pos += skip
+		dist_acc += seg_len
 
 
 func _update_coordinates() -> void:
@@ -1296,6 +1412,15 @@ func _add_top_strip(parent: VBoxContainer) -> void:
 			display_modes.set_item_checked(idx, idx == id)
 		_map.set_unit_display_mode(str(display_modes.get_item_metadata(id)))
 	)
+
+	var main_menu_btn := Button.new()
+	main_menu_btn.name = "ReturnMainMenuButton"
+	main_menu_btn.text = "主界面"
+	main_menu_btn.tooltip_text = "返回主界面"
+	main_menu_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	main_menu_btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	main_menu_btn.pressed.connect(_on_return_to_main_menu)
+	settings_area.add_child(main_menu_btn)
 
 	var slots := HBoxContainer.new()
 	slots.name = "Slots"
@@ -1739,10 +1864,12 @@ func _add_controls(parent: HBoxContainer) -> void:
 	_add_button(buttons, "+", "放大", Callable(self, &"_on_zoom_in"), 36.0, 21)
 	_add_button(buttons, "−", "缩小", Callable(self, &"_on_zoom_out"), 36.0, 21)
 	_add_button(buttons, "重置", "重置视角", Callable(self, &"_on_reset"), 54.0, 14)
-	_basemap_button = _add_button(buttons, "地形图", "切换底图：地形图 / 示意图", Callable(self, &"_on_cycle_basemap"), 76.0, 14)
+	_basemap_button = _add_button(buttons, "地形图", "切换底图：地形图 / 省界图", Callable(self, &"_on_cycle_basemap"), 76.0, 14)
 	_add_toggle_button(buttons, "区划", "显示/隐藏地块划分", _toggle_overlays, 54.0)
 	_labels_button = _add_toggle_button(buttons, "编号", "显示/隐藏地块编号", _toggle_labels, 54.0)
 	_edit_button = _add_toggle_button(buttons, "编辑", "开启/关闭地块边界拖拽编辑（临时功能）", _toggle_edit_mode, 54.0)
+	if _map != null and _map.is_multiplayer_match:
+		_edit_button.hide()
 
 	var audio_row := HBoxContainer.new()
 	audio_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -1797,6 +1924,23 @@ func _on_reset() -> void:
 		_sfx.play("ui_click")
 	if _map != null:
 		_map.reset_view()
+
+
+func _on_return_to_main_menu() -> void:
+	var tree := get_tree()
+	if tree == null:
+		return
+	if tree.has_meta("multiplayer_client"):
+		var client: Variant = tree.get_meta("multiplayer_client")
+		tree.remove_meta("multiplayer_client")
+		if client is Node and is_instance_valid(client):
+			if client.has_method("disconnect_from_server"):
+				client.call("disconnect_from_server")
+			client.queue_free()
+	for meta_key in ["multiplayer_player_id", "multiplayer_initial_state"]:
+		if tree.has_meta(meta_key):
+			tree.remove_meta(meta_key)
+	tree.change_scene_to_file("res://scenes/main_menu.tscn")
 
 
 func _on_cycle_basemap() -> void:
@@ -2341,7 +2485,21 @@ func _render_production_panel() -> void:
 		else:
 			var t_opts: Array = _map.available_trades.get(cid, [])
 			if not t_opts.is_empty():
-				_orders_list.add_child(_label("中立国贸易（每轮限1次 · 5民=3钢=2油）：", 11, TITLE_COLOR))
+				var hdr_row := HBoxContainer.new()
+				hdr_row.add_theme_constant_override("separation", 3)
+				_orders_list.add_child(hdr_row)
+				hdr_row.add_child(_label("中立国贸易 (每轮1次):", 11, TITLE_COLOR))
+				for rate_pair in [["osr", 5], ["iron", 3], ["oil", 2]]:
+					var r_k: String = rate_pair[0]
+					var r_v: int = rate_pair[1]
+					var sep_txt := " " if r_k == "osr" else "="
+					hdr_row.add_child(_label("%s%d" % [sep_txt, r_v], 10, MUTED_COLOR))
+					var r_ico := TextureRect.new()
+					r_ico.texture = RES_HUD_ICONS.get(r_k)
+					r_ico.custom_minimum_size = Vector2(12.0, 12.0)
+					r_ico.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+					r_ico.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+					hdr_row.add_child(r_ico)
 				var r_names := {"oil": "油", "iron": "钢", "osr": "民"}
 				var r_blocks := {"oil": 2, "iron": 3, "osr": 5}
 				for opt in t_opts:
@@ -2354,19 +2512,33 @@ func _render_production_panel() -> void:
 					var n_name := str(t_tile.get("name_zh", n_tid))
 					var trow := HBoxContainer.new()
 					trow.add_theme_constant_override("separation", 4)
+					trow.alignment = BoxContainer.ALIGNMENT_CENTER
 					_orders_list.add_child(trow)
-					var tlbl := _label("%s %s(+%d%s)" % [n_tid, n_name, recv_amt, str(r_names.get(recv_r, recv_r))], 10, TEXT_COLOR)
-					tlbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					var tlbl := _label("%s %s +%d" % [n_tid, n_name, recv_amt], 10, TEXT_COLOR)
 					trow.add_child(tlbl)
+					var recv_ico := TextureRect.new()
+					recv_ico.texture = RES_HUD_ICONS.get(recv_r)
+					recv_ico.custom_minimum_size = Vector2(14.0, 14.0)
+					recv_ico.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+					recv_ico.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+					recv_ico.tooltip_text = "获得 %d %s" % [recv_amt, str(r_names.get(recv_r, recv_r))]
+					trow.add_child(recv_ico)
+					var spacer := Control.new()
+					spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					trow.add_child(spacer)
 					for g_r in ["oil", "iron", "osr"]:
 						if g_r == recv_r:
 							continue
 						var g_str: String = str(g_r)
 						var g_amt := int(r_blocks[g_str])
 						var tbtn := Button.new()
-						tbtn.text = "%d%s换" % [g_amt, str(r_names[g_str])]
-						tbtn.custom_minimum_size = Vector2(46.0, 20.0)
+						tbtn.text = "%d" % g_amt
+						tbtn.icon = RES_HUD_ICONS.get(g_str)
+						tbtn.expand_icon = true
+						tbtn.icon_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+						tbtn.custom_minimum_size = Vector2(44.0, 22.0)
 						tbtn.add_theme_font_size_override("font_size", 10)
+						tbtn.tooltip_text = "支付 %d %s 换取 %d %s" % [g_amt, str(r_names[g_str]), recv_amt, str(r_names.get(recv_r, recv_r))]
 						tbtn.disabled = int(sp.get(g_str, 0)) < g_amt
 						tbtn.pressed.connect(func() -> void:
 							_map.execute_trade(n_tid, g_str)

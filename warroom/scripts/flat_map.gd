@@ -221,12 +221,13 @@ const BASEMAP_VARIANTS := [
 		"labels": true,
 	},
 	{
-		"name": "示意图",
-		"path": "res://assets/MapChart_Map.svg",
-		"projection": "miller",
-		"lat_top": 85.1,
-		"lat_bottom": -62.6,
-		"labels": false,
+		"name": "省界图",
+		"path": "res://assets/world_provinces.svg",
+		"projection": "linear",
+		"lat_top": 90.0,
+		"lat_bottom": -90.0,
+		"south_offset": TERRAIN_SOUTH_OFFSET_DEGREES,
+		"labels": true,
 	},
 ]
 
@@ -406,7 +407,7 @@ func _apply_basemap_variant(variant: Dictionary, reset_camera: bool) -> void:
 
 
 func cycle_basemap() -> void:
-	apply_basemap((_basemap_index + 1) % BASEMAP_VARIANTS.size())
+	apply_basemap((_basemap_index + 1) % BASEMAP_VARIANTS.size(), false)
 
 
 func get_basemap_name() -> String:
@@ -964,7 +965,11 @@ func _load_tiles(enabled_ids: Dictionary) -> void:
 
 		var kind := str(item.get("kind", "land"))
 		var id := str(item.get("id", ""))
-		var outlines := _read_map_rings(item["outlines"], center_x) if item.has("outlines") else map_rings
+		var outlines: Array[PackedVector2Array] = map_rings
+		if kind == "sea" and item.has("outlines"):
+			var sea_outlines := _read_map_rings(item["outlines"], center_x)
+			if not sea_outlines.is_empty():
+				outlines = sea_outlines
 		if kind == "sea":
 			map_rings = _filter_valid_sea_rings(map_rings)
 			outlines = _filter_valid_sea_rings(outlines)

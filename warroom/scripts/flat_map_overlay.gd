@@ -3,7 +3,8 @@ extends Node2D
 const BORDER_SHADER := preload("res://shaders/flat_map_border.gdshader")
 const PATCH_SIZE := 768.0
 const OVERVIEW_MAX_ZOOM := 0.55
-const OVERVIEW_TOLERANCE := 0.8
+const DETAIL_TOLERANCE := 0.55
+const OVERVIEW_TOLERANCE := 1.5
 const BORDER_PADDING := 30.0
 
 class MeshBatch:
@@ -71,8 +72,9 @@ func add_tile(id: String, fills: Array, outlines: Array, fill: Color, border: Co
 	for ring_data in outlines:
 		var ring: PackedVector2Array = ring_data
 		var patch := _patch_at(patches, ring)
-		patch[1].add_outline(ring)
-		var reduced := _simplify_outline(ring)
+		var detail_ring := _simplify_outline(ring, DETAIL_TOLERANCE) if ring.size() > 24 else ring
+		patch[1].add_outline(detail_ring if detail_ring.size() >= 3 else ring)
+		var reduced := _simplify_outline(detail_ring if detail_ring.size() >= 3 else ring, OVERVIEW_TOLERANCE)
 		if reduced.size() >= 3:
 			patch[2].add_outline(reduced)
 
@@ -125,8 +127,9 @@ func update_tile(id: String, fills: Array, outlines: Array) -> void:
 	for ring_data in outlines:
 		var ring: PackedVector2Array = ring_data
 		var patch := _patch_at(patches, ring)
-		patch[1].add_outline(ring)
-		var reduced := _simplify_outline(ring)
+		var detail_ring := _simplify_outline(ring, DETAIL_TOLERANCE) if ring.size() > 24 else ring
+		patch[1].add_outline(detail_ring if detail_ring.size() >= 3 else ring)
+		var reduced := _simplify_outline(detail_ring if detail_ring.size() >= 3 else ring, OVERVIEW_TOLERANCE)
 		if reduced.size() >= 3:
 			patch[2].add_outline(reduced)
 
@@ -212,7 +215,7 @@ func _patch_at(patches: Dictionary, points: PackedVector2Array) -> Array:
 	return patches[key]
 
 
-func _simplify_outline(ring: PackedVector2Array) -> PackedVector2Array:
+func _simplify_outline(ring: PackedVector2Array, tolerance: float = OVERVIEW_TOLERANCE) -> PackedVector2Array:
 	# Simplify strokes only. Both sides of a land/sea border still fill to
 	# their original coordinates, including narrow water and island holes.
 	var count := ring.size()
@@ -222,15 +225,16 @@ func _simplify_outline(ring: PackedVector2Array) -> PackedVector2Array:
 	keep[0] = 1
 	keep[last] = 1
 	var spans: Array[Vector2i] = [Vector2i(0, last)]
+	var max_distance := tolerance * tolerance
 	while not spans.is_empty():
 		var span: Vector2i = spans.pop_back()
 		var far := -1
-		var max_distance := OVERVIEW_TOLERANCE * OVERVIEW_TOLERANCE
+		var best_dist := max_distance
 		for index in range(span.x + 1, span.y):
 			var closest := Geometry2D.get_closest_point_to_segment(ring[index], ring[span.x], ring[span.y])
 			var distance := ring[index].distance_squared_to(closest)
-			if distance > max_distance:
-				max_distance = distance
+			if distance > best_dist:
+				best_dist = distance
 				far = index
 		if far >= 0:
 			keep[far] = 1

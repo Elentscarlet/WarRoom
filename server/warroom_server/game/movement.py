@@ -38,7 +38,7 @@ def update_conflict_markers(
         if _unit_total_strength(unit) > 0:
             countries_by_tile.setdefault(unit.tile_id, set()).add(country_id)
             t_obj = tiles.get(unit.tile_id)
-            if t_obj is not None and t_obj.is_sea and int(unit.strength.get("bmr", 0)) > 0:
+            if t_obj is not None and t_obj.is_sea and unit.unit_type == UnitType.AIR_FORCE:
                 bombers_by_sea.setdefault(unit.tile_id, set()).add(country_id)
 
     owner_by_tile: dict[str, str] = {}
@@ -58,14 +58,14 @@ def update_conflict_markers(
         if not has_conflict and not tile.is_sea and not tile.is_impassable and countries is not None:
             l_owner = owner_by_tile.get(tid)
             if l_owner is not None:
-                has_enemy_army = any(
+                has_enemy_attacker = any(
                     u.tile_id == tid
-                    and u.unit_type == UnitType.ARMY
+                    and u.unit_type in (UnitType.ARMY, UnitType.AIR_FORCE)
                     and _unit_total_strength(u) > 0
                     and are_enemies(uc, l_owner, pact_active=pact_active)
                     for (uc, _), u in units.items()
                 )
-                if has_enemy_army:
+                if has_enemy_attacker:
                     has_conflict = True
         if not has_conflict and tile.is_sea and tid in bombers_by_sea:
             raiders = bombers_by_sea[tid]

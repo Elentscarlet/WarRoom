@@ -119,7 +119,7 @@ static func can_hit_token(color: String, tok: Dictionary, stage: String, allow_e
 		"red":
 			return troop in ["bmr", "BB"]
 		"white":
-			return hp == 1 and troop != "SS"
+			return hp == 1 and troop != "SS" and not (troop == "inf" and str(tok.get("stance", "")) == "进攻")
 		"black":
 			return true
 	return false
@@ -141,7 +141,7 @@ static func filter_allocatable_hits(
 		return {"effective": {}, "missed": {}}
 	var effective := {}
 	var missed := {}
-	for c in ["yellow", "blue", "green", "red", "white", "black"]:
+	for c in ["yellow", "blue", "green", "red", "black", "white"]:
 		var cnt := int(raw_hits.get(c, 0))
 		if cnt <= 0:
 			continue
@@ -150,10 +150,25 @@ static func filter_allocatable_hits(
 			continue
 		var allow_escort := (stage == "surface" and has_escortable_capital(defender_tokens, c))
 		var has_target := false
-		for tok in defender_tokens:
-			if can_hit_token(c, tok, stage, allow_escort):
-				has_target = true
-				break
+		if c == "white":
+			for tok in defender_tokens:
+				var hp := int(tok.get("hp", 0))
+				var tr := str(tok.get("troop", ""))
+				var st := str(tok.get("stance", ""))
+				if hp <= 0 or bool(tok.get("escaped", false)):
+					continue
+				if stage == "air" and not (tr in ["bmr", "ftr"]):
+					continue
+				if stage != "air" and (tr in ["bmr", "ftr"]):
+					continue
+				if tr != "SS" and not (tr == "inf" and st == "进攻"):
+					has_target = true
+					break
+		else:
+			for tok in defender_tokens:
+				if can_hit_token(c, tok, stage, allow_escort):
+					has_target = true
+					break
 		if has_target:
 			effective[c] = cnt
 		else:
@@ -213,7 +228,7 @@ static func auto_allocate_unambiguous_hits(
 	var changed := true
 	while changed:
 		changed = false
-		for c in ["yellow", "blue", "green", "red", "white", "black"]:
+		for c in ["yellow", "blue", "green", "red", "black", "white"]:
 			while int(hits.get(c, 0)) > 0:
 				var allow_escort := (stage == "surface" and has_escortable_capital(side_tokens, c))
 				var slot_map := {}
@@ -224,6 +239,14 @@ static func auto_allocate_unambiguous_hits(
 							slot_map[key] = []
 						slot_map[key].append(tok)
 				if slot_map.is_empty():
+					var has_earlier := false
+					if c == "white":
+						for pc in ["yellow", "blue", "green", "red", "black"]:
+							if int(hits.get(pc, 0)) > 0:
+								has_earlier = true
+								break
+					if has_earlier:
+						break
 					hits.erase(c)
 					changed = true
 					break

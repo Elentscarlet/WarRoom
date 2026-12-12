@@ -111,8 +111,7 @@
         "unit_type": "navy",
         "strength": {
           "CR": 2,
-          "SS": 1,
-          "CV": 1
+          "SS": 1
         }
       },
       {
@@ -324,8 +323,7 @@
         "unit_type": "navy",
         "strength": {
           "CR": 1,
-          "SS": 1,
-          "CV": 1
+          "SS": 1
         }
       }
     ],

@@ -208,6 +208,7 @@ class GameEngine:
                     next_neutral_def.extend(spawned)
 
         next_pending_carrier = self._state.carrier_pending_fleets
+        next_confs = self._state.phase_confirmations
         if next_round_state.phase == Phase.CARRIER_AIRCRAFT:
             next_pending_carrier = _pending_carrier_fleets(updated_units)
             if not next_pending_carrier:
@@ -216,6 +217,8 @@ class GameEngine:
                     expected_round=next_round_state.round_number,
                     expected_phase=Phase.CARRIER_AIRCRAFT,
                 )
+            else:
+                next_confs = self._auto_carrier_confirmations(next_round_state.phase, next_pending_carrier)
         if next_round_state.phase == Phase.COMBAT:
             next_tiles = _update_conflict_markers(
                 next_tiles, updated_units, updated_countries, pact_active=self._state.pact_active
@@ -231,6 +234,7 @@ class GameEngine:
             movement_turn_index=next_index,
             movement_log=(*self._state.movement_log, entry),
             carrier_pending_fleets=next_pending_carrier,
+            phase_confirmations=next_confs,
             round_extra_stress=next_extra_stress,
             round_neutral_defense_units=tuple(next_neutral_def),
         )
@@ -1426,6 +1430,7 @@ class GameEngine:
             player_id,
         )
         next_pending_carrier = self._state.carrier_pending_fleets
+        next_confs = self._state.phase_confirmations
         if next_round_state.phase == Phase.CARRIER_AIRCRAFT:
             next_pending_carrier = _pending_carrier_fleets(self._state.units)
             if not next_pending_carrier:
@@ -1434,6 +1439,8 @@ class GameEngine:
                     expected_round=next_round_state.round_number,
                     expected_phase=Phase.CARRIER_AIRCRAFT,
                 )
+            else:
+                next_confs = self._auto_carrier_confirmations(next_round_state.phase, next_pending_carrier)
         next_tiles = (
             _update_conflict_markers(self._state.tiles, self._state.units, self._state.countries)
             if next_round_state.phase == Phase.COMBAT
@@ -1448,6 +1455,7 @@ class GameEngine:
             movement_turn_index=next_index,
             movement_log=(*self._state.movement_log, entry),
             carrier_pending_fleets=next_pending_carrier,
+            phase_confirmations=next_confs,
         )
         return self._state
 
@@ -2688,6 +2696,17 @@ class GameEngine:
         )
         return self._state
 
+    def _auto_carrier_confirmations(
+        self, phase: Phase, pending_carrier: tuple
+    ) -> tuple[str, ...]:
+        if phase != Phase.CARRIER_AIRCRAFT:
+            return ()
+        pending_cids = {
+            str(entry["country_id"] if isinstance(entry, Mapping) else entry[0])
+            for entry in pending_carrier
+        }
+        return tuple(cid for cid in self._state.countries if cid not in pending_cids)
+
     def _toggle_phase_confirmation(
         self, country_id: str, expected_phase: Phase, on_all_confirmed
     ) -> MatchState:
@@ -2843,6 +2862,11 @@ class GameEngine:
                         expected_phase=Phase.CARRIER_AIRCRAFT,
                     )
 
+        next_confs = (
+            self._auto_carrier_confirmations(next_round_state.phase, next_pending_carrier)
+            if next_round_state.phase == Phase.CARRIER_AIRCRAFT
+            else self._state.phase_confirmations
+        )
         next_tiles = (
             _update_conflict_markers(
                 self._state.tiles,
@@ -2866,6 +2890,7 @@ class GameEngine:
             movement_turn_index=next_turn_index,
             movement_log=next_log,
             carrier_pending_fleets=next_pending_carrier,
+            phase_confirmations=next_confs,
         )
         return self._state
 
