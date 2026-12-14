@@ -111,3 +111,4 @@ class Tile:
     neutral_invaded: bool = False
     is_impassable: bool = False
     is_capital: bool = False
+    bomb_tokens: int = 0

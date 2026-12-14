@@ -37,6 +37,8 @@ class MatchState:
     pending_resource_discard: dict[str, int] = field(default_factory=dict)
     pending_desertions: dict[str, int] = field(default_factory=dict)
     raided_sea_tiles: tuple[str, ...] = ()
+    raided_sea_targets: tuple[str, ...] = ()
+    combat_start_contested_sea_tiles: tuple[str, ...] = ()
     completed_sea_raids: tuple[dict, ...] = ()
     round_traded_countries: tuple[str, ...] = ()
     phase_confirmations: tuple[str, ...] = ()
@@ -50,6 +52,7 @@ class MatchState:
     pact_broken_round: int | None = None
     round_extra_stress: dict[str, int] = field(default_factory=dict)
     round_neutral_defense_units: tuple[tuple[str, str], ...] = ()
+    morale_status_reduced_countries: tuple[str, ...] = ()
     game_winner: str | None = None
     game_over_reason: str = ""
     combat_sessions: dict[str, dict] = field(default_factory=dict)
@@ -136,6 +139,7 @@ class MatchState:
             },
             "round_lost_tile_vp": dict(self.round_lost_tile_vp),
             "morale_resolving_penalties": self.morale_resolving_penalties,
+            "morale_status_reduced_countries": list(self.morale_status_reduced_countries),
             "pending_resource_discard": dict(self.pending_resource_discard),
             "pending_desertions": dict(self.pending_desertions),
             "pending_sea_raids": self._compute_pending_sea_raids(viewer_player_id),
@@ -172,6 +176,9 @@ class MatchState:
             "disabled_railway_tiles": [
                 tid for tid, tile in self.tiles.items() if not tile.is_sea and not tile.railway_usable
             ],
+            "bombed_tiles": {
+                tid: tile.bomb_tokens for tid, tile in self.tiles.items() if tile.bomb_tokens > 0
+            },
             "pact_active": self.pact_active,
             "pact_broken_by": self.pact_broken_by,
             "game_winner": self.game_winner,
@@ -233,6 +240,8 @@ class MatchState:
             self.units,
             self.raided_sea_tiles,
             pact_active=self.pact_active,
+            combat_start_contested_sea_tiles=self.combat_start_contested_sea_tiles,
+            raided_sea_targets=self.raided_sea_targets,
         )
         return self._filter_raids_for_viewer(all_raids, viewer_player_id)
 
@@ -266,6 +275,8 @@ def compute_pending_sea_raids(
     raided_sea_tiles: tuple[str, ...],
     *,
     pact_active: bool = False,
+    combat_start_contested_sea_tiles: tuple[str, ...] = (),
+    raided_sea_targets: tuple[str, ...] = (),
 ) -> list[dict]:
     if phase != Phase.COMBAT:
         return []
@@ -276,8 +287,10 @@ def compute_pending_sea_raids(
 
     raids: list[dict] = []
     raided_set = set(raided_sea_tiles)
+    contested_set = set(combat_start_contested_sea_tiles)
+    raided_tgt_set = set(raided_sea_targets)
     for sea_tid, sea_tile in tiles.items():
-        if not sea_tile.is_sea or sea_tile.in_conflict or sea_tid in raided_set:
+        if not sea_tile.is_sea or sea_tile.in_conflict or sea_tid in raided_set or sea_tid in contested_set:
             continue
         present_cids: set[str] = set()
         dice_count = 0
@@ -302,24 +315,10 @@ def compute_pending_sea_raids(
         raider_countries = sorted(cid for cid in countries if cid in raider_alliance)
         targets: list[dict] = []
 
-        # Enemy ports connected to this sea tile
-        for l_tid, l_tile in tiles.items():
-            if l_tile.is_sea or not l_tile.ports or not l_tile.port_usable:
-                continue
-            l_owner = owner_by_tile.get(l_tid)
-            if l_owner is None or not are_enemies(raider_cid, l_owner, pact_active=pact_active):
-                continue
-            for p in l_tile.ports:
-                if p.sea_tile == sea_tid:
-                    targets.append({
-                        "kind": "port",
-                        "owner": l_owner,
-                        "label": f"{l_tid}港口",
-                        "resources": _resources_to_dict(p.production),
-                    })
-
-        # Enemy convoy fleets in this sea tile
+        # Enemy convoy fleets in this sea tile (independent of port tiles)
         for conv in sea_tile.convoys:
+            if f"{sea_tid}:{conv.country_id}" in raided_tgt_set:
+                continue
             if are_enemies(raider_cid, conv.country_id, pact_active=pact_active):
                 targets.append({
                     "kind": "convoy",

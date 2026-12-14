@@ -167,9 +167,9 @@ def apply_status_penalties(
     tiles: Mapping[str, Tile],
     units: Mapping[tuple[str, str], Unit],
 ) -> tuple[dict[str, Country], dict[str, Tile], dict[str, int], dict[str, int]]:
+    unrest_idx = STATUS_ORDER.index(CountryStatus.LABOR_AND_CIVIL_UNREST)
     infra_idx = STATUS_ORDER.index(CountryStatus.DYSFUNCTIONAL_INFRASTRUCTURE)
     supply_idx = STATUS_ORDER.index(CountryStatus.SUPPLY_LINES_DISRUPTED)
-    collapse_idx = STATUS_ORDER.index(CountryStatus.ECONOMIC_COLLAPSE)
 
     next_countries: dict[str, Country] = {}
     pending_discard: dict[str, int] = {}
@@ -178,7 +178,6 @@ def apply_status_penalties(
     owner_by_tile: dict[str, str] = {}
     for cid, country in countries.items():
         s_idx = STATUS_ORDER.index(country.status)
-        collapsed = s_idx >= collapse_idx
         max_orders = (
             max(0, country.base_max_orders - 3)
             if s_idx >= supply_idx
@@ -186,18 +185,17 @@ def apply_status_penalties(
         )
         next_countries[cid] = replace(
             country,
-            is_collapsed=collapsed,
             max_planning_orders=max_orders,
         )
         for tid in country.tile_ids:
             owner_by_tile[tid] = cid
 
-        if country.status == CountryStatus.LABOR_AND_CIVIL_UNREST:
+        if s_idx >= unrest_idx and not country.is_collapsed:
             sp = country.stockpile
             total_sp = sp.oil + sp.iron + sp.osr
             if total_sp > 0:
                 pending_discard[cid] = min(3, total_sp)
-        elif country.status == CountryStatus.MASS_DESERTIONS:
+        if country.status == CountryStatus.MASS_DESERTIONS and not country.is_collapsed:
             if country.stress > 0:
                 total_troops = sum(
                     sum(u.strength.values())
@@ -216,10 +214,11 @@ def apply_status_penalties(
         infra_broken = False
         if owner_cid is not None and owner_cid in next_countries:
             infra_broken = STATUS_ORDER.index(next_countries[owner_cid].status) >= infra_idx
+        is_bombed = tile.bomb_tokens > 0
         next_tiles[tid] = replace(
             tile,
-            railway_usable=not infra_broken,
-            port_usable=not infra_broken,
+            railway_usable=(not infra_broken) and (not is_bombed),
+            port_usable=(not infra_broken) and (not is_bombed),
         )
 
     return next_countries, next_tiles, pending_discard, pending_desertion

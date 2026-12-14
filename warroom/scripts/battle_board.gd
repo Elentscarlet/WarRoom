@@ -13,9 +13,17 @@ signal pending_deployment_destroyed(country_id: String, tile_id: String, troop: 
 signal server_combat_action(action: String, payload: Dictionary)
 
 var multiplayer_mode := false
+var solo_hotseat := false
 
 const UNIT_SYMBOLS := preload("res://scripts/unit_symbols.gd")
 const COMBAT := preload("res://scripts/battle_combat.gd")
+const COMBAT_ICON_PATHS := {
+	"air": "res://assets/resources/combat_air.png",
+	"sea": "res://assets/resources/combat_sea.png",
+	"land": "res://assets/resources/combat_land.png",
+	"bomb": "res://assets/resources/combat_bomb.png",
+}
+var _combat_icon_cache: Dictionary = {}
 
 const PANEL_BG := Color("091725f2")
 const PANEL_BORDER := Color("385465")
@@ -39,7 +47,6 @@ const LAND_SLOTS := [
 ]
 
 const OCEAN_SLOTS := [
-	{"row": 11, "troop": "bmr", "stance": "港口轰炸", "air": 1, "surface": 4, "surface_label": "轰炸", "hp": 2, "accent": Color("b94038")},
 	{"row": 10, "troop": "bmr", "stance": "对海轰炸", "air": 1, "surface": 3, "surface_label": "对海", "hp": 2, "accent": Color("b94038")},
 	{"row": 9, "troop": "ftr", "stance": "制空", "air": 3, "surface": 0, "surface_label": "对海", "hp": 2, "accent": Color("478a4e")},
 	{"row": 8, "troop": "ftr", "stance": "对海", "air": 0, "surface": 3, "surface_label": "对海", "hp": 2, "accent": Color("478a4e")},
@@ -162,7 +169,7 @@ class BattleSlotControl extends Control:
 				label_str = "%s·%s" % [str(TROOP_LABELS.get(troop, troop)), stance] if c_idx == (col_count - 1 if side == "axis" else 0) else "完整"
 			elif hp_val == 1:
 				cell_bg = Color(accent.r * 0.16, accent.g * 0.12, accent.b * 0.12, 0.90)
-				label_str = "受伤"
+				label_str = "潜航" if troop == "SS" else "受伤"
 			else:
 				cell_bg = Color(accent.r * 0.19, accent.g * 0.17, accent.b * 0.12, 0.90)
 				label_str = "受损"
@@ -227,6 +234,7 @@ var _current_units: Array = []
 var _my_country_id := ""
 var _slot_stats: Dictionary = {}
 var _stockpiles: Dictionary = {}
+var _pending_deployments: Dictionary = {}
 var _repair_mode := false
 var _repair_resource := "osr"
 
@@ -234,6 +242,7 @@ var _placements_by_tile: Dictionary = {}  # tile_id -> Array[Dictionary] (all to
 var _confirmed_by_tile: Dictionary = {}
 var _participants_by_tile: Dictionary = {}
 var _combat_by_tile: Dictionary = {}  # tile_id -> { stage, rolled, pending_hits: {axis:{}, allies:{}}, active_color, adv, log }
+var _pending_target_choices: Array[Dictionary] = []  # disambiguate multi-country/unit slot targets
 
 
 func _ready() -> void:
@@ -448,6 +457,12 @@ func set_stockpiles(stockpiles: Dictionary) -> void:
 		_refresh_all()
 
 
+func set_pending_deployments(deps: Dictionary) -> void:
+	_pending_deployments = deps.duplicate(true)
+	if visible:
+		_refresh_all()
+
+
 func _is_my_locked() -> bool:
 	if _current_tile_id.is_empty() or _my_country_id.is_empty():
 		return false
@@ -642,41 +657,77 @@ func _make_slot(side: String, sd: Dictionary) -> BattleSlotControl:
 	return slot
 
 
+func _get_combat_icon(key: String) -> Texture2D:
+	if _combat_icon_cache.has(key):
+		return _combat_icon_cache[key] as Texture2D
+	var path := str(COMBAT_ICON_PATHS.get(key, ""))
+	var tex: Texture2D = null
+	if not path.is_empty():
+		if ResourceLoader.exists(path):
+			tex = ResourceLoader.load(path) as Texture2D
+		if tex == null:
+			var abs_path := ProjectSettings.globalize_path(path)
+			if FileAccess.file_exists(abs_path):
+				var img := Image.load_from_file(abs_path)
+				if img != null and not img.is_empty():
+					tex = ImageTexture.create_from_image(img)
+	_combat_icon_cache[key] = tex
+	return tex
+
+
+func _make_stat_badge(tex: Texture2D, val: int, tooltip: String) -> Control:
+	var wrap := Control.new()
+	wrap.custom_minimum_size = Vector2(60.0, 62.0)
+	wrap.tooltip_text = tooltip
+
+	var icon := TextureRect.new()
+	icon.texture = tex
+	icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	icon.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	icon.set_anchors_preset(Control.PRESET_FULL_RECT)
+	icon.modulate = Color(1.0, 1.0, 1.0, 1.0) if val > 0 else Color(1.0, 1.0, 1.0, 0.32)
+	wrap.add_child(icon)
+
+	var num := Label.new()
+	num.text = str(val)
+	num.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	num.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	num.set_anchors_preset(Control.PRESET_FULL_RECT)
+	num.offset_bottom = -8.0
+	num.add_theme_font_size_override("font_size", 25)
+	num.add_theme_color_override("font_color", Color("fff8e7") if val > 0 else Color("adb5bd"))
+	num.add_theme_constant_override("outline_size", 15)
+	num.add_theme_color_override("font_outline_color", Color("11161b"))
+	wrap.add_child(num)
+	return wrap
+
+
 func _make_stats_cell(sd: Dictionary) -> PanelContainer:
 	var box := PanelContainer.new()
-	box.custom_minimum_size = Vector2(148.0, 0.0)
+	box.custom_minimum_size = Vector2(148.0, 66.0)
 	var s := StyleBoxFlat.new()
 	s.bg_color = Color("102232")
 	s.border_color = sd["accent"]
 	s.set_border_width_all(1)
 	s.set_corner_radius_all(4)
+	s.content_margin_left = 4
+	s.content_margin_right = 4
+	s.content_margin_top = 2
+	s.content_margin_bottom = 2
 	box.add_theme_stylebox_override("panel", s)
 
 	var h := HBoxContainer.new()
 	h.alignment = BoxContainer.ALIGNMENT_CENTER
-	h.add_theme_constant_override("separation", 6)
+	h.add_theme_constant_override("separation", 8)
 	box.add_child(h)
 
-	var air_lbl := Label.new()
-	air_lbl.text = "空%d" % int(sd["air"])
-	air_lbl.add_theme_font_size_override("font_size", 11)
-	air_lbl.add_theme_color_override("font_color", Color("f8f9fa") if int(sd["air"]) > 0 else Color("5c7382"))
-	h.add_child(air_lbl)
+	var air_val := int(sd["air"])
+	h.add_child(_make_stat_badge(_get_combat_icon("air"), air_val, "对空: %d" % air_val))
 
-	var surf_lbl := Label.new()
-	surf_lbl.text = "%s%d" % [str(sd["surface_label"]), int(sd["surface"])]
-	surf_lbl.add_theme_font_size_override("font_size", 11)
-	var surf_col := Color("f59f00") if int(sd["surface"]) > 0 else Color("5c7382")
-	if _current_is_sea and int(sd["surface"]) > 0:
-		surf_col = Color("66d9e8")
-	surf_lbl.add_theme_color_override("font_color", surf_col)
-	h.add_child(surf_lbl)
-
-	var hp_lbl := Label.new()
-	hp_lbl.text = "血%d" % int(sd["hp"])
-	hp_lbl.add_theme_font_size_override("font_size", 11)
-	hp_lbl.add_theme_color_override("font_color", Color("8ce99a"))
-	h.add_child(hp_lbl)
+	var surf_val := int(sd["surface"])
+	var surf_lbl_txt := str(sd["surface_label"])
+	var surf_key := "bomb" if surf_lbl_txt.contains("轰炸") else ("sea" if _current_is_sea else "land")
+	h.add_child(_make_stat_badge(_get_combat_icon(surf_key), surf_val, "%s: %d" % [surf_lbl_txt, surf_val]))
 	return box
 
 
@@ -692,35 +743,49 @@ func _refresh_all() -> void:
 	var locked := _is_my_locked()
 	var st_dict: Dictionary = _combat_by_tile.get(_current_tile_id, {})
 	var stage := str(st_dict.get("stage", "setup"))
+	var cur_participants: Array = _participants_by_tile.get(_current_tile_id, [])
+	var is_participant := solo_hotseat or (not _my_country_id.is_empty() and cur_participants.has(_my_country_id))
 	if _confirm_btn != null:
-		_confirm_btn.disabled = stage != "setup"
+		_confirm_btn.disabled = (stage != "setup") or not is_participant
 		_confirm_btn.text = "取消确认" if locked else "确认"
 	if _reset_btn != null:
-		_reset_btn.disabled = locked or stage != "setup"
+		_reset_btn.disabled = locked or (stage != "setup") or not is_participant
 
 	var by_side := _tokens_by_side()
-	var adv := COMBAT.compute_force_advantage(by_side, _current_is_sea)
+	var srv_adv: Variant = st_dict.get("surface_advantage", null)
+	var adv := str(srv_adv) if (srv_adv != null and not str(srv_adv).is_empty()) else COMBAT.compute_force_advantage(by_side, _current_is_sea)
 	var adv_text := "轴心优势" if adv == "axis" else ("同盟优势" if adv == "allies" else "兵种均势")
 
 	var ax_air := COMBAT.compute_stage_power(by_side["axis"], "air", _slot_stats)
 	var ax_bmb := COMBAT.compute_stage_power(by_side["axis"], "bombing", _slot_stats)
-	var ax_port := 2 if (_current_is_sea and _has_port_support("axis") and _has_alive_tokens(by_side["axis"])) else 0
+	var ax_port := 2 if (_current_is_sea and _has_port_support("axis") and _has_alive_navy_tokens(by_side["axis"])) else 0
 	var ax_srf := mini(COMBAT.MAX_DICE_PER_STAGE, COMBAT.compute_stage_power(by_side["axis"], "surface", _slot_stats) + ax_port)
 	var al_air := COMBAT.compute_stage_power(by_side["allies"], "air", _slot_stats)
 	var al_bmb := COMBAT.compute_stage_power(by_side["allies"], "bombing", _slot_stats)
-	var al_port := 2 if (_current_is_sea and _has_port_support("allies") and _has_alive_tokens(by_side["allies"])) else 0
+	var al_port := 2 if (_current_is_sea and _has_port_support("allies") and _has_alive_navy_tokens(by_side["allies"])) else 0
 	var al_srf := mini(COMBAT.MAX_DICE_PER_STAGE, COMBAT.compute_stage_power(by_side["allies"], "surface", _slot_stats) + al_port)
 	var srf_lbl := "海" if _current_is_sea else "地"
 	var ax_p_txt := "(+2港)" if ax_port > 0 else ""
 	var al_p_txt := "(+2港)" if al_port > 0 else ""
 
 	_stage_label.text = str(STAGE_TITLES.get(stage, stage))
-	_power_label.text = "轴心[空%d/轰%d/%s%d%s]  vs  同盟[空%d/轰%d/%s%d%s]  ·  %s" % [
-		ax_air, ax_bmb, srf_lbl, ax_srf, ax_p_txt, al_air, al_bmb, srf_lbl, al_srf, al_p_txt, adv_text
-	]
+	var locked_tot: Variant = st_dict.get("stage_total_dice", null)
+	var rem_d: Dictionary = st_dict.get("remaining_dice", {"axis": 0, "allies": 0})
+	if bool(st_dict.get("rolled", false)) and locked_tot is Dictionary:
+		var tot_d := locked_tot as Dictionary
+		_power_label.text = "本阶段锁定[轴心%d(剩%d) vs 同盟%d(剩%d)]  ·  %s" % [
+			int(tot_d.get("axis", 0)), int(rem_d.get("axis", 0)),
+			int(tot_d.get("allies", 0)), int(rem_d.get("allies", 0)), adv_text
+		]
+	else:
+		_power_label.text = "轴心[空%d/轰%d/%s%d%s]  vs  同盟[空%d/轰%d/%s%d%s]  ·  %s" % [
+			ax_air, ax_bmb, srf_lbl, ax_srf, ax_p_txt, al_air, al_bmb, srf_lbl, al_srf, al_p_txt, adv_text
+		]
 
 	var my_side := "axis" if AXIS_COUNTRIES.has(_my_country_id) else "allies"
+	var enemy_side := "allies" if my_side == "axis" else "axis"
 	var pending_hits: Dictionary = st_dict.get("pending_hits", {"axis": {}, "allies": {}})
+	var attack_hits: Dictionary = pending_hits.get(enemy_side, {})
 	var my_hits: Dictionary = pending_hits.get(my_side, {})
 	var black_bmb: Dictionary = st_dict.get("pending_black_bombing", {"axis": 0, "allies": 0})
 	var my_black_bmb := int(black_bmb.get(my_side, 0))
@@ -730,14 +795,38 @@ func _refresh_all() -> void:
 	if _roll_btn != null:
 		if stage == "setup":
 			_roll_btn.visible = false
+		elif not is_participant:
+			_roll_btn.visible = true
+			_roll_btn.disabled = true
+			_roll_btn.text = "观战中（非参战方）"
 		elif stage == "done":
 			_roll_btn.visible = true
-			_roll_btn.disabled = false
-			_roll_btn.text = "整理战场并结算"
+			var rep_confs: Array = st_dict.get("repair_confirmations", [])
+			if solo_hotseat:
+				var rep_cid := _active_repair_country(st_dict)
+				var rem_rep := _pending_repair_countries(st_dict)
+				_roll_btn.disabled = false
+				if rem_rep.size() > 1:
+					_roll_btn.text = "确认%s修理/弃修 (%d/%d)" % [rep_cid, rep_confs.size(), rep_confs.size() + rem_rep.size()]
+				elif rem_rep.size() == 1:
+					_roll_btn.text = "确认%s修理并结算" % rep_cid
+				else:
+					_roll_btn.text = "整理战场并结算"
+			elif multiplayer_mode and rep_confs.has(_my_country_id):
+				_roll_btn.disabled = true
+				_roll_btn.text = "已确认修理，等待对方"
+			else:
+				_roll_btn.disabled = false
+				_roll_btn.text = "整理战场并结算"
 		elif not bool(st_dict.get("rolled", false)):
 			_roll_btn.visible = true
 			_roll_btn.disabled = false
-			_roll_btn.text = "掷骰计算"
+			if multiplayer_mode and not solo_hotseat:
+				var rconfs: Array = st_dict.get("roll_confirmations", [])
+				var p_cnt := maxi(1, (_participants_by_tile.get(_current_tile_id, []) as Array).size())
+				_roll_btn.text = ("取消掷骰 (%d/%d)" if rconfs.has(_my_country_id) else "确认掷骰 (%d/%d)") % [rconfs.size(), p_cnt]
+			else:
+				_roll_btn.text = "掷骰计算"
 		elif not any_pending:
 			_roll_btn.visible = true
 			_roll_btn.disabled = false
@@ -765,34 +854,110 @@ func _refresh_all() -> void:
 	if stage in ["air", "bombing", "surface"] and bool(st_dict.get("rolled", false)):
 		var note := str(st_dict.get("note", ""))
 		var info_lbl := Label.new()
-		info_lbl.text = note if not note.is_empty() else "请选择己方待分配命中颜色，再点击对应兵种格子承受 1 点伤害："
+		info_lbl.text = note if not note.is_empty() else "请选择待分配敌方命中颜色，再点击敌方对应兵种格子造成 1 点伤害："
 		info_lbl.add_theme_font_size_override("font_size", 11)
 		info_lbl.add_theme_color_override("font_color", MUTED_COLOR)
 		_hits_box.add_child(info_lbl)
 
-		if _total_hits(my_hits) > 0:
-			var shown_batch := 0
-			for c in ["yellow", "blue", "green", "red", "black", "white"]:
-				var cnt := int(my_hits.get(c, 0))
-				if cnt <= 0 or shown_batch >= COMBAT.MAX_CASUALTY_BATCH:
-					continue
-				var batch_cnt := mini(cnt, COMBAT.MAX_CASUALTY_BATCH - shown_batch)
-				shown_batch += batch_cnt
-				var btn := Button.new()
-				btn.text = "%s ×%d%s" % [str(COMBAT.COLOR_LABELS[c]), batch_cnt, " ✓" if active_color == c else ""]
-				btn.custom_minimum_size = Vector2(68.0, 24.0)
-				btn.add_theme_font_size_override("font_size", 11)
-				var hex_col: Color = COMBAT.COLOR_HEX[c]
-				btn.add_theme_color_override("font_color", hex_col if c != "black" else Color("dee2e6"))
-				btn.pressed.connect(func() -> void:
-					st_dict["active_color"] = c
-					_refresh_all()
+		var my_escort_active := _has_active_escort_choice(st_dict, my_side, by_side)
+		var enemy_escort_active := _has_active_escort_choice(st_dict, enemy_side, by_side)
+		if my_escort_active:
+			var pet: Dictionary = st_dict.get("pending_escort_target", {})
+			var escort_c := str(pet.get("color", ""))
+			var esc_lbl := Label.new()
+			esc_lbl.text = "敌方 %s 命中瞄准 %s %s：点击己方[CR 护航]拦截，或" % [
+				str(COMBAT.COLOR_LABELS.get(escort_c, escort_c)),
+				str(pet.get("country_id", "")),
+				str(pet.get("troop", "")),
+			]
+			esc_lbl.add_theme_font_size_override("font_size", 11)
+			esc_lbl.add_theme_color_override("font_color", Color("ffd43b"))
+			_hits_box.add_child(esc_lbl)
+
+			var skip_btn := Button.new()
+			skip_btn.text = "不拦截"
+			skip_btn.custom_minimum_size = Vector2(72.0, 24.0)
+			skip_btn.add_theme_font_size_override("font_size", 11)
+			skip_btn.pressed.connect(func() -> void:
+				if multiplayer_mode:
+					server_combat_action.emit("decline_escort", {
+						"tile_id": _current_tile_id,
+						"country_id": _my_country_id,
+					})
+				else:
+					_apply_local_decline_escort(st_dict)
+			)
+			_hits_box.add_child(skip_btn)
+		elif _total_hits(attack_hits) > 0:
+			if enemy_escort_active:
+				if solo_hotseat:
+					var pet_e: Dictionary = st_dict.get("pending_escort_target", {})
+					var esc_ce := str(pet_e.get("color", ""))
+					var esc_elbl := Label.new()
+					esc_elbl.text = "单人代操敌方护航(%s瞄准%s %s)：点敌方[CR 护航]拦截，或" % [
+						str(COMBAT.COLOR_LABELS.get(esc_ce, esc_ce)),
+						str(pet_e.get("country_id", "")),
+						str(pet_e.get("troop", "")),
+					]
+					esc_elbl.add_theme_font_size_override("font_size", 11)
+					esc_elbl.add_theme_color_override("font_color", Color("ffd43b"))
+					_hits_box.add_child(esc_elbl)
+					var skip_ebtn := Button.new()
+					skip_ebtn.text = "不拦截"
+					skip_ebtn.custom_minimum_size = Vector2(72.0, 24.0)
+					skip_ebtn.add_theme_font_size_override("font_size", 11)
+					skip_ebtn.pressed.connect(func() -> void:
+						server_combat_action.emit("decline_escort", {
+							"tile_id": _current_tile_id,
+							"country_id": str(pet_e.get("country_id", _first_participant_on_side(enemy_side))),
+						})
+					)
+					_hits_box.add_child(skip_ebtn)
+				else:
+					var wait_esc_lbl := Label.new()
+					wait_esc_lbl.text = "等待敌方决定是否巡洋舰[护航]拦截..."
+					wait_esc_lbl.add_theme_font_size_override("font_size", 11)
+					wait_esc_lbl.add_theme_color_override("font_color", Color("ffd43b"))
+					_hits_box.add_child(wait_esc_lbl)
+			else:
+				_render_hit_color_buttons(st_dict, attack_hits, active_color)
+		elif _total_hits(my_hits) > 0:
+			if solo_hotseat:
+				var solo_lbl := Label.new()
+				solo_lbl.text = "单人代操敌方分配："
+				solo_lbl.add_theme_font_size_override("font_size", 11)
+				solo_lbl.add_theme_color_override("font_color", Color("ffd43b"))
+				_hits_box.add_child(solo_lbl)
+				_render_hit_color_buttons(st_dict, my_hits, active_color)
+			else:
+				var wait_lbl := Label.new()
+				wait_lbl.text = "等待敌方分配我方伤亡..."
+				wait_lbl.add_theme_font_size_override("font_size", 11)
+				wait_lbl.add_theme_color_override("font_color", Color("ffd43b"))
+				_hits_box.add_child(wait_lbl)
+		if not _pending_target_choices.is_empty():
+			var pick_lbl := Label.new()
+			pick_lbl.text = " · 选择目标国家/编队:"
+			pick_lbl.add_theme_font_size_override("font_size", 11)
+			pick_lbl.add_theme_color_override("font_color", Color("ffd43b"))
+			_hits_box.add_child(pick_lbl)
+			for ch_opt in _pending_target_choices:
+				var opt_btn := Button.new()
+				opt_btn.text = "%s #%s (%d/%d)" % [str(ch_opt["country_id"]), str(ch_opt["unit_id"]), int(ch_opt["hp"]), int(ch_opt["max_hp"])]
+				opt_btn.custom_minimum_size = Vector2(96.0, 24.0)
+				opt_btn.add_theme_font_size_override("font_size", 10)
+				opt_btn.pressed.connect(func() -> void:
+					_pending_target_choices.clear()
+					_commit_hit_on_target(st_dict, ch_opt)
 				)
-				_hits_box.add_child(btn)
+				_hits_box.add_child(opt_btn)
 		elif any_pending:
-			if stage == "bombing" and my_black_bmb > 0:
+			var bmb_side := my_side if my_black_bmb > 0 else (enemy_side if (solo_hotseat and int(black_bmb.get(enemy_side, 0)) > 0) else "")
+			var bmb_cnt := int(black_bmb.get(bmb_side, 0)) if not bmb_side.is_empty() else 0
+			var bmb_cid := _my_country_id if bmb_side == my_side else _first_participant_on_side(bmb_side)
+			if stage == "bombing" and bmb_cnt > 0:
 				var b_lbl := Label.new()
-				b_lbl.text = "黑骰(%d)选择：" % my_black_bmb
+				b_lbl.text = "轰炸黑骰(%s×%d)选择：" % [bmb_cid, bmb_cnt]
 				b_lbl.add_theme_font_size_override("font_size", 11)
 				b_lbl.add_theme_color_override("font_color", Color("ffd43b"))
 				_hits_box.add_child(b_lbl)
@@ -803,9 +968,17 @@ func _refresh_all() -> void:
 					infra_btn.custom_minimum_size = Vector2(96.0, 24.0)
 					infra_btn.add_theme_font_size_override("font_size", 11)
 					infra_btn.pressed.connect(func() -> void:
+						if multiplayer_mode:
+							server_combat_action.emit("assign_bombing_black", {
+								"tile_id": _current_tile_id,
+								"country_id": bmb_cid,
+								"target_kind": "infrastructure",
+								"target_key": "",
+							})
+							return
 						infrastructure_destroyed.emit(_current_tile_id)
 						_emit_report("轰炸黑骰", "破坏 %s 基础设施（铁路与港口不可用）" % _current_tile_id)
-						black_bmb[my_side] = maxi(0, my_black_bmb - 1)
+						black_bmb[bmb_side] = maxi(0, bmb_cnt - 1)
 						_refresh_all()
 					)
 					_hits_box.add_child(infra_btn)
@@ -814,11 +987,19 @@ func _refresh_all() -> void:
 					var rkey: String = str(rk[0])
 					var rname: String = str(rk[1])
 					var rbtn := Button.new()
-					rbtn.text = "-1敌%s + 毁1待部署" % rname
-					rbtn.custom_minimum_size = Vector2(114.0, 24.0)
+					rbtn.text = "-1敌%s" % rname
+					rbtn.custom_minimum_size = Vector2(76.0, 24.0)
 					rbtn.add_theme_font_size_override("font_size", 10)
 					rbtn.pressed.connect(func() -> void:
-						var target_cid := _find_bombing_target_country(my_side)
+						if multiplayer_mode:
+							server_combat_action.emit("assign_bombing_black", {
+								"tile_id": _current_tile_id,
+								"country_id": bmb_cid,
+								"target_kind": "resource",
+								"target_key": rkey,
+							})
+							return
+						var target_cid := _find_bombing_target_country(bmb_side)
 						if not target_cid.is_empty():
 							var sp_t: Dictionary = _stockpiles.get(target_cid, {})
 							if int(sp_t.get(rkey, 0)) > 0:
@@ -827,10 +1008,39 @@ func _refresh_all() -> void:
 								resources_deducted.emit(target_cid, {rkey: 1})
 							pending_deployment_destroyed.emit(target_cid, _current_tile_id, "")
 							_emit_report("轰炸黑骰", "削减 %s 1%s 并摧毁 %s 1待部署单位" % [target_cid, rname, _current_tile_id])
-						black_bmb[my_side] = maxi(0, my_black_bmb - 1)
+						black_bmb[bmb_side] = maxi(0, bmb_cnt - 1)
 						_refresh_all()
 					)
 					_hits_box.add_child(rbtn)
+				if not _current_is_sea and multiplayer_mode:
+					var target_side := "allies" if bmb_side == "axis" else "axis"
+					var deployable_troops := {}
+					for dep_cid_k in _pending_deployments.keys():
+						var dcid := str(dep_cid_k)
+						var dside := "axis" if AXIS_COUNTRIES.has(dcid) else "allies"
+						if dside != target_side:
+							continue
+						var cid_deps: Variant = _pending_deployments[dep_cid_k]
+						if cid_deps is Dictionary and cid_deps.get(_current_tile_id) is Dictionary:
+							var tile_deps: Dictionary = cid_deps[_current_tile_id]
+							for tk_k in tile_deps.keys():
+								if int(tile_deps[tk_k]) > 0:
+									deployable_troops[str(tk_k)] = int(deployable_troops.get(str(tk_k), 0)) + int(tile_deps[tk_k])
+					for dep_tk in deployable_troops.keys():
+						var tk_str := str(dep_tk)
+						var dep_btn := Button.new()
+						dep_btn.text = "毁1在建%s(%d)" % [str(TROOP_LABELS.get(tk_str, tk_str)), int(deployable_troops[tk_str])]
+						dep_btn.custom_minimum_size = Vector2(96.0, 24.0)
+						dep_btn.add_theme_font_size_override("font_size", 10)
+						dep_btn.pressed.connect(func() -> void:
+							server_combat_action.emit("assign_bombing_black", {
+								"tile_id": _current_tile_id,
+								"country_id": bmb_cid,
+								"target_kind": "deployment",
+								"target_key": tk_str,
+							})
+						)
+						_hits_box.add_child(dep_btn)
 			else:
 				var wait_lbl := Label.new()
 				wait_lbl.text = "（己方无待分配，请切换至另一方操作）"
@@ -843,7 +1053,7 @@ func _refresh_all() -> void:
 	var all_toks: Array = _placements_by_tile.get(_current_tile_id, [])
 	for slot in _slot_controls:
 		slot.my_country_id = _my_country_id
-		slot.locked = locked
+		slot.locked = locked or not is_participant
 		var typed: Array[Dictionary] = []
 		for tok in all_toks:
 			if str(tok["side"]) == slot.side and str(tok["troop"]) == slot.troop and str(tok["stance"]) == slot.stance:
@@ -967,7 +1177,7 @@ func _toggle_confirm() -> void:
 					st_dict["rolled"] = has_land_inv
 					st_dict["note"] = g_note if not g_note.is_empty() else "无轰炸或地面交战兵力，战斗结束"
 			else:
-				st_dict["stage"] = "air"
+				st_dict["stage"] = COMBAT.next_combat_stage("setup", by_side, _current_is_sea, _slot_stats)
 				st_dict["rolled"] = false
 	_refresh_all()
 
@@ -981,7 +1191,10 @@ func _on_roll_or_advance() -> void:
 		if stage_m == "done":
 			_finalize_battle()
 			return
-		server_combat_action.emit("roll_or_advance", {"tile_id": _current_tile_id})
+		server_combat_action.emit("roll_or_advance", {
+			"tile_id": _current_tile_id,
+			"country_id": _my_country_id,
+		})
 		_play_sfx("dice_roll")
 		return
 	var st_dict: Dictionary = _combat_by_tile.get(_current_tile_id, {})
@@ -1028,25 +1241,31 @@ func _on_roll_or_advance() -> void:
 		st_dict["batch_index"] = 0
 		st_dict["note"] = ""
 		match stage:
-			"air":
+			"air", "bombing":
 				var by_side_next := _tokens_by_side()
-				var ax_bmb := COMBAT.compute_stage_power(by_side_next["axis"], "bombing", _slot_stats)
-				var al_bmb := COMBAT.compute_stage_power(by_side_next["allies"], "bombing", _slot_stats)
-				if ax_bmb == 0 and al_bmb == 0:
-					st_dict["stage"] = "surface"
-					st_dict["note"] = "双方无轰炸兵力，跳过轰炸阶段"
-					_emit_report("轰炸", "双方无轰炸兵力，跳过轰炸阶段")
-				else:
-					st_dict["stage"] = "bombing"
-			"bombing":
-				var by_side_s := _tokens_by_side()
-				if by_side_s["axis"].is_empty() or by_side_s["allies"].is_empty():
-					st_dict["stage"] = "done"
-				else:
-					st_dict["stage"] = "surface"
+				st_dict["stage"] = COMBAT.next_combat_stage(stage, by_side_next, _current_is_sea, _slot_stats)
 			"surface":
 				st_dict["stage"] = "done"
+		if str(st_dict.get("stage", "")) == "done":
+			_apply_local_post_combat_auto_repairs()
 		_refresh_all()
+
+
+func _apply_local_post_combat_auto_repairs() -> void:
+	for tok in _placements_by_tile.get(_current_tile_id, []):
+		if bool(tok.get("escaped", false)):
+			continue
+		var hp := int(tok.get("hp", 0))
+		var max_hp := int(tok.get("max_hp", 0))
+		if hp <= 0 or hp >= max_hp:
+			continue
+		if hp == 2 and max_hp == 3:
+			tok["hp"] = max_hp
+			continue
+		if _current_is_sea and str(tok.get("troop", "")) in ["BB", "CV", "CR", "SS"]:
+			var side := "axis" if AXIS_COUNTRIES.has(str(tok.get("country_id", ""))) else "allies"
+			if _has_port_support(side):
+				tok["hp"] = max_hp
 
 
 func _resolve_local_dice_batch(st_dict: Dictionary, stage: String, by_side: Dictionary, ax_batch: int, al_batch: int) -> void:
@@ -1107,6 +1326,7 @@ func _resolve_local_dice_batch(st_dict: Dictionary, stage: String, by_side: Dict
 		"axis": auto_axis["remaining"],
 		"allies": auto_allies["remaining"],
 	}
+	st_dict["pending_escort_target"] = null
 	var fled_al := COMBAT.flee_damaged_submarines(by_side["allies"]) if auto_allies["remaining"].is_empty() else 0
 	var fled_ax := COMBAT.flee_damaged_submarines(by_side["axis"]) if auto_axis["remaining"].is_empty() else 0
 	var dive_note := ""
@@ -1125,12 +1345,103 @@ func _resolve_local_dice_batch(st_dict: Dictionary, stage: String, by_side: Dict
 	_refresh_all()
 
 
+func _first_participant_on_side(target_side: String) -> String:
+	for p in _participants_by_tile.get(_current_tile_id, []):
+		var cid := str(p)
+		var pside := "axis" if AXIS_COUNTRIES.has(cid) else "allies"
+		if pside == target_side:
+			return cid
+	for tok in _placements_by_tile.get(_current_tile_id, []):
+		if str(tok.get("side", "")) == target_side:
+			return str(tok.get("country_id", ""))
+	return ""
+
+
+func _render_hit_color_buttons(st_dict: Dictionary, hits_dict: Dictionary, active_color: String) -> void:
+	var first_color := _first_hit_color(hits_dict)
+	if active_color != first_color:
+		active_color = first_color
+		st_dict["active_color"] = first_color
+	var shown_batch := 0
+	for c in ["yellow", "blue", "green", "red", "black", "white"]:
+		var cnt := int(hits_dict.get(c, 0))
+		if cnt <= 0 or shown_batch >= COMBAT.MAX_CASUALTY_BATCH:
+			continue
+		var batch_cnt := mini(cnt, COMBAT.MAX_CASUALTY_BATCH - shown_batch)
+		shown_batch += batch_cnt
+		var btn := Button.new()
+		btn.text = "%s ×%d%s" % [str(COMBAT.COLOR_LABELS[c]), batch_cnt, " ✓" if active_color == c else ""]
+		btn.custom_minimum_size = Vector2(68.0, 24.0)
+		btn.add_theme_font_size_override("font_size", 11)
+		btn.disabled = (c != first_color)
+		if btn.disabled:
+			btn.tooltip_text = "请先按 黄→蓝→绿→红→黑→白 顺序分配 %s 骰" % str(COMBAT.COLOR_LABELS[first_color])
+		var hex_col: Color = COMBAT.COLOR_HEX[c]
+		btn.add_theme_color_override("font_color", hex_col if c != "black" else Color("dee2e6"))
+		btn.pressed.connect(func() -> void:
+			if c != first_color:
+				return
+			st_dict["active_color"] = c
+			_refresh_all()
+		)
+		_hits_box.add_child(btn)
+
+
+func _first_hit_color(hits: Dictionary) -> String:
+	for c in ["yellow", "blue", "green", "red", "black", "white"]:
+		if int(hits.get(c, 0)) > 0:
+			return c
+	return ""
+
+
+func _has_active_escort_choice(st_dict: Dictionary, side: String, _by_side: Dictionary) -> bool:
+	if str(st_dict.get("stage", "")) != "surface" or not bool(st_dict.get("rolled", false)):
+		return false
+	var pet: Variant = st_dict.get("pending_escort_target", null)
+	if not (pet is Dictionary):
+		return false
+	return str((pet as Dictionary).get("side", "")) == side
+
+
+func _has_alive_cr_escort(side_tokens: Array) -> bool:
+	for tok in side_tokens:
+		if int(tok.get("hp", 0)) > 0 and not bool(tok.get("escaped", false)) and str(tok.get("troop", "")) == "CR" and str(tok.get("stance", "")) == "护航":
+			return true
+	return false
+
+
+func _apply_local_decline_escort(st_dict: Dictionary) -> void:
+	var pet: Variant = st_dict.get("pending_escort_target", null)
+	if not (pet is Dictionary):
+		return
+	var esc := pet as Dictionary
+	var side := str(esc.get("side", ""))
+	var color := str(esc.get("color", ""))
+	for tok in _placements_by_tile.get(_current_tile_id, []):
+		if str(tok["side"]) == side and str(tok["country_id"]) == str(esc.get("country_id", "")) and str(tok.get("unit_id", "")) == str(esc.get("unit_id", "")) and str(tok["troop"]) == str(esc.get("troop", "")) and str(tok["stance"]) == str(esc.get("stance", "")) and int(tok.get("hp", 0)) > 0:
+			tok["hp"] = maxi(0, int(tok["hp"]) - 1)
+			break
+	st_dict["pending_escort_target"] = null
+	var hits: Dictionary = st_dict.get("pending_hits", {}).get(side, {})
+	hits[color] = int(hits.get(color, 0)) - 1
+	if int(hits.get(color, 0)) <= 0:
+		hits.erase(color)
+	var by_side := _tokens_by_side()
+	var auto_res := COMBAT.auto_allocate_unambiguous_hits(hits, by_side[side], str(st_dict.get("stage", "")))
+	st_dict["pending_hits"][side] = auto_res["remaining"]
+	if st_dict["pending_hits"][side].is_empty():
+		COMBAT.flee_damaged_submarines(by_side[side])
+	_auto_pick_active_color()
+	_refresh_all()
+
+
 func _auto_pick_active_color() -> void:
 	var st_dict: Dictionary = _combat_by_tile.get(_current_tile_id, {})
 	var my_side := "axis" if AXIS_COUNTRIES.has(_my_country_id) else "allies"
-	var my_hits: Dictionary = st_dict.get("pending_hits", {}).get(my_side, {})
+	var enemy_side := "allies" if my_side == "axis" else "axis"
+	var attack_hits: Dictionary = st_dict.get("pending_hits", {}).get(enemy_side, {})
 	for c in ["yellow", "blue", "green", "red", "black", "white"]:
-		if int(my_hits.get(c, 0)) > 0:
+		if int(attack_hits.get(c, 0)) > 0:
 			st_dict["active_color"] = c
 			return
 	st_dict["active_color"] = ""
@@ -1145,6 +1456,27 @@ func _reset_my_placements() -> void:
 		var t := str(sd["troop"])
 		if not first_by_troop.has(t):
 			first_by_troop[t] = sd
+	if multiplayer_mode:
+		var updates: Array = []
+		var by_tr := {}
+		for tok in _placements_by_tile.get(_current_tile_id, []):
+			if str(tok["country_id"]) == _my_country_id:
+				var tr := str(tok["troop"])
+				var def_st := str(first_by_troop[tr]["stance"])
+				if str(tok["stance"]) != def_st:
+					var k := "%s:%s" % [tr, str(tok["stance"])]
+					if not by_tr.has(k):
+						by_tr[k] = {"troop": tr, "from_stance": str(tok["stance"]), "to_stance": def_st, "count": 0}
+					by_tr[k]["count"] = int(by_tr[k]["count"]) + 1
+		for v in by_tr.values():
+			updates.append(v)
+		if not updates.is_empty():
+			server_combat_action.emit("set_stance", {
+				"tile_id": _current_tile_id,
+				"country_id": _my_country_id,
+				"updates": updates,
+			})
+		return
 	for tok in _placements_by_tile.get(_current_tile_id, []):
 		if str(tok["country_id"]) == _my_country_id:
 			var sd: Dictionary = first_by_troop[str(tok["troop"])]
@@ -1195,11 +1527,13 @@ func _on_click_slot(side: String, troop: String, stance: String) -> void:
 	var stage := str(st_dict.get("stage", "setup"))
 	var my_side := "axis" if AXIS_COUNTRIES.has(_my_country_id) else "allies"
 
-	if _repair_mode and side == my_side and stage == "done":
+	var rep_cid := _active_repair_country(st_dict) if solo_hotseat else _my_country_id
+	var rep_side := "axis" if AXIS_COUNTRIES.has(rep_cid) else "allies"
+	if _repair_mode and side == rep_side and stage == "done":
 		if multiplayer_mode:
 			server_combat_action.emit("repair", {
 				"tile_id": _current_tile_id,
-				"country_id": _my_country_id,
+				"country_id": rep_cid,
 				"troop": troop,
 				"stance": stance,
 				"resource": _repair_resource,
@@ -1210,55 +1544,102 @@ func _on_click_slot(side: String, troop: String, stance: String) -> void:
 		for tok in _placements_by_tile.get(_current_tile_id, []):
 			if str(tok["side"]) == side and str(tok["troop"]) == troop and str(tok["stance"]) == stance:
 				slot_toks.append(tok)
-		var rep_idx := COMBAT.pick_repairable_token_index(slot_toks, _my_country_id)
+		var rep_idx := COMBAT.pick_repairable_token_index(slot_toks, rep_cid)
 		if rep_idx >= 0:
-			var is_free_ship := _current_is_sea and _has_port_support(my_side) and (troop in ["BB", "CV", "CR", "SS"])
-			if is_free_ship or _spend_one_resource(_my_country_id, _repair_resource):
-				slot_toks[rep_idx]["hp"] = 2
+			var is_free_ship := _current_is_sea and _has_port_support(rep_side) and (troop in ["BB", "CV", "CR", "SS"])
+			if is_free_ship or _spend_one_resource(rep_cid, _repair_resource):
+				slot_toks[rep_idx]["hp"] = int(slot_toks[rep_idx].get("max_hp", 2))
 				_play_sfx("repair")
 				_refresh_all()
 		return
 
 	if stage in ["air", "bombing", "surface"] and bool(st_dict.get("rolled", false)):
-		if side != my_side:
-			return
-		var active_color := str(st_dict.get("active_color", ""))
-		var my_hits: Dictionary = st_dict.get("pending_hits", {}).get(my_side, {})
-		if active_color.is_empty() or int(my_hits.get(active_color, 0)) <= 0:
-			return
-		if multiplayer_mode:
-			server_combat_action.emit("assign_hit", {
-				"tile_id": _current_tile_id,
-				"country_id": _my_country_id,
-				"color": active_color,
-				"troop": troop,
-				"stance": stance,
-			})
+		var enemy_side := "allies" if my_side == "axis" else "axis"
+		var by_side_click := _tokens_by_side()
+		var escort_active_on_side := _has_active_escort_choice(st_dict, side, by_side_click)
+		if escort_active_on_side and (side == my_side or solo_hotseat):
+			if not (stage == "surface" and troop == "CR" and stance == "护航"):
+				return
+			var side_hits: Dictionary = st_dict.get("pending_hits", {}).get(side, {})
+			var escort_color := _first_hit_color(side_hits)
+			var slot_tokens_def: Array[Dictionary] = []
+			for tok in _placements_by_tile.get(_current_tile_id, []):
+				if str(tok["side"]) == side and str(tok["troop"]) == troop and str(tok["stance"]) == stance:
+					slot_tokens_def.append(tok)
+			var hit_idx_def := COMBAT.pick_lowest_hp_token_index(slot_tokens_def, escort_color, stage, true)
+			if hit_idx_def < 0:
+				return
+			var actor_def := _my_country_id if side == my_side else str(slot_tokens_def[hit_idx_def]["country_id"])
+			if multiplayer_mode:
+				server_combat_action.emit("assign_hit", {
+					"tile_id": _current_tile_id,
+					"country_id": str(slot_tokens_def[hit_idx_def]["country_id"]),
+					"actor_country_id": actor_def,
+					"color": escort_color,
+					"troop": troop,
+					"stance": stance,
+				})
+				_play_sfx("hit")
+				return
+			slot_tokens_def[hit_idx_def]["hp"] = maxi(0, int(slot_tokens_def[hit_idx_def]["hp"]) - 1)
 			_play_sfx("hit")
+			st_dict["pending_escort_target"] = null
+			side_hits[escort_color] = int(side_hits[escort_color]) - 1
+			if int(side_hits[escort_color]) <= 0:
+				side_hits.erase(escort_color)
+			var auto_res_def := COMBAT.auto_allocate_unambiguous_hits(side_hits, by_side_click[side], stage)
+			st_dict["pending_hits"][side] = auto_res_def["remaining"]
+			if st_dict["pending_hits"][side].is_empty():
+				COMBAT.flee_damaged_submarines(by_side_click[side])
+			_auto_pick_active_color()
+			_refresh_all()
 			return
+
+		if side == my_side and not solo_hotseat:
+			return
+		if _has_active_escort_choice(st_dict, side, by_side_click):
+			return
+		var target_hits: Dictionary = st_dict.get("pending_hits", {}).get(side, {})
+		var first_color := _first_hit_color(target_hits)
+		if first_color.is_empty() or int(target_hits.get(first_color, 0)) <= 0:
+			return
+		var active_color := first_color
+		st_dict["active_color"] = first_color
 		var slot_tokens: Array[Dictionary] = []
 		for tok in _placements_by_tile.get(_current_tile_id, []):
 			if str(tok["side"]) == side and str(tok["troop"]) == troop and str(tok["stance"]) == stance:
 				slot_tokens.append(tok)
-		var by_side := _tokens_by_side()
-		var allow_escort := (stage == "surface" and COMBAT.has_escortable_capital(by_side[my_side], active_color))
-		var hit_idx := COMBAT.pick_lowest_hp_token_index(slot_tokens, active_color, stage, allow_escort)
+		var hit_idx := COMBAT.pick_lowest_hp_token_index(slot_tokens, active_color, stage, false)
 		if hit_idx < 0:
 			return
-		slot_tokens[hit_idx]["hp"] = maxi(0, int(slot_tokens[hit_idx]["hp"]) - 1)
-		_play_sfx("hit")
-		my_hits[active_color] = int(my_hits[active_color]) - 1
-		if int(my_hits[active_color]) <= 0:
-			my_hits.erase(active_color)
-			_auto_pick_active_color()
-		# Auto-allocate any remaining hits that now have only 1 valid slot, and drop hits with no targets
-		var auto_res := COMBAT.auto_allocate_unambiguous_hits(my_hits, by_side[my_side], stage)
-		st_dict["pending_hits"][my_side] = auto_res["remaining"]
-		if st_dict["pending_hits"][my_side].is_empty():
-			COMBAT.flee_damaged_submarines(by_side[my_side])
-		if not st_dict["pending_hits"][my_side].has(str(st_dict.get("active_color", ""))):
-			_auto_pick_active_color()
-		_refresh_all()
+		var min_hp := 999
+		for t in slot_tokens:
+			if COMBAT.can_hit_token(active_color, t, stage, false):
+				min_hp = mini(min_hp, int(t.get("hp", 0)))
+		var distinct_opts: Array[Dictionary] = []
+		var seen_keys := {}
+		for t in slot_tokens:
+			if int(t.get("hp", 0)) == min_hp and COMBAT.can_hit_token(active_color, t, stage, false):
+				var dk := "%s:%s" % [str(t.get("country_id", "")), str(t.get("unit_id", ""))]
+				if not seen_keys.has(dk):
+					seen_keys[dk] = true
+					distinct_opts.append({
+						"side": side,
+						"country_id": str(t.get("country_id", "")),
+						"unit_id": str(t.get("unit_id", "")),
+						"troop": troop,
+						"stance": stance,
+						"color": active_color,
+						"hp": int(t.get("hp", 0)),
+						"max_hp": int(t.get("max_hp", 0)),
+					})
+		if distinct_opts.size() > 1:
+			_pending_target_choices = distinct_opts
+			_refresh_all()
+			return
+		_pending_target_choices.clear()
+		if distinct_opts.size() == 1:
+			_commit_hit_on_target(st_dict, distinct_opts[0])
 		return
 
 	if _is_my_locked() or side != my_side:
@@ -1273,22 +1654,67 @@ func _on_click_slot(side: String, troop: String, stance: String) -> void:
 	if other_stance.is_empty():
 		return
 
-	var dest_sd: Dictionary = _slot_stats.get("%s:%s" % [troop, stance], {})
-	var other_sd: Dictionary = _slot_stats.get("%s:%s" % [troop, other_stance], {})
 	for tok in _placements_by_tile.get(_current_tile_id, []):
 		if str(tok["country_id"]) == _my_country_id and str(tok["troop"]) == troop and str(tok["stance"]) == other_stance:
-			tok["stance"] = stance
-			tok["max_hp"] = int(dest_sd.get("hp", 2))
-			tok["hp"] = int(dest_sd.get("hp", 2))
-			_refresh_all()
+			_on_move_token(side, troop, other_stance, stance)
 			return
 	for tok in _placements_by_tile.get(_current_tile_id, []):
 		if str(tok["country_id"]) == _my_country_id and str(tok["troop"]) == troop and str(tok["stance"]) == stance:
-			tok["stance"] = other_stance
-			tok["max_hp"] = int(other_sd.get("hp", 2))
-			tok["hp"] = int(other_sd.get("hp", 2))
-			_refresh_all()
+			_on_move_token(side, troop, stance, other_stance)
 			return
+
+
+func _commit_hit_on_target(st_dict: Dictionary, ch_opt: Dictionary) -> void:
+	var side := str(ch_opt["side"])
+	var target_cid := str(ch_opt["country_id"])
+	var target_uid := str(ch_opt["unit_id"])
+	var troop := str(ch_opt["troop"])
+	var stance := str(ch_opt["stance"])
+	var active_color := str(ch_opt["color"])
+	if multiplayer_mode:
+		var my_side_c := "axis" if AXIS_COUNTRIES.has(_my_country_id) else "allies"
+		var actor_cid := _my_country_id if side != my_side_c else _first_participant_on_side("allies" if side == "axis" else "axis")
+		server_combat_action.emit("assign_hit", {
+			"tile_id": _current_tile_id,
+			"country_id": target_cid,
+			"actor_country_id": actor_cid,
+			"unit_id": target_uid,
+			"color": active_color,
+			"troop": troop,
+			"stance": stance,
+		})
+		_play_sfx("hit")
+		return
+	var stage := str(st_dict.get("stage", ""))
+	var by_side_click := _tokens_by_side()
+	if stage == "surface" and active_color in ["green", "red", "black", "white"] and troop in ["CV", "BB"] and _has_alive_cr_escort(by_side_click[side]):
+		st_dict["pending_escort_target"] = {
+			"side": side,
+			"color": active_color,
+			"country_id": target_cid,
+			"unit_id": target_uid,
+			"troop": troop,
+			"stance": stance,
+		}
+		_refresh_all()
+		return
+	var attack_hits: Dictionary = st_dict.get("pending_hits", {}).get(side, {})
+	for tok in _placements_by_tile.get(_current_tile_id, []):
+		if str(tok["side"]) == side and str(tok["country_id"]) == target_cid and str(tok.get("unit_id", "")) == target_uid and str(tok["troop"]) == troop and str(tok["stance"]) == stance and int(tok.get("hp", 0)) == int(ch_opt["hp"]):
+			tok["hp"] = maxi(0, int(tok["hp"]) - 1)
+			break
+	_play_sfx("hit")
+	attack_hits[active_color] = int(attack_hits[active_color]) - 1
+	if int(attack_hits[active_color]) <= 0:
+		attack_hits.erase(active_color)
+		_auto_pick_active_color()
+	var auto_res := COMBAT.auto_allocate_unambiguous_hits(attack_hits, by_side_click[side], stage)
+	st_dict["pending_hits"][side] = auto_res["remaining"]
+	if st_dict["pending_hits"][side].is_empty():
+		COMBAT.flee_damaged_submarines(by_side_click[side])
+	if not st_dict["pending_hits"][side].has(str(st_dict.get("active_color", ""))):
+		_auto_pick_active_color()
+	_refresh_all()
 
 
 func _apply_bombing_raids(attacker_side: String, raw_hits: Dictionary) -> Dictionary:
@@ -1367,22 +1793,56 @@ func _spend_one_resource(country_id: String, res: String) -> bool:
 	return true
 
 
-func _refresh_repair_bar(stage: String, my_side: String) -> void:
+func _pending_repair_countries(st_dict: Dictionary) -> Array[String]:
+	var out: Array[String] = []
+	if str(st_dict.get("stage", "")) != "done":
+		return out
+	var rep_confs: Array = st_dict.get("repair_confirmations", [])
+	var seen := {}
+	for tok in _placements_by_tile.get(_current_tile_id, []):
+		var cid := str(tok.get("country_id", ""))
+		if cid.is_empty() or seen.has(cid) or rep_confs.has(cid):
+			continue
+		if bool(tok.get("escaped", false)) or str(tok.get("troop", "")) == "SS":
+			continue
+		var hp := int(tok.get("hp", 0))
+		var max_hp := int(tok.get("max_hp", 0))
+		if hp == 1 and hp < max_hp:
+			var sp: Dictionary = _stockpiles.get(cid, {})
+			if int(sp.get("oil", 0)) + int(sp.get("iron", 0)) + int(sp.get("osr", 0)) > 0:
+				seen[cid] = true
+				out.append(cid)
+	return out
+
+
+func _active_repair_country(st_dict: Dictionary) -> String:
+	var pend := _pending_repair_countries(st_dict)
+	if pend.has(_my_country_id):
+		return _my_country_id
+	if not pend.is_empty():
+		return pend[0]
+	return _my_country_id
+
+
+func _refresh_repair_bar(stage: String, _my_side: String) -> void:
 	if _repair_box == null:
 		return
 	for ch in _repair_box.get_children():
 		_repair_box.remove_child(ch)
 		ch.queue_free()
 
+	var st_dict: Dictionary = _combat_by_tile.get(_current_tile_id, {})
+	var rep_cid := _active_repair_country(st_dict) if solo_hotseat else _my_country_id
+	var rep_side := "axis" if AXIS_COUNTRIES.has(rep_cid) else "allies"
 	var has_1hp := false
 	var has_free_ship := false
-	var port_free := _current_is_sea and _has_port_support(my_side)
+	var port_free := _current_is_sea and _has_port_support(rep_side)
 	for tok in _placements_by_tile.get(_current_tile_id, []):
-		if str(tok.get("country_id", "")) == _my_country_id and int(tok.get("hp", 0)) == 1 and int(tok.get("hp", 0)) < int(tok.get("max_hp", 0)) and not bool(tok.get("escaped", false)):
+		if str(tok.get("country_id", "")) == rep_cid and str(tok.get("troop", "")) != "SS" and int(tok.get("hp", 0)) == 1 and int(tok.get("hp", 0)) < int(tok.get("max_hp", 0)) and not bool(tok.get("escaped", false)):
 			has_1hp = true
 			if port_free and str(tok.get("troop", "")) in ["BB", "CV", "CR", "SS"]:
 				has_free_ship = true
-	var sp: Dictionary = _stockpiles.get(_my_country_id, {})
+	var sp: Dictionary = _stockpiles.get(rep_cid, {})
 	var total_res := int(sp.get("oil", 0)) + int(sp.get("iron", 0)) + int(sp.get("osr", 0))
 	if stage != "done" or not has_1hp or (total_res <= 0 and not has_free_ship):
 		_repair_mode = false
@@ -1397,7 +1857,7 @@ func _refresh_repair_bar(stage: String, my_side: String) -> void:
 
 	_repair_box.visible = true
 	var lbl := Label.new()
-	lbl.text = "未修复的1血受损单位结算时将阵亡 · %s:" % ("港口免费修船" if has_free_ship else "修复(花1资源)")
+	lbl.text = "[%s] 未修复的1血受损单位结算时将阵亡 · %s:" % [rep_cid, "港口免费修船" if has_free_ship else "修复(花1资源)"]
 	lbl.add_theme_font_size_override("font_size", 11)
 	lbl.add_theme_color_override("font_color", Color("8ce99a"))
 	_repair_box.add_child(lbl)
@@ -1429,6 +1889,10 @@ func _refresh_repair_bar(stage: String, my_side: String) -> void:
 
 
 func sync_server_sessions(sessions: Dictionary) -> void:
+	for stale_dict in [_placements_by_tile, _combat_by_tile, _confirmed_by_tile, _participants_by_tile]:
+		for old_k in stale_dict.keys():
+			if not sessions.has(old_k):
+				stale_dict.erase(old_k)
 	for tid_k in sessions.keys():
 		var tid := str(tid_k)
 		var s: Variant = sessions[tid_k]
@@ -1450,10 +1914,20 @@ func sync_server_sessions(sessions: Dictionary) -> void:
 			conf_map[str(cid)] = true
 		_confirmed_by_tile[tid] = conf_map
 		_combat_by_tile[tid] = {
+			"roll_confirmations": s.get("roll_confirmations", []),
 			"stage": str(s.get("stage", "setup")),
 			"rolled": bool(s.get("rolled", false)),
 			"raw_rolls": s.get("raw_rolls", {}),
+			"roll_batches": s.get("roll_batches", []),
 			"pending_hits": s.get("pending_hits", {"axis": {}, "allies": {}}),
+			"pending_black_bombing": s.get("pending_bombing_black", {"axis": 0, "allies": 0}),
+			"pending_escort_target": s.get("pending_escort_target", null),
+			"repair_confirmations": s.get("repair_confirmations", []),
+			"remaining_dice": s.get("remaining_dice", {"axis": 0, "allies": 0}),
+			"stage_total_dice": s.get("stage_total_dice", null),
+			"batch_index": int(s.get("batch_index", 0)),
+			"active_batch_side": str(s.get("active_batch_side", "")),
+			"surface_advantage": s.get("surface_advantage", null),
 			"active_color": "",
 			"note": str(s.get("note", "")),
 		}
@@ -1463,7 +1937,10 @@ func sync_server_sessions(sessions: Dictionary) -> void:
 		_current_tile_id = prev_tid
 		conflict_confirmation_changed.emit(tid, is_tile_fully_confirmed(tid))
 	if visible and not _current_tile_id.is_empty():
-		_refresh_all()
+		if not sessions.has(_current_tile_id):
+			close_board()
+		else:
+			_refresh_all()
 
 
 func _finalize_battle() -> void:
@@ -1471,9 +1948,10 @@ func _finalize_battle() -> void:
 		return
 	if multiplayer_mode:
 		var tid_m := _current_tile_id
-		server_combat_action.emit("finalize", {"tile_id": tid_m})
+		var st_m: Dictionary = _combat_by_tile.get(tid_m, {})
+		var fin_cid := _active_repair_country(st_m) if solo_hotseat else _my_country_id
+		server_combat_action.emit("finalize", {"tile_id": tid_m, "country_id": fin_cid})
 		_play_sfx("confirm")
-		close_board()
 		return
 	var grouped := {}
 	for u in _current_units:
@@ -1492,11 +1970,11 @@ func _finalize_battle() -> void:
 		var tok_hp := int(tok.get("hp", 0))
 		var tok_max := int(tok.get("max_hp", 0))
 		var tok_escaped := bool(tok.get("escaped", false))
-		if not tok_escaped and (tok_hp <= 0 or (tok_hp == 1 and tok_hp < tok_max)):
-			continue
 		var cid := str(tok.get("country_id", ""))
 		var uid := str(tok.get("unit_id", ""))
 		var troop := str(tok.get("troop", ""))
+		if tok_hp <= 0 or (not tok_escaped and troop != "SS" and tok_hp == 1 and tok_hp < tok_max):
+			continue
 		var key := "%s:%s" % [cid, uid]
 		if not grouped.has(key):
 			grouped[key] = {"country_id": cid, "unit_id": uid, "strength": {}}
@@ -1651,5 +2129,12 @@ func _has_port_support(side: String) -> bool:
 func _has_alive_tokens(side_tokens: Array) -> bool:
 	for tok in side_tokens:
 		if int(tok.get("hp", 0)) > 0:
+			return true
+	return false
+
+
+func _has_alive_navy_tokens(side_tokens: Array) -> bool:
+	for tok in side_tokens:
+		if int(tok.get("hp", 0)) > 0 and not bool(tok.get("escaped", false)) and str(tok.get("troop", "")) in ["BB", "CV", "CR", "SS"]:
 			return true
 	return false

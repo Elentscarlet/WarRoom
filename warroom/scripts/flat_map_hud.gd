@@ -145,6 +145,10 @@ var _last_carrier_pending_len := -1
 var _last_turn_order_filled := -1
 var _last_medals_by_country: Dictionary = {}
 var _last_status_by_country: Dictionary = {}
+var _game_over_banner: PanelContainer
+var _game_over_title: Label
+var _game_over_reason_label: Label
+var _game_over_dismissed := false
 
 
 class TroopBadgeIcon extends Control:
@@ -286,18 +290,25 @@ func _ready() -> void:
 			"confirm":
 				_map.combat_confirm(str(payload["country_id"]), str(payload["tile_id"]), bool(payload["confirmed"]))
 			"roll_or_advance":
-				_map.combat_roll_or_advance(str(payload["tile_id"]))
+				_map.combat_roll_or_advance(str(payload["tile_id"]), str(payload.get("country_id", "")))
 			"assign_hit":
-				_map.combat_assign_hit(str(payload["country_id"]), str(payload["tile_id"]), str(payload["color"]), str(payload["troop"]), str(payload["stance"]))
+				_map.combat_assign_hit(str(payload["country_id"]), str(payload["tile_id"]), str(payload["color"]), str(payload["troop"]), str(payload["stance"]), str(payload.get("actor_country_id", "")), str(payload.get("unit_id", "")))
+			"decline_escort":
+				_map.combat_decline_escort(str(payload["country_id"]), str(payload["tile_id"]))
+			"assign_bombing_black":
+				_map.combat_assign_bombing_black(str(payload["country_id"]), str(payload["tile_id"]), str(payload["target_kind"]), str(payload["target_key"]))
 			"repair":
 				_map.combat_repair_unit(str(payload["country_id"]), str(payload["tile_id"]), str(payload["troop"]), str(payload["stance"]), str(payload["resource"]))
 			"finalize":
-				_map.combat_finalize(str(payload["tile_id"]))
+				_map.combat_finalize(str(payload["tile_id"]), str(payload.get("country_id", "")))
 	)
 	add_child(_battle_board)
 	_build_battle_report_panel(screen.theme)
-	if _map != null and _map.is_multiplayer_match:
+	_build_game_over_banner(screen.theme)
+	if _map != null:
 		_battle_board.multiplayer_mode = true
+		_battle_board.solo_hotseat = _map.is_solo_mode
+	if _map != null and _map.is_multiplayer_match:
 		_on_country_selected(str(_map.selected_country_id))
 		_on_match_state_updated({"round_number": _map.current_round, "phase": _map.current_phase})
 	else:
@@ -464,15 +475,21 @@ func _on_match_state_updated(state: Dictionary) -> void:
 	if _edit_button != null and _map != null:
 		_edit_button.visible = not _map.is_multiplayer_match
 	if _battle_board != null and _map != null:
-		if _map.is_multiplayer_match and _battle_board.has_method("sync_server_sessions"):
+		if _battle_board.has_method("set_pending_deployments"):
+			_battle_board.set_pending_deployments(_map.pending_deployments)
+		if _battle_board.has_method("sync_server_sessions"):
 			_battle_board.sync_server_sessions(_map.combat_sessions)
 		if _battle_board.visible and _map.has_method("get_all_country_stockpiles"):
 			_battle_board.set_stockpiles(_map.get_all_country_stockpiles())
+	_refresh_game_over_banner()
 	if _turn_order_title != null:
 		var round_number := int(state.get("round_number", 1))
 		var phase_key := str(state.get("phase", ""))
 		var phase_label := str(PHASE_LABELS.get(phase_key, phase_key))
-		if _map != null and not _map.pending_turn_order_country.is_empty():
+		if _map != null and not _map.game_winner.is_empty():
+			var win_zh := "轴心国胜利" if _map.game_winner == "axis" else ("同盟国胜利" if _map.game_winner == "allies" else "平局")
+			_turn_order_title.text = "对局结束 · %s" % win_zh
+		elif _map != null and not _map.pending_turn_order_country.is_empty():
 			var country_id: String = _map.pending_turn_order_country
 			var country_name := str(UNIT_SYMBOLS.COUNTRY_NAMES.get(country_id, country_id))
 			var bid := int(_map.planning_bids.get(country_id, 0))
@@ -733,8 +750,9 @@ func _refresh_orders_list() -> void:
 		btn_stress.pressed.connect(func() -> void: _map.spend_medal_reduce_stress(1))
 		medal_row.add_child(btn_stress)
 		var btn_stage := Button.new()
-		btn_stage.text = "%d勋章降1等级" % my_limit
-		btn_stage.disabled = (my_medals < my_limit or my_status == "start")
+		var already_reduced: bool = bool(_map.morale_status_reduced_countries.has(my_cid))
+		btn_stage.text = "本轮已降级" if already_reduced else ("%d勋章降1等级" % my_limit)
+		btn_stage.disabled = (already_reduced or my_medals < my_limit or my_status == "start")
 		btn_stage.add_theme_font_size_override("font_size", 11)
 		btn_stage.pressed.connect(func() -> void: _map.spend_medals_reduce_status())
 		medal_row.add_child(btn_stage)
@@ -1053,9 +1071,11 @@ func _on_conflict_tile_selected(tile_id: String) -> void:
 		return
 	if _map.has_method("get_all_country_stockpiles"):
 		_battle_board.set_stockpiles(_map.get_all_country_stockpiles())
-	if _map.is_multiplayer_match:
-		_battle_board.multiplayer_mode = true
-		_map.combat_open_session(tile_id)
+	if _battle_board.has_method("set_pending_deployments"):
+		_battle_board.set_pending_deployments(_map.pending_deployments)
+	_battle_board.multiplayer_mode = true
+	_battle_board.solo_hotseat = _map.is_solo_mode
+	_map.combat_open_session(tile_id)
 	_battle_board.open_battle(info["tile"], bool(info["is_sea"]), info["units"], str(_map.selected_country_id))
 
 
@@ -1311,7 +1331,15 @@ func _refresh_tile_info() -> void:
 	var faction_zh := str(FACTION_LABELS.get(faction, faction))
 	var kind_zh := str(KIND_LABELS.get(kind, kind))
 	var prefix := "已选中" if _hovered_info.is_empty() or active == _selected_info else "预览"
-	_tile_meta_label.text = "%s · %s · %s" % [prefix, faction_zh, kind_zh]
+	var status_parts: Array[String] = ["%s · %s · %s" % [prefix, faction_zh, kind_zh]]
+	var bombs := int(active.get("bomb_tokens", 0))
+	if bombs > 0:
+		status_parts.append("轰炸-%d" % bombs)
+	if bool(active.get("railway_disabled", false)):
+		status_parts.append("铁路中断")
+	if bool(active.get("port_disabled", false)):
+		status_parts.append("港口受阻")
+	_tile_meta_label.text = " · ".join(status_parts)
 
 
 func _add_top_strip(parent: VBoxContainer) -> void:
@@ -2588,10 +2616,13 @@ func _render_production_assignment_panel(cid: String) -> void:
 
 	var deps_c: Dictionary = _map.pending_deployments.get(cid, {})
 	var prod_tiles: Array[Dictionary] = _map.get_producible_tiles_for(cid)
+	var sel_troop := str(_map.selected_production_troop)
 	for tile in prod_tiles:
 		var tid := str(tile["id"])
 		var econ: Dictionary = tile.get("economy", {})
 		var limit := int(econ.get("production_unit_limit", econ.get("victory_points", 0)))
+		var is_industrial := bool(econ.get("can_produce_units", false))
+		var can_place_here := is_industrial or (cid == "CHN" and sel_troop == "inf" and int(econ.get("victory_points", 0)) > 0)
 		var t_deps: Dictionary = deps_c.get(tid, {})
 		var cur := 0
 		var parts := []
@@ -2603,14 +2634,17 @@ func _render_production_assignment_panel(cid: String) -> void:
 		var row := HBoxContainer.new()
 		row.add_theme_constant_override("separation", 4)
 		_orders_list.add_child(row)
-		var lbl := _label("%s (%d/%d) %s" % [tid, cur, limit, ",".join(parts)], 11, TEXT_COLOR if cur <= limit else Color("ff8787"))
+		var mob_tag := "" if is_industrial else "[动员]"
+		var lbl := _label("%s%s (%d/%d) %s" % [mob_tag, tid, cur, limit, ",".join(parts)], 11, TEXT_COLOR if cur <= limit else Color("ff8787"))
 		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		if not is_industrial:
+			lbl.tooltip_text = "中国非工业领土仅可动员步兵"
 		row.add_child(lbl)
 
 		var add_btn := Button.new()
 		add_btn.text = "+"
 		add_btn.custom_minimum_size = Vector2(22.0, 20.0)
-		add_btn.disabled = (remaining <= 0 or cur >= limit or str(_map.selected_production_troop).is_empty())
+		add_btn.disabled = (remaining <= 0 or cur >= limit or sel_troop.is_empty() or not can_place_here)
 		add_btn.pressed.connect(func() -> void:
 			_map.assign_production_unit(tid, str(_map.selected_production_troop), 1)
 		)
@@ -2732,3 +2766,64 @@ func _render_morale_penalties_panel(cid: String) -> void:
 		var is_locked: bool = _map.phase_confirmations.has(cid)
 		_confirm_planning_button.disabled = (not is_locked) and (need_discard > 0 or need_desert > 0)
 		_apply_phase_confirm_button("完成压力结算", "所有国家处理完压力惩罚并确认后进入生产阶段")
+
+
+func _build_game_over_banner(hud_theme: Theme) -> void:
+	_game_over_banner = PanelContainer.new()
+	_game_over_banner.name = "GameOverBanner"
+	_game_over_banner.theme = hud_theme
+	_game_over_banner.custom_minimum_size = Vector2(440.0, 170.0)
+	_game_over_banner.add_theme_stylebox_override("panel", _box(Color("0b1926f5"), Color("e9d5a8"), 18.0, 14.0))
+	_game_over_banner.hide()
+	add_child(_game_over_banner)
+	_game_over_banner.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
+
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 10)
+	vbox.alignment = BoxContainer.ALIGNMENT_CENTER
+	_game_over_banner.add_child(vbox)
+
+	_game_over_title = _label("对局结束", 24, TITLE_COLOR)
+	_game_over_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vbox.add_child(_game_over_title)
+
+	_game_over_reason_label = _label("", 13, TEXT_COLOR)
+	_game_over_reason_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_game_over_reason_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	vbox.add_child(_game_over_reason_label)
+
+	var btn_row := HBoxContainer.new()
+	btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	btn_row.add_theme_constant_override("separation", 12)
+	vbox.add_child(btn_row)
+
+	var inspect_btn := Button.new()
+	inspect_btn.text = "留在地图"
+	inspect_btn.custom_minimum_size = Vector2(110.0, 32.0)
+	inspect_btn.pressed.connect(func() -> void:
+		_game_over_dismissed = true
+		_game_over_banner.hide()
+	)
+	btn_row.add_child(inspect_btn)
+
+	var menu_btn := Button.new()
+	menu_btn.text = "返回主菜单"
+	menu_btn.custom_minimum_size = Vector2(120.0, 32.0)
+	menu_btn.pressed.connect(_on_return_to_main_menu)
+	btn_row.add_child(menu_btn)
+
+
+func _refresh_game_over_banner() -> void:
+	if _game_over_banner == null or _map == null:
+		return
+	var winner := str(_map.game_winner)
+	if winner.is_empty():
+		_game_over_dismissed = false
+		_game_over_banner.hide()
+		return
+	if _game_over_title != null:
+		_game_over_title.text = "轴心国胜利！" if winner == "axis" else ("同盟国胜利！" if winner == "allies" else "双方平局")
+	if _game_over_reason_label != null:
+		_game_over_reason_label.text = str(_map.game_over_reason) if not str(_map.game_over_reason).is_empty() else "已达成终局胜利条件"
+	if not _game_over_dismissed:
+		_game_over_banner.show()

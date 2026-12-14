@@ -26,6 +26,7 @@ var _server_pid := -1
 var _connect_elapsed := 0.0
 var _attempt_elapsed := 0.0
 var _retry_delay := 0.0
+var my_player_id := ""
 
 
 func start_solo_match(country_id: String, scenario_id: String = "eastern_front") -> void:
@@ -37,10 +38,38 @@ func start_solo_match(country_id: String, scenario_id: String = "eastern_front")
 
 
 func configure_remote(host: String, port: int, spawn_local: bool, bind_host: String = "") -> void:
-	target_host = host if not host.strip_edges().is_empty() else DEFAULT_HOST
-	target_port = port if port > 0 else DEFAULT_PORT
+	var new_host := host if not host.strip_edges().is_empty() else DEFAULT_HOST
+	var new_port := port if port > 0 else DEFAULT_PORT
+	var new_bind := bind_host if not bind_host.strip_edges().is_empty() else new_host
+	if (
+		new_host != target_host
+		or new_port != target_port
+		or spawn_local != auto_spawn_server
+		or new_bind != spawn_bind_host
+		or _peer.get_ready_state() != WebSocketPeer.STATE_CLOSED
+		or _connecting
+	):
+		disconnect_from_server()
+	target_host = new_host
+	target_port = new_port
 	auto_spawn_server = spawn_local
-	spawn_bind_host = bind_host if not bind_host.strip_edges().is_empty() else target_host
+	spawn_bind_host = new_bind
+
+
+func disconnect_from_server() -> void:
+	_connecting = false
+	_retry_delay = 0.0
+	_connect_elapsed = 0.0
+	_attempt_elapsed = 0.0
+	_pending_messages.clear()
+	my_player_id = ""
+	if _peer.get_ready_state() != WebSocketPeer.STATE_CLOSED:
+		_peer.close()
+	_peer = WebSocketPeer.new()
+	if _server_pid > 0 and OS.is_process_running(_server_pid):
+		OS.kill(_server_pid)
+	_server_pid = -1
+	_spawned_server = false
 
 
 func create_room(player_name: String, scenario_id: String = "eastern_front", player_id: String = "") -> void:
@@ -111,20 +140,48 @@ func combat_confirm(country_id: String, tile_id: String, confirmed: bool = true)
 	})
 
 
-func combat_roll_or_advance(tile_id: String) -> void:
-	_send_or_queue({"type": "combat_roll_or_advance", "tile_id": tile_id})
+func combat_roll_or_advance(tile_id: String, country_id: String = "") -> void:
+	var msg := {"type": "combat_roll_or_advance", "tile_id": tile_id}
+	if not country_id.is_empty():
+		msg["country_id"] = country_id
+	_send_or_queue(msg)
 
 
 func combat_assign_hit(
-	country_id: String, tile_id: String, color: String, troop: String, stance: String
+	country_id: String, tile_id: String, color: String, troop: String, stance: String, actor_country_id: String = "", unit_id: String = ""
 ) -> void:
-	_send_or_queue({
+	var msg := {
 		"type": "combat_assign_hit",
 		"country_id": country_id,
 		"tile_id": tile_id,
 		"color": color,
 		"troop": troop,
 		"stance": stance,
+	}
+	if not actor_country_id.is_empty():
+		msg["actor_country_id"] = actor_country_id
+	if not unit_id.is_empty():
+		msg["unit_id"] = unit_id
+	_send_or_queue(msg)
+
+
+func combat_decline_escort(country_id: String, tile_id: String) -> void:
+	_send_or_queue({
+		"type": "combat_decline_escort",
+		"country_id": country_id,
+		"tile_id": tile_id,
+	})
+
+
+func combat_assign_bombing_black(
+	country_id: String, tile_id: String, target_kind: String, target_key: String
+) -> void:
+	_send_or_queue({
+		"type": "combat_assign_bombing_black",
+		"country_id": country_id,
+		"tile_id": tile_id,
+		"target_kind": target_kind,
+		"target_key": target_key,
 	})
 
 
@@ -141,8 +198,8 @@ func combat_repair_unit(
 	})
 
 
-func combat_finalize(tile_id: String) -> void:
-	_send_or_queue({"type": "combat_finalize", "tile_id": tile_id})
+func combat_finalize(tile_id: String, country_id: String = "") -> void:
+	_send_or_queue({"type": "combat_finalize", "tile_id": tile_id, "country_id": country_id})
 
 
 func settle_economy(expected_round: int) -> void:
@@ -562,8 +619,11 @@ func _drain_packets() -> void:
 			continue
 		var msg_type := str(parsed.get("type", ""))
 		if msg_type == "state_snapshot" and parsed.get("state") is Dictionary:
+			if parsed.has("my_player_id"):
+				my_player_id = str(parsed.get("my_player_id", ""))
 			state_received.emit(parsed["state"])
 		elif msg_type == "lobby_state" and parsed.get("lobby") is Dictionary:
+			my_player_id = str(parsed["lobby"].get("my_player_id", my_player_id))
 			lobby_received.emit(parsed["lobby"])
 		elif msg_type == "left_room":
 			left_room.emit()

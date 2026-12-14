@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .game.models import Convoy, Country, CountryStatus, Port, Resources, Tile, Unit, UnitType
+from .game.morale import COUNTRY_PRESSURE_LIMITS
 from .game.phases import OfficerAssignments, RoundState
 
 
@@ -132,13 +133,15 @@ def load_setup(
         elif country_id in ("USA", "UK") and scenario["id"] != "global_war":
             default_max_orders = 6
         base_orders = _nonnegative_int(entry.get("max_planning_orders", default_max_orders))
+        raw_limit = _nonnegative_int(entry["pressure_limit"])
+        pressure_limit = raw_limit if raw_limit > 0 else COUNTRY_PRESSURE_LIMITS.get(country_id, 0)
         countries[country_id] = Country(
             player_id=players[country_id],
             status=CountryStatus.START,
             income=Resources(0, 0, 0),
             unit_ids=unit_ids,
             tile_ids=list(entry["controlled_tiles"]),
-            pressure_limit=_nonnegative_int(entry["pressure_limit"]),
+            pressure_limit=pressure_limit,
             max_planning_orders=base_orders,
             base_max_orders=base_orders,
             stockpile=_resources(entry["initial_stockpile"]),
@@ -232,20 +235,31 @@ def _make_tile(
     )
     is_capital = bool(definition.get("is_capital", tile_id in {"G1", "T1", "J1", "R1", "B1", "U1", "C1"}))
     base_prod_raw = definition.get("base_production")
+    base_prod_res = (
+        Resources(0, 0, 0)
+        if (is_sea or is_impassable or base_prod_raw is None)
+        else _resources(base_prod_raw)
+    )
+    if conflict_production is not None:
+        conflict_prod_res = _resources(conflict_production)
+    elif is_sea or is_impassable:
+        conflict_prod_res = None
+    elif base_prod_res.oil > 0:
+        conflict_prod_res = Resources(base_prod_res.oil - 1, base_prod_res.iron, base_prod_res.osr)
+    elif base_prod_res.iron > 0:
+        conflict_prod_res = Resources(base_prod_res.oil, base_prod_res.iron - 1, base_prod_res.osr)
+    elif base_prod_res.osr > 0:
+        conflict_prod_res = Resources(base_prod_res.oil, base_prod_res.iron, base_prod_res.osr - 1)
+    else:
+        conflict_prod_res = Resources(0, 0, 0)
     return Tile(
         id=tile_id,
         neighbor_ids=list(board_tile.get("neighbors", [])),
         victory_points=vp,
-        base_production=(
-            Resources(0, 0, 0)
-            if (is_sea or is_impassable or base_prod_raw is None)
-            else _resources(base_prod_raw)
-        ),
+        base_production=base_prod_res,
         can_produce_units=can_produce_units,
         in_conflict=False,
-        conflict_production=(
-            _resources(conflict_production) if conflict_production is not None else None
-        ),
+        conflict_production=conflict_prod_res,
         original_country_id=owner,
         is_sea=is_sea,
         production_unit_limit=prod_limit,

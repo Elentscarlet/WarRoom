@@ -340,10 +340,12 @@ func _on_multi_error(message: String) -> void:
 
 func _on_multi_match_started(state: Dictionary) -> void:
 	var tree := get_tree()
-	if tree == null or not _lobby_page.visible:
+	if tree == null or (not _lobby_page.visible and not _multi_connect_page.visible):
 		return
 	var sc_id: String = str(state.get("scenario_id", _latest_lobby.get("scenario_id", "eastern_front")))
 	var my_pid: String = str(_latest_lobby.get("my_player_id", ""))
+	if my_pid.is_empty() and _net_client != null and is_instance_valid(_net_client):
+		my_pid = str(_net_client.my_player_id)
 	tree.set_meta("selected_scenario_id", sc_id)
 	tree.set_meta("multiplayer_initial_state", state)
 	tree.set_meta("multiplayer_player_id", my_pid)

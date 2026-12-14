@@ -12,6 +12,7 @@ from .game.phases import OfficerAssignments
 from .scenarios import DEFAULT_SCENARIO, _PROJECT_ROOT, _read_config
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024
 _SCENARIOS: dict[str, Path] = {
     "eastern_front": DEFAULT_SCENARIO,
     "war_in_europe": _PROJECT_ROOT / "warroom/data/war_in_europe.json",
@@ -74,8 +75,12 @@ class RoomManager:
 
     def remove_client(self, room: Room, writer: asyncio.StreamWriter) -> None:
         room.clients.pop(writer, None)
-        if not room.clients and room.engine is None:
-            self.rooms.pop(room.room_id, None)
+        if not room.clients:
+            if room.engine is None:
+                self.rooms.pop(room.room_id, None)
+            return
+        if room.host_player_id not in room.clients.values():
+            room.host_player_id = next(iter(room.clients.values()))
 
 
 _GLOBAL_ROOMS = RoomManager()
@@ -123,12 +128,69 @@ class ClientSession:
             return eng.state.round_state.officers.scheduler
         return self.player_id
 
+    def _require_room_host_if_multiplayer(self) -> None:
+        if self.room is not None and self.player_id != self.room.host_player_id:
+            raise PermissionError("Only the room host can perform this action.")
+
+    def _require_room_host_or_actor(self, eng: GameEngine) -> GameEngine:
+        if self.room is not None:
+            is_host = self.player_id == self.room.host_player_id
+            owns_country = any(c.player_id == self.player_id for c in eng.state.countries.values())
+            if not is_host and not owns_country:
+                raise PermissionError("Only an active match participant or room host can perform this action.")
+        return eng
+
+    def _require_combat_tile_participant(self, eng: GameEngine, tile_id: str) -> None:
+        if self.room is None:
+            return
+        if self.player_id == self.room.host_player_id:
+            return
+        sess = eng.state.combat_sessions.get(tile_id)
+        if sess is not None:
+            for cid in sess.get("participants", ()):
+                c = eng.state.countries.get(cid)
+                if c is not None and c.player_id == self.player_id:
+                    return
+        for c in eng.state.countries.values():
+            if tile_id in c.tile_ids and c.player_id == self.player_id:
+                return
+        for (uc, _), u in eng.state.units.items():
+            if u.tile_id == tile_id and sum(u.strength.values()) > 0:
+                c_obj = eng.state.countries.get(uc)
+                if c_obj is not None and c_obj.player_id == self.player_id:
+                    return
+        raise PermissionError(f"Player {self.player_id!r} is not participating in combat on {tile_id!r}.")
+
+    def _leave_current_room(self) -> Room | None:
+        room = self.room
+        if room is None:
+            return None
+        if self._writer is not None:
+            self._room_manager.remove_client(room, self._writer)
+        elif room.host_player_id == self.player_id and room.clients:
+            room.host_player_id = next(iter(room.clients.values()))
+        still_connected = self.player_id in room.clients.values()
+        if room.engine is None and not still_connected:
+            room.players.pop(self.player_id, None)
+            for cid, pid in list(room.country_assignments.items()):
+                if pid == self.player_id:
+                    room.country_assignments[cid] = None
+        if self.player_id == room.host_player_id and room.clients and not still_connected:
+            room.host_player_id = next(iter(room.clients.values()))
+        self.room = None
+        return room
+
     def _snapshot_reply(self) -> dict:
         eng = self._require_engine()
         viewer = self.player_id if self.room is not None else None
-        return {"type": "state_snapshot", "state": eng.state.to_snapshot(viewer_player_id=viewer)}
+        reply: dict = {"type": "state_snapshot", "state": eng.state.to_snapshot(viewer_player_id=viewer)}
+        if viewer is not None:
+            reply["my_player_id"] = viewer
+        return reply
 
     def handle_message(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("Message payload must be a JSON object.")
         msg_type = payload.get("type")
         if msg_type == "create_room":
             return self._handle_create_room(payload)
@@ -228,6 +290,10 @@ class ClientSession:
             return self._handle_combat_roll_or_advance(payload)
         if msg_type == "combat_assign_hit":
             return self._handle_combat_assign_hit(payload)
+        if msg_type == "combat_decline_escort":
+            return self._handle_combat_decline_escort(payload)
+        if msg_type == "combat_assign_bombing_black":
+            return self._handle_combat_assign_bombing_black(payload)
         if msg_type == "combat_repair_unit":
             return self._handle_combat_repair_unit(payload)
         if msg_type == "combat_finalize":
@@ -239,8 +305,13 @@ class ClientSession:
     def _handle_create_room(self, payload: dict) -> dict:
         player_name = str(payload.get("player_name", "房主")).strip() or "房主"
         scenario_id = str(payload.get("scenario_id", "eastern_front"))
-        if payload.get("player_id"):
-            self.player_id = str(payload["player_id"])
+        self._leave_current_room()
+        if payload.get("player_id") is not None:
+            req_pid = str(payload["player_id"]).strip()
+            if not req_pid or req_pid.startswith("ai_"):
+                raise ValueError("Invalid player_id.")
+            if self._writer is None:
+                self.player_id = req_pid
         room = self._room_manager.create_room(self.player_id, player_name, scenario_id)
         self.room = room
         self.engine = None
@@ -251,9 +322,18 @@ class ClientSession:
     def _handle_join_room(self, payload: dict) -> dict:
         room_id = str(payload.get("room_id", ""))
         player_name = str(payload.get("player_name", "玩家")).strip() or "玩家"
-        if payload.get("player_id"):
-            self.player_id = str(payload["player_id"])
+        self._leave_current_room()
         room = self._room_manager.get_room(room_id)
+        if payload.get("player_id") is not None:
+            req_pid = str(payload["player_id"]).strip()
+            if not req_pid or req_pid.startswith("ai_"):
+                raise ValueError("Invalid player_id.")
+            if any(w is not self._writer and pid == req_pid for w, pid in room.clients.items()):
+                raise PermissionError(f"Player ID {req_pid!r} is already active in room {room.room_id!r}.")
+            if self._writer is not None and req_pid in room.players and req_pid != self.player_id and room.engine is not None:
+                raise PermissionError("Cannot claim another player's identity in an active match.")
+            if self._writer is None or req_pid == self.player_id:
+                self.player_id = req_pid
         room.players[self.player_id] = player_name
         self.room = room
         self.engine = None
@@ -264,16 +344,7 @@ class ClientSession:
         return {"type": "lobby_state", "lobby": room.to_lobby_dict(self.player_id)}
 
     def _handle_leave_room(self) -> dict:
-        if self.room is not None:
-            room = self.room
-            if self._writer is not None:
-                self._room_manager.remove_client(room, self._writer)
-            if room.engine is None:
-                room.players.pop(self.player_id, None)
-                for cid, pid in list(room.country_assignments.items()):
-                    if pid == self.player_id:
-                        room.country_assignments[cid] = None
-            self.room = None
+        self._leave_current_room()
         return {"type": "left_room"}
 
     def _handle_set_room_scenario(self, payload: dict) -> dict:
@@ -354,21 +425,25 @@ class ClientSession:
         return {"type": "state_snapshot", "state": engine.state.to_snapshot()}
 
     def _handle_settle_economy(self, payload: dict) -> dict:
-        eng = self._require_engine()
+        eng = self._require_room_host_or_actor(self._require_engine())
         expected_round = payload.get("expected_round")
         if type(expected_round) is not int:
             raise ValueError("expected_round must be an integer.")
-        eng.settle_economy(self.player_id, expected_round=expected_round)
+        eng.settle_economy(self._advance_actor(eng), expected_round=expected_round)
         return self._snapshot_reply()
 
     def _handle_submit_planning(self, payload: dict) -> dict:
         country_id = payload.get("country_id")
         oil_bid = payload.get("oil_bid", 0)
         orders = payload.get("orders", [])
-        if not isinstance(country_id, str) or not isinstance(orders, list):
+        if (
+            not isinstance(country_id, str)
+            or type(oil_bid) is not int
+            or not isinstance(orders, list)
+        ):
             raise ValueError("Invalid planning payload.")
         eng = self._require_country_owner(country_id)
-        eng.submit_planning(country_id, int(oil_bid), orders)
+        eng.submit_planning(country_id, oil_bid, orders)
         return self._snapshot_reply()
 
     def _handle_cancel_planning(self, payload: dict) -> dict:
@@ -389,11 +464,11 @@ class ClientSession:
         return self._snapshot_reply()
 
     def _handle_resolve_movement(self, payload: dict) -> dict:
-        eng = self._require_engine()
+        eng = self._require_room_host_or_actor(self._require_engine())
         expected_round = payload.get("expected_round")
         if type(expected_round) is not int:
             raise ValueError("expected_round must be an integer.")
-        eng.resolve_movement(self.player_id, expected_round=expected_round)
+        eng.resolve_movement(self._advance_actor(eng), expected_round=expected_round)
         return self._snapshot_reply()
 
     def _handle_execute_movement_order(self, payload: dict) -> dict:
@@ -426,20 +501,27 @@ class ClientSession:
 
     def _handle_finish_carrier_phase(self, payload: dict | None = None) -> dict:
         cid = payload.get("country_id") if isinstance(payload, dict) else None
-        eng = self._require_country_owner(cid) if isinstance(cid, str) and cid else self._require_engine()
+        if isinstance(cid, str) and cid:
+            eng = self._require_country_owner(cid)
+        else:
+            self._require_room_host_if_multiplayer()
+            eng = self._require_engine()
         eng.finish_carrier_phase(self._advance_actor(eng), cid if isinstance(cid, str) else None)
         return self._snapshot_reply()
 
     def _handle_deduct_country_resources(self, payload: dict) -> dict:
-        eng = self._require_engine()
         country_id = payload.get("country_id")
         deltas = payload.get("deltas")
         if not isinstance(country_id, str) or not isinstance(deltas, dict):
             raise ValueError("Invalid deduct_country_resources payload.")
+        eng = self._require_engine()
+        if self.room is not None and self.player_id != self.room.host_player_id:
+            eng = self._require_country_owner(country_id)
         eng.deduct_country_resources(country_id, deltas)
         return self._snapshot_reply()
 
     def _handle_destroy_tile_infrastructure(self, payload: dict) -> dict:
+        self._require_room_host_if_multiplayer()
         eng = self._require_engine()
         tid = payload.get("tile_id")
         if not isinstance(tid, str):
@@ -448,6 +530,7 @@ class ClientSession:
         return self._snapshot_reply()
 
     def _handle_destroy_pending_deployment(self, payload: dict) -> dict:
+        self._require_room_host_if_multiplayer()
         eng = self._require_engine()
         cid = payload.get("country_id")
         tid = payload.get("tile_id")
@@ -458,22 +541,29 @@ class ClientSession:
         return self._snapshot_reply()
 
     def _handle_resolve_tile_battle(self, payload: dict) -> dict:
+        self._require_room_host_if_multiplayer()
         eng = self._require_engine()
         tile_id = payload.get("tile_id")
         surviving_units = payload.get("surviving_units")
         if not isinstance(tile_id, str) or not isinstance(surviving_units, list):
             raise ValueError("Invalid resolve_tile_battle payload.")
+        if self.room is not None and tile_id in eng.state.combat_sessions:
+            raise ValueError(f"Active combat session exists on {tile_id!r}; use combat_finalize instead.")
         eng.resolve_tile_battle(tile_id, surviving_units)
         return self._snapshot_reply()
 
     def _handle_finish_combat_phase(self, payload: dict | None = None) -> dict:
         cid = payload.get("country_id") if isinstance(payload, dict) else None
-        eng = self._require_country_owner(cid) if isinstance(cid, str) and cid else self._require_engine()
+        if isinstance(cid, str) and cid:
+            eng = self._require_country_owner(cid)
+        else:
+            self._require_room_host_if_multiplayer()
+            eng = self._require_engine()
         eng.finish_combat_phase(self._advance_actor(eng), cid if isinstance(cid, str) else None)
         return self._snapshot_reply()
 
     def _handle_append_battle_report(self, payload: dict) -> dict:
-        eng = self._require_engine()
+        eng = self._require_room_host_or_actor(self._require_engine())
         report = payload.get("report")
         if not isinstance(report, dict):
             raise ValueError("Invalid append_battle_report payload.")
@@ -532,13 +622,21 @@ class ClientSession:
 
     def _handle_finish_refit_phase(self, payload: dict | None = None) -> dict:
         cid = payload.get("country_id") if isinstance(payload, dict) else None
-        eng = self._require_country_owner(cid) if isinstance(cid, str) and cid else self._require_engine()
+        if isinstance(cid, str) and cid:
+            eng = self._require_country_owner(cid)
+        else:
+            self._require_room_host_if_multiplayer()
+            eng = self._require_engine()
         eng.finish_refit_phase(self._advance_actor(eng), cid if isinstance(cid, str) else None)
         return self._snapshot_reply()
 
     def _handle_resolve_morale(self, payload: dict | None = None) -> dict:
         cid = payload.get("country_id") if isinstance(payload, dict) else None
-        eng = self._require_country_owner(cid) if isinstance(cid, str) and cid else self._require_engine()
+        if isinstance(cid, str) and cid:
+            eng = self._require_country_owner(cid)
+        else:
+            self._require_room_host_if_multiplayer()
+            eng = self._require_engine()
         eng.resolve_morale(self._advance_actor(eng), cid if isinstance(cid, str) else None)
         return self._snapshot_reply()
 
@@ -581,7 +679,11 @@ class ClientSession:
 
     def _handle_finish_morale_penalties(self, payload: dict | None = None) -> dict:
         cid = payload.get("country_id") if isinstance(payload, dict) else None
-        eng = self._require_country_owner(cid) if isinstance(cid, str) and cid else self._require_engine()
+        if isinstance(cid, str) and cid:
+            eng = self._require_country_owner(cid)
+        else:
+            self._require_room_host_if_multiplayer()
+            eng = self._require_engine()
         eng.finish_morale_penalties(self._advance_actor(eng), cid if isinstance(cid, str) else None)
         return self._snapshot_reply()
 
@@ -634,6 +736,7 @@ class ClientSession:
         if not isinstance(tid, str):
             raise ValueError("Invalid combat_open_session payload.")
         eng = self._require_engine()
+        self._require_combat_tile_participant(eng, tid)
         eng.combat_open_session(tid)
         return self._snapshot_reply()
 
@@ -655,14 +758,34 @@ class ClientSession:
             raise ValueError("Invalid combat_confirm payload.")
         eng = self._require_country_owner(cid)
         eng.combat_confirm(cid, tid, confirmed)
+        if confirmed and self.room is None:
+            sess = eng.state.combat_sessions.get(tid)
+            if sess is not None:
+                for p in list(sess.get("participants", [])):
+                    if p != cid and p not in sess.get("confirmed_countries", []):
+                        eng.combat_confirm(p, tid, True)
         return self._snapshot_reply()
 
     def _handle_combat_roll_or_advance(self, payload: dict) -> dict:
         tid = payload.get("tile_id")
-        if not isinstance(tid, str):
+        cid = payload.get("country_id")
+        if not isinstance(tid, str) or not isinstance(cid, str) or not cid:
             raise ValueError("Invalid combat_roll_or_advance payload.")
-        eng = self._require_engine()
-        eng.combat_roll_or_advance(tid)
+        eng = self._require_country_owner(cid)
+        if self.room is None:
+            sess = eng.state.combat_sessions.get(tid)
+            if sess is not None and not sess.get("rolled", False):
+                eng.combat_roll_or_advance(tid, country_id=cid)
+                sess = eng.state.combat_sessions.get(tid)
+                if sess is not None and not sess.get("rolled", False) and sess.get("stage") not in ("setup", "done"):
+                    for p in list(sess.get("participants", [])):
+                        sess_cur = eng.state.combat_sessions.get(tid)
+                        if sess_cur is None or sess_cur.get("rolled", False) or sess_cur.get("stage") in ("setup", "done"):
+                            break
+                        if p not in sess_cur.get("roll_confirmations", []):
+                            eng.combat_roll_or_advance(tid, country_id=p)
+                return self._snapshot_reply()
+        eng.combat_roll_or_advance(tid, country_id=cid)
         return self._snapshot_reply()
 
     def _handle_combat_assign_hit(self, payload: dict) -> dict:
@@ -671,10 +794,34 @@ class ClientSession:
         color = payload.get("color")
         troop = payload.get("troop")
         stance = payload.get("stance")
-        if not all(isinstance(x, str) for x in (cid, tid, color, troop, stance)):
+        actor_cid = payload.get("actor_country_id")
+        unit_id = payload.get("unit_id")
+        if not all(isinstance(x, str) and x for x in (cid, tid, color, troop, stance, actor_cid)):
             raise ValueError("Invalid combat_assign_hit payload.")
+        if unit_id is not None and not isinstance(unit_id, str):
+            raise ValueError("Invalid unit_id.")
+        eng = self._require_country_owner(actor_cid)
+        eng.combat_assign_hit(cid, tid, color, troop, stance, actor_country_id=actor_cid, unit_id=unit_id)
+        return self._snapshot_reply()
+
+    def _handle_combat_decline_escort(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        tid = payload.get("tile_id")
+        if not isinstance(cid, str) or not isinstance(tid, str):
+            raise ValueError("Invalid combat_decline_escort payload.")
         eng = self._require_country_owner(cid)
-        eng.combat_assign_hit(cid, tid, color, troop, stance)
+        eng.combat_decline_escort(cid, tid)
+        return self._snapshot_reply()
+
+    def _handle_combat_assign_bombing_black(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        tid = payload.get("tile_id")
+        target_kind = payload.get("target_kind")
+        target_key = payload.get("target_key", "")
+        if not all(isinstance(x, str) for x in (cid, tid, target_kind, target_key)):
+            raise ValueError("Invalid combat_assign_bombing_black payload.")
+        eng = self._require_country_owner(cid)
+        eng.combat_assign_bombing_black(cid, tid, target_kind, target_key)
         return self._snapshot_reply()
 
     def _handle_combat_repair_unit(self, payload: dict) -> dict:
@@ -691,10 +838,11 @@ class ClientSession:
 
     def _handle_combat_finalize(self, payload: dict) -> dict:
         tid = payload.get("tile_id")
-        if not isinstance(tid, str):
+        cid = payload.get("country_id")
+        if not isinstance(tid, str) or not isinstance(cid, str):
             raise ValueError("Invalid combat_finalize payload.")
-        eng = self._require_engine()
-        eng.combat_finalize(tid)
+        eng = self._require_country_owner(cid)
+        eng.combat_finalize(tid, country_id=cid)
         return self._snapshot_reply()
 
     def _handle_assign_production_unit(self, payload: dict) -> dict:
@@ -721,7 +869,11 @@ class ClientSession:
 
     def _handle_finish_production_assignment(self, payload: dict | None = None) -> dict:
         cid = payload.get("country_id") if isinstance(payload, dict) else None
-        eng = self._require_country_owner(cid) if isinstance(cid, str) and cid else self._require_engine()
+        if isinstance(cid, str) and cid:
+            eng = self._require_country_owner(cid)
+        else:
+            self._require_room_host_if_multiplayer()
+            eng = self._require_engine()
         eng.finish_production_assignment(self._advance_actor(eng), cid if isinstance(cid, str) else None)
         return self._snapshot_reply()
 
@@ -777,6 +929,11 @@ async def read_ws_frame(reader: asyncio.StreamReader) -> tuple[bool, int, bytes]
     elif length == 127:
         (length,) = struct.unpack("!Q", await reader.readexactly(8))
 
+    if opcode >= 0x8 and length > 125:
+        raise ValueError("WebSocket control frame payload too large.")
+    if length > _MAX_WS_PAYLOAD_BYTES:
+        raise ValueError("WebSocket frame exceeds maximum allowed size.")
+
     mask_key = await reader.readexactly(4) if masked else b""
     payload = await reader.readexactly(length)
     if masked:
@@ -826,7 +983,11 @@ async def _broadcast_room(room: Room, msg_type: str) -> None:
             if msg_type == "state_snapshot" and room.engine is not None:
                 await _send_ws_json(
                     peer_writer,
-                    {"type": "state_snapshot", "state": room.engine.state.to_snapshot(viewer_player_id=pid)},
+                    {
+                        "type": "state_snapshot",
+                        "state": room.engine.state.to_snapshot(viewer_player_id=pid),
+                        "my_player_id": pid,
+                    },
                 )
             elif msg_type == "lobby_state":
                 await _send_ws_json(
@@ -848,7 +1009,13 @@ async def _handle_client(
 
         fragments = bytearray()
         while True:
-            opcode_info = await read_ws_frame(reader)
+            try:
+                opcode_info = await read_ws_frame(reader)
+            except ValueError as exc:
+                await _send_ws_json(writer, {"type": "error", "code": "invalid_frame", "message": str(exc)})
+                writer.write(encode_ws_frame(0x8, b""))
+                await writer.drain()
+                break
             if opcode_info is None:
                 break
             fin, opcode, payload = opcode_info
@@ -864,6 +1031,15 @@ async def _handle_client(
                 continue
 
             if opcode in (0x1, 0x0):
+                if len(fragments) + len(payload) > _MAX_WS_PAYLOAD_BYTES:
+                    fragments.clear()
+                    await _send_ws_json(
+                        writer,
+                        {"type": "error", "code": "invalid_frame", "message": "WebSocket message exceeds maximum allowed size."},
+                    )
+                    writer.write(encode_ws_frame(0x8, b""))
+                    await writer.drain()
+                    break
                 fragments.extend(payload)
                 if not fin:
                     continue
@@ -889,21 +1065,22 @@ async def _handle_client(
                     continue
 
                 rtype = reply.get("type")
+                if prev_room is not None and prev_room is not session.room and prev_room.clients and prev_room.engine is None:
+                    await _broadcast_room(prev_room, "lobby_state")
                 if rtype in ("state_snapshot", "lobby_state") and session.room is not None:
                     await _broadcast_room(session.room, rtype)
                 elif rtype == "left_room" and prev_room is not None:
                     await _send_ws_json(writer, reply)
-                    await _broadcast_room(prev_room, "lobby_state")
+                    if prev_room.clients and prev_room.engine is None:
+                        await _broadcast_room(prev_room, "lobby_state")
                 else:
                     await _send_ws_json(writer, reply)
     except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
         pass
     finally:
-        if session.room is not None:
-            old_room = session.room
-            _GLOBAL_ROOMS.remove_client(old_room, writer)
-            if old_room.clients and old_room.engine is None:
-                await _broadcast_room(old_room, "lobby_state")
+        old_room = session._leave_current_room()
+        if old_room is not None and old_room.clients and old_room.engine is None:
+            await _broadcast_room(old_room, "lobby_state")
         writer.close()
         try:
             await writer.wait_closed()

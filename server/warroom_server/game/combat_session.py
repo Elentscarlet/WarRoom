@@ -2,7 +2,8 @@ from collections.abc import Mapping
 from dataclasses import replace
 from random import choice
 
-from .models import Country, Resources, Tile, Unit, UnitType
+from .economy import _production as _tile_production
+from .models import Country, CountryStatus, Resources, Tile, Unit, UnitType
 from .movement import AXIS_COUNTRIES, are_enemies
 
 DICE_FACES: tuple[str, ...] = (
@@ -31,7 +32,6 @@ LAND_SLOTS: tuple[dict, ...] = (
 )
 
 OCEAN_SLOTS: tuple[dict, ...] = (
-    {"troop": "bmr", "stance": "港口轰炸", "air": 1, "surface": 4, "surface_label": "轰炸", "hp": 2},
     {"troop": "bmr", "stance": "对海轰炸", "air": 1, "surface": 3, "surface_label": "对海", "hp": 2},
     {"troop": "ftr", "stance": "制空", "air": 3, "surface": 0, "surface_label": "对海", "hp": 2},
     {"troop": "ftr", "stance": "对海", "air": 0, "surface": 3, "surface_label": "对海", "hp": 2},
@@ -77,6 +77,42 @@ def _tokens_by_side(session: dict) -> dict[str, list[dict]]:
     return out
 
 
+def _has_air_units(by_side: dict[str, list[dict]]) -> bool:
+    return any(
+        int(tok["hp"]) > 0 and not tok.get("escaped", False) and tok["troop"] in ("bmr", "ftr")
+        for side in ("axis", "allies")
+        for tok in by_side[side]
+    )
+
+
+def _has_surface_combat(by_side: dict[str, list[dict]], is_sea: bool) -> bool:
+    target_troops = {"BB", "CV", "CR", "SS"} if is_sea else {"arm", "art", "inf"}
+    ax_targets = any(
+        int(tok["hp"]) > 0 and not tok.get("escaped", False) and tok["troop"] in target_troops
+        for tok in by_side["axis"]
+    )
+    al_targets = any(
+        int(tok["hp"]) > 0 and not tok.get("escaped", False) and tok["troop"] in target_troops
+        for tok in by_side["allies"]
+    )
+    ax_pow = _compute_stage_power(by_side["axis"], "surface", is_sea)
+    al_pow = _compute_stage_power(by_side["allies"], "surface", is_sea)
+    return (ax_targets and al_pow > 0) or (al_targets and ax_pow > 0)
+
+
+def _next_combat_stage(after_stage: str, by_side: dict[str, list[dict]], is_sea: bool) -> str:
+    if after_stage == "setup" and _has_air_units(by_side):
+        return "air"
+    if after_stage in ("setup", "air"):
+        ax_b = _compute_stage_power(by_side["axis"], "bombing", is_sea)
+        al_b = _compute_stage_power(by_side["allies"], "bombing", is_sea)
+        if ax_b > 0 or al_b > 0:
+            return "bombing"
+    if after_stage in ("setup", "air", "bombing") and _has_surface_combat(by_side, is_sea):
+        return "surface"
+    return "done"
+
+
 def _compute_force_advantage(by_side: dict[str, list[dict]], is_sea: bool) -> str:
     adv_troops = {"BB", "CV", "CR", "SS"} if is_sea else {"arm", "art", "inf"}
     counts = {}
@@ -117,6 +153,8 @@ def _has_port_support(
     for cid, country in countries.items():
         if _side_of(cid) != side:
             continue
+        if country.status not in (CountryStatus.START, CountryStatus.LABOR_AND_CIVIL_UNREST):
+            continue
         for tid in country.tile_ids:
             t = tiles.get(tid)
             if t is not None and t.port_usable and any(p.sea_tile == sea_tile_id for p in t.ports):
@@ -124,13 +162,30 @@ def _has_port_support(
     return False
 
 
-def _has_escortable_capital(side_tokens: list[dict], color: str) -> bool:
-    target = "CV" if color == "green" else ("BB" if color == "red" else "")
-    if not target:
+def _has_escortable_capital(side_tokens: list[dict], color: str, stage: str = "surface") -> bool:
+    if stage != "surface":
         return False
+    for tok in side_tokens:
+        if int(tok["hp"]) <= 0 or tok.get("escaped", False):
+            continue
+        tr = tok["troop"]
+        if tr not in ("CV", "BB"):
+            continue
+        if color == "green" and tr == "CV":
+            return True
+        if color == "red" and tr == "BB":
+            return True
+        if color == "black":
+            return True
+        if color == "white" and int(tok["hp"]) == 1:
+            return True
+    return False
+
+
+def _has_alive_cr_escort(side_tokens: list[dict]) -> bool:
     return any(
-        tok["hp"] > 0 and not tok.get("escaped", False) and tok["troop"] == target
-        for tok in side_tokens
+        int(t["hp"]) > 0 and not t.get("escaped", False) and t["troop"] == "CR" and t["stance"] == "护航"
+        for t in side_tokens
     )
 
 
@@ -143,7 +198,7 @@ def _can_hit_token(color: str, tok: dict, stage: str, allow_escort: bool = False
         return False
     if stage != "air" and troop in ("bmr", "ftr"):
         return False
-    if allow_escort and stage == "surface" and troop == "CR" and tok["stance"] == "护航" and color in ("green", "red"):
+    if allow_escort and stage == "surface" and troop == "CR" and tok["stance"] == "护航" and color in ("green", "red", "black", "white"):
         return True
     if color == "yellow":
         return troop in ("inf", "SS")
@@ -172,7 +227,7 @@ def _filter_allocatable_hits(
             continue
         if miss_bw and c in ("white", "black"):
             continue
-        allow_escort = stage == "surface" and _has_escortable_capital(defender_tokens, c)
+        allow_escort = _has_escortable_capital(defender_tokens, c, stage)
         if c == "white":
             # White dice may become valid after earlier colors (e.g. black) damage a multi-HP unit to 1 HP.
             has_potential_white_target = any(
@@ -215,24 +270,26 @@ def _auto_allocate_hits(raw_hits: dict[str, int], side_tokens: list[dict], stage
         changed = False
         for c in COLORS:
             while hits.get(c, 0) > 0:
-                allow_escort = stage == "surface" and _has_escortable_capital(side_tokens, c)
-                slot_map: dict[tuple[str, str], list[dict]] = {}
-                for tok in side_tokens:
-                    if _can_hit_token(c, tok, stage, allow_escort):
-                        slot_map.setdefault((tok["troop"], tok["stance"]), []).append(tok)
-                if not slot_map:
-                    if c == "white" and any(hits.get(pc, 0) > 0 for pc in ("yellow", "blue", "green", "red", "black")):
-                        break
+                allow_escort = _has_escortable_capital(side_tokens, c, stage)
+                valid_toks = [
+                    tok for tok in side_tokens
+                    if int(tok["hp"]) > 0 and not tok.get("escaped", False) and _can_hit_token(c, tok, stage, allow_escort)
+                ]
+                if not valid_toks:
                     hits.pop(c, None)
                     changed = True
                     break
-                if len(slot_map) == 1:
-                    only_toks = next(iter(slot_map.values()))
-                    target = _pick_lowest_hp_token(only_toks, c, stage, allow_escort)
-                    if target is None:
-                        hits.pop(c, None)
-                        changed = True
-                        break
+                slot_keys = {(tok["troop"], tok["stance"]) for tok in valid_toks}
+                if len(slot_keys) == 1:
+                    min_hp = min(int(tok["hp"]) for tok in valid_toks)
+                    min_hp_toks = [tok for tok in valid_toks if int(tok["hp"]) == min_hp]
+                    distinct_targets = {
+                        (tok["country_id"], tok["unit_id"], int(tok["hp"]), int(tok["max_hp"]))
+                        for tok in min_hp_toks
+                    }
+                    if len(distinct_targets) > 1:
+                        return hits, auto_applied
+                    target = min_hp_toks[0]
                     target["hp"] = max(0, int(target["hp"]) - 1)
                     hits[c] -= 1
                     if hits[c] <= 0:
@@ -240,7 +297,7 @@ def _auto_allocate_hits(raw_hits: dict[str, int], side_tokens: list[dict], stage
                     auto_applied += 1
                     changed = True
                 else:
-                    break
+                    return hits, auto_applied
     return hits, auto_applied
 
 
@@ -257,6 +314,7 @@ def open_combat_session(
     tile_id: str,
     tile: Tile,
     units: Mapping[tuple[str, str], Unit],
+    turn_order: tuple[str | None, ...] = (),
 ) -> dict:
     tokens: list[dict] = []
     participants: list[str] = []
@@ -273,6 +331,7 @@ def open_combat_session(
                 continue
             for _ in range(int(cnt)):
                 tokens.append({
+                    "token_id": f"t{len(tokens)}",
                     "country_id": cid,
                     "unit_id": uid,
                     "troop": troop,
@@ -281,18 +340,39 @@ def open_combat_session(
                     "max_hp": int(sd["hp"]),
                     "escaped": False,
                 })
+    first_side = "axis"
+    for tc in turn_order:
+        if tc and tc in participants:
+            first_side = _side_of(tc)
+            break
+    else:
+        for tc in turn_order:
+            if tc:
+                side_tc = _side_of(tc)
+                if any(_side_of(p) == side_tc for p in participants):
+                    first_side = side_tc
+                    break
     return {
         "tile_id": tile_id,
         "is_sea": tile.is_sea,
         "participants": participants,
         "confirmed_countries": [],
+        "first_side": first_side,
+        "roll_confirmations": [],
         "stage": "setup",
         "rolled": False,
         "raw_rolls": {},
         "roll_batches": [],
         "pending_hits": {"axis": {}, "allies": {}},
+        "pending_bombing_black": {"axis": 0, "allies": 0},
+        "pending_escort_target": None,
+        "repair_confirmations": [],
         "remaining_dice": {"axis": 0, "allies": 0},
         "batch_index": 0,
+        "active_batch_side": "",
+        "surface_advantage": None,
+        "bombing_losses_so_far": {"oil": 0, "iron": 0, "osr": 0},
+        "garrison_event": None,
         "note": "",
         "tokens": tokens,
     }
@@ -336,7 +416,13 @@ def set_combat_stances(session: dict, country_id: str, updates: list[dict]) -> d
     return next_session
 
 
-def confirm_combat_session(session: dict, country_id: str, confirmed: bool) -> dict:
+def confirm_combat_session(
+    session: dict,
+    country_id: str,
+    confirmed: bool,
+    countries: Mapping[str, Country] | None = None,
+    tiles: Mapping[str, Tile] | None = None,
+) -> dict:
     if country_id not in session["participants"]:
         raise ValueError(f"{country_id} is not a participant in this battle.")
     next_session = dict(session)
@@ -380,11 +466,21 @@ def confirm_combat_session(session: dict, country_id: str, confirmed: bool) -> d
                             tok["hp"] = 0
                             hit_troop = tok["troop"]
                             break
+                roll_txt = " ".join(
+                    f"{lbl}{g_roll[c]}"
+                    for c, lbl in (("yellow", "黄"), ("blue", "蓝"), ("green", "绿"), ("red", "红"), ("black", "黑"), ("white", "白"))
+                    if g_roll.get(c, 0) > 0
+                )
                 next_session["raw_rolls"] = {
                     "axis": g_roll if inv_side == "allies" else {},
                     "allies": g_roll if inv_side == "axis" else {},
                 }
-                g_note = f"驻防掷2骰: 击毁1个{hit_troop}" if hit_troop else "驻防掷2骰: 未命中"
+                g_note = f"驻防掷2骰[{roll_txt}]: 击毁1个{hit_troop}" if hit_troop else f"驻防掷2骰[{roll_txt}]: 未命中"
+                next_session["garrison_event"] = {
+                    "roll": dict(g_roll),
+                    "hit_troop": hit_troop,
+                    "note": g_note,
+                }
             if ax_b > 0 or al_b > 0:
                 next_session["stage"] = "bombing"
                 next_session["rolled"] = False
@@ -393,10 +489,67 @@ def confirm_combat_session(session: dict, country_id: str, confirmed: bool) -> d
                 next_session["stage"] = "done"
                 next_session["rolled"] = has_land_inv
                 next_session["note"] = g_note or "无轰炸或地面交战兵力，战斗结束"
+                _apply_post_combat_auto_repairs(next_session, countries or {}, tiles or {})
         else:
-            next_session["stage"] = "air"
+            next_stage = _next_combat_stage("setup", by_side, bool(next_session["is_sea"]))
+            next_session["stage"] = next_stage
             next_session["rolled"] = False
+            if next_stage == "surface":
+                next_session["surface_advantage"] = _compute_force_advantage(
+                    by_side, bool(next_session["is_sea"])
+                )
+            elif next_stage == "done":
+                _apply_post_combat_auto_repairs(next_session, countries or {}, tiles or {})
     return next_session
+
+
+def _apply_bomb_token(tile: Tile) -> Tile:
+    if tile.is_sea:
+        return tile
+    if tile.can_produce_units:
+        return replace(
+            tile,
+            bomb_tokens=tile.bomb_tokens + 1,
+            railway_usable=False,
+            port_usable=False,
+            production_unit_limit=max(0, tile.production_unit_limit - 1),
+        )
+    return replace(
+        tile,
+        bomb_tokens=max(1, tile.bomb_tokens),
+        railway_usable=False,
+        port_usable=False,
+    )
+
+
+def _apply_bombing_green_deployments(
+    tile_id: str,
+    attacker_side: str,
+    green_count: int,
+    next_deps: dict[str, dict[str, dict[str, int]]],
+) -> int:
+    destroyed = 0
+    if green_count <= 0:
+        return 0
+    for d_cid in list(next_deps.keys()):
+        if _side_of(d_cid) == attacker_side:
+            continue
+        t_map = next_deps[d_cid]
+        tr_map = t_map.get(tile_id)
+        if not tr_map:
+            continue
+        for troop in ("arm", "CV", "ftr"):
+            while green_count > 0 and int(tr_map.get(troop, 0)) > 0:
+                tr_map[troop] = int(tr_map[troop]) - 1
+                if tr_map[troop] <= 0:
+                    tr_map.pop(troop, None)
+                green_count -= 1
+                destroyed += 1
+        if not tr_map:
+            t_map.pop(tile_id, None)
+        if not t_map:
+            next_deps.pop(d_cid, None)
+    return destroyed
 
 
 def _apply_bombing_resource_losses(
@@ -406,6 +559,7 @@ def _apply_bombing_resource_losses(
     raw_hits: dict[str, int],
     countries: dict[str, Country],
     tiles: Mapping[str, Tile],
+    losses_so_far: dict[str, int] | None = None,
 ) -> dict[str, int]:
     rem_oil = int(raw_hits.get("red", 0))
     rem_iron = int(raw_hits.get("blue", 0))
@@ -414,6 +568,7 @@ def _apply_bombing_resource_losses(
     if rem_oil + rem_iron + rem_osr <= 0:
         return totals
 
+    used = losses_so_far if losses_so_far is not None else {"oil": 0, "iron": 0, "osr": 0}
     owner_by_tile: dict[str, str] = {}
     for cid, c in countries.items():
         for tid in c.tile_ids:
@@ -421,15 +576,6 @@ def _apply_bombing_resource_losses(
 
     targets: list[tuple[str, Resources]] = []
     if is_sea:
-        for l_tid, l_tile in tiles.items():
-            if l_tile.is_sea or not l_tile.ports or not l_tile.port_usable:
-                continue
-            l_owner = owner_by_tile.get(l_tid)
-            if l_owner is None or _side_of(l_owner) == attacker_side:
-                continue
-            for p in l_tile.ports:
-                if p.sea_tile == tile_id:
-                    targets.append((l_owner, p.production))
         sea_tile = tiles.get(tile_id)
         if sea_tile is not None:
             for conv in sea_tile.convoys:
@@ -439,28 +585,79 @@ def _apply_bombing_resource_losses(
         t_obj = tiles.get(tile_id)
         l_owner = owner_by_tile.get(tile_id)
         if t_obj is not None and l_owner is not None and _side_of(l_owner) != attacker_side:
-            targets.append((l_owner, t_obj.base_production))
+            targets.append((l_owner, _tile_production(t_obj, countries, strict=False)))
 
     for owner, cap in targets:
         c = countries.get(owner)
         if c is None:
             continue
         sp = c.stockpile
-        lo = min(rem_oil, cap.oil, sp.oil)
-        li = min(rem_iron, cap.iron, sp.iron)
-        ls = min(rem_osr, cap.osr, sp.osr)
-        rem_oil -= lo
-        rem_iron -= li
-        rem_osr -= ls
+        cap_oil = max(0, cap.oil - used.get("oil", 0))
+        cap_iron = max(0, cap.iron - used.get("iron", 0))
+        cap_osr = max(0, cap.osr - used.get("osr", 0))
+        lo = min(rem_oil, cap_oil, sp.oil)
+        li = min(rem_iron, cap_iron, sp.iron)
+        ls = min(rem_osr, cap_osr, sp.osr)
         if lo + li + ls > 0:
             countries[owner] = replace(
                 c,
                 stockpile=Resources(oil=sp.oil - lo, iron=sp.iron - li, osr=sp.osr - ls),
             )
+            rem_oil -= lo
+            rem_iron -= li
+            rem_osr -= ls
             totals["oil"] += lo
             totals["iron"] += li
             totals["osr"] += ls
+            used["oil"] = used.get("oil", 0) + lo
+            used["iron"] = used.get("iron", 0) + li
+            used["osr"] = used.get("osr", 0) + ls
     return totals
+
+
+def _pick_next_batch_side(
+    rem_dice: Mapping[str, int], prev_side: str, first_side: str
+) -> str:
+    if not prev_side:
+        other = first_side or "axis"
+        fallback = "allies" if other == "axis" else "axis"
+    else:
+        other = "allies" if prev_side == "axis" else "axis"
+        fallback = prev_side
+    if int(rem_dice.get(other, 0)) > 0:
+        return other
+    if int(rem_dice.get(fallback, 0)) > 0:
+        return fallback
+    return ""
+
+
+def _apply_post_combat_auto_repairs(
+    session: dict, countries: Mapping[str, Country], tiles: Mapping[str, Tile]
+) -> None:
+    if session.get("stage") != "done":
+        return
+    is_sea = bool(session.get("is_sea", False))
+    tile_id = str(session.get("tile_id", ""))
+    port_cache: dict[str, bool] = {}
+    for tok in session.get("tokens", []):
+        if tok.get("escaped", False):
+            continue
+        hp = int(tok["hp"])
+        max_hp = int(tok["max_hp"])
+        if hp <= 0 or hp >= max_hp:
+            continue
+        if tok["troop"] == "SS" and hp == 1:
+            tok["escaped"] = True
+            continue
+        if hp == 2 and max_hp == 3:
+            tok["hp"] = max_hp
+            continue
+        if is_sea and tok["troop"] in ("BB", "CV", "CR", "SS"):
+            side = _side_of(tok["country_id"])
+            if side not in port_cache:
+                port_cache[side] = _has_port_support(tile_id, side, countries, tiles)
+            if port_cache[side]:
+                tok["hp"] = max_hp
 
 
 def _resolve_stage_dice_batch(
@@ -473,36 +670,51 @@ def _resolve_stage_dice_batch(
     al_batch: int,
     next_countries: dict[str, Country],
     next_tiles: dict[str, Tile],
+    next_deps: dict[str, dict[str, dict[str, int]]] | None = None,
 ) -> None:
-    adv = _compute_force_advantage(by_side, is_sea)
-    ax_raw = roll_d12_batch(ax_batch)
-    al_raw = roll_d12_batch(al_batch)
+    adv = next_session.get("surface_advantage")
+    if adv is None:
+        adv = _compute_force_advantage(by_side, is_sea) if stage == "surface" else ""
+        if stage == "surface":
+            next_session["surface_advantage"] = adv
+    ax_raw = roll_d12_batch(ax_batch) if ax_batch > 0 else {}
+    al_raw = roll_d12_batch(al_batch) if al_batch > 0 else {}
     b_idx = int(next_session.get("batch_index", 1))
     rem = next_session.get("remaining_dice", {"axis": 0, "allies": 0})
     rem_ax = int(rem.get("axis", 0))
     rem_al = int(rem.get("allies", 0))
-    batch_tag = f"第{b_idx}批" if (b_idx > 1 or rem_ax > 0 or rem_al > 0) else ""
     batches = list(next_session.get("roll_batches", []))
     batches.append({"batch": b_idx, "axis": dict(ax_raw), "allies": dict(al_raw)})
     next_session["roll_batches"] = batches
 
     if stage == "bombing":
+        used_losses = dict(next_session.get("bombing_losses_so_far", {"oil": 0, "iron": 0, "osr": 0}))
         ax_loss = _apply_bombing_resource_losses(
-            tile_id, is_sea, "axis", ax_raw, next_countries, next_tiles
+            tile_id, is_sea, "axis", ax_raw, next_countries, next_tiles, used_losses
         )
         al_loss = _apply_bombing_resource_losses(
-            tile_id, is_sea, "allies", al_raw, next_countries, next_tiles
+            tile_id, is_sea, "allies", al_raw, next_countries, next_tiles, used_losses
         )
+        next_session["bombing_losses_so_far"] = used_losses
         next_session["rolled"] = True
         next_session["raw_rolls"] = {"axis": ax_raw, "allies": al_raw}
         next_session["pending_hits"] = {"axis": {}, "allies": {}}
+        next_session["pending_bombing_black"] = {
+            "axis": int(ax_raw.get("black", 0)),
+            "allies": int(al_raw.get("black", 0)),
+        }
+        if not is_sea and next_deps is not None:
+            _apply_bombing_green_deployments(tile_id, "axis", int(ax_raw.get("green", 0)), next_deps)
+            _apply_bombing_green_deployments(tile_id, "allies", int(al_raw.get("green", 0)), next_deps)
         if not is_sea and (ax_raw.get("white", 0) + al_raw.get("white", 0)) > 0:
             t_obj = next_tiles.get(tile_id)
             if t_obj is not None:
-                next_tiles[tile_id] = replace(t_obj, railway_usable=False, port_usable=False)
-        prefix = f"轰炸{batch_tag}结算" if batch_tag else "轰炸结算"
+                white_cnt = int(ax_raw.get("white", 0)) + int(al_raw.get("white", 0))
+                for _ in range(white_cnt if t_obj.can_produce_units else 1):
+                    t_obj = _apply_bomb_token(t_obj)
+                next_tiles[tile_id] = t_obj
         next_session["note"] = (
-            f"{prefix}: 轴心扣同盟[油-{ax_loss['oil']} 钢-{ax_loss['iron']} 民-{ax_loss['osr']}] | "
+            f"第{b_idx}批轰炸结算: 轴心扣同盟[油-{ax_loss['oil']} 钢-{ax_loss['iron']} 民-{ax_loss['osr']}] | "
             f"同盟扣轴心[油-{al_loss['oil']} 钢-{al_loss['iron']} 民-{al_loss['osr']}]"
         )
         return
@@ -518,16 +730,16 @@ def _resolve_stage_dice_batch(
     next_session["rolled"] = True
     next_session["raw_rolls"] = {"axis": ax_raw, "allies": al_raw}
     next_session["pending_hits"] = {"axis": rem_ax_hits, "allies": rem_al_hits}
-    if batch_tag:
-        next_session["note"] = f"{batch_tag}投骰完成（轴心{ax_batch}/同盟{al_batch} · 剩余 轴心{rem_ax}/同盟{rem_al}）"
-    else:
-        next_session["note"] = "骰子结果已同步"
+    next_session["pending_escort_target"] = None
+    next_session["note"] = f"第{b_idx}批投骰完成（轴心{ax_batch}/同盟{al_batch} · 剩余 轴心{rem_ax}/同盟{rem_al}）"
 
 
 def roll_or_advance_combat(
     session: dict,
     countries: dict[str, Country],
     tiles: dict[str, Tile],
+    country_id: str | None = None,
+    pending_deployments: Mapping[str, Mapping[str, Mapping[str, int]]] | None = None,
 ) -> tuple[dict, dict[str, Country], dict[str, Tile]]:
     stage = session["stage"]
     if stage in ("setup", "done"):
@@ -536,72 +748,282 @@ def roll_or_advance_combat(
     next_session["tokens"] = [dict(t) for t in session["tokens"]]
     next_countries = dict(countries)
     next_tiles = dict(tiles)
+    next_deps = {
+        cid: {t_k: dict(tr_map) for t_k, tr_map in t_map.items()}
+        for cid, t_map in (pending_deployments or {}).items()
+    }
     is_sea = bool(next_session["is_sea"])
     tile_id = next_session["tile_id"]
 
+    if country_id is not None and country_id not in next_session.get("participants", []):
+        raise ValueError(f"{country_id} is not a participant in this battle.")
+
     if not next_session["rolled"]:
+        if country_id is not None:
+            if country_id not in next_session["participants"]:
+                raise ValueError(f"{country_id} is not a participant in this battle.")
+            roll_confs = list(next_session.get("roll_confirmations", []))
+            if country_id in roll_confs:
+                roll_confs.remove(country_id)
+            else:
+                roll_confs.append(country_id)
+            next_session["roll_confirmations"] = roll_confs
+            if set(roll_confs) != set(next_session["participants"]):
+                next_session["note"] = (
+                    f"等待双方确认掷骰 ({len(roll_confs)}/{len(next_session['participants'])})"
+                )
+                return next_session, next_countries, next_tiles
+            next_session["roll_confirmations"] = []
+
         by_side = _tokens_by_side(next_session)
         ax_pow = _compute_stage_power(by_side["axis"], stage, is_sea)
         al_pow = _compute_stage_power(by_side["allies"], stage, is_sea)
-        if stage == "surface" and is_sea:
-            if _has_port_support(tile_id, "axis", next_countries, next_tiles) and any(t["hp"] > 0 for t in by_side["axis"]):
-                ax_pow = min(MAX_DICE_PER_STAGE, ax_pow + 2)
-            if _has_port_support(tile_id, "allies", next_countries, next_tiles) and any(t["hp"] > 0 for t in by_side["allies"]):
-                al_pow = min(MAX_DICE_PER_STAGE, al_pow + 2)
-        ax_batch = min(DICE_BATCH_SIZE, ax_pow)
-        al_batch = min(DICE_BATCH_SIZE, al_pow)
+        if stage == "surface":
+            if next_session.get("surface_advantage") is None:
+                next_session["surface_advantage"] = _compute_force_advantage(by_side, is_sea)
+            if is_sea:
+                has_ax_navy = any(
+                    int(t["hp"]) > 0 and not t.get("escaped", False) and t["troop"] in ("BB", "CV", "CR", "SS")
+                    for t in by_side["axis"]
+                )
+                has_al_navy = any(
+                    int(t["hp"]) > 0 and not t.get("escaped", False) and t["troop"] in ("BB", "CV", "CR", "SS")
+                    for t in by_side["allies"]
+                )
+                if has_ax_navy and _has_port_support(tile_id, "axis", next_countries, next_tiles):
+                    ax_pow = min(MAX_DICE_PER_STAGE, ax_pow + 2)
+                if has_al_navy and _has_port_support(tile_id, "allies", next_countries, next_tiles):
+                    al_pow = min(MAX_DICE_PER_STAGE, al_pow + 2)
+        if ax_pow <= 0 and al_pow <= 0:
+            next_session["stage"] = _next_combat_stage(stage, by_side, is_sea)
+            return next_session, next_countries, next_tiles
+        batch_step = 4 if stage == "bombing" else DICE_BATCH_SIZE
+        rem_init = {"axis": ax_pow, "allies": al_pow}
+        batch_side = _pick_next_batch_side(rem_init, "", str(next_session.get("first_side", "axis")))
+        ax_batch = min(batch_step, ax_pow) if batch_side == "axis" else 0
+        al_batch = min(batch_step, al_pow) if batch_side == "allies" else 0
         next_session["remaining_dice"] = {"axis": ax_pow - ax_batch, "allies": al_pow - al_batch}
+        next_session["stage_total_dice"] = {"axis": ax_pow, "allies": al_pow}
+        next_session["active_batch_side"] = batch_side
         next_session["batch_index"] = 1
         _resolve_stage_dice_batch(
-            next_session, by_side, stage, is_sea, tile_id, ax_batch, al_batch, next_countries, next_tiles
+            next_session, by_side, stage, is_sea, tile_id, ax_batch, al_batch, next_countries, next_tiles, next_deps
         )
+        if pending_deployments is not None:
+            next_session["_updated_pending_deployments"] = next_deps
         return next_session, next_countries, next_tiles
 
     # Advance batch or stage
+    if next_session.get("pending_escort_target") is not None:
+        raise ValueError("Resolve pending Cruiser Escort decision before advancing stage.")
+    if any(next_session.get("pending_bombing_black", {}).values()):
+        raise ValueError("Allocate all pending bombing black dice before advancing stage.")
     if any(next_session["pending_hits"]["axis"].values()) or any(next_session["pending_hits"]["allies"].values()):
         raise ValueError("Allocate all pending combat hits before advancing stage.")
 
-    rem_dice = next_session.get("remaining_dice", {"axis": 0, "allies": 0})
-    rem_ax_dice = max(0, int(rem_dice.get("axis", 0)))
-    rem_al_dice = max(0, int(rem_dice.get("allies", 0)))
-    if rem_ax_dice > 0 or rem_al_dice > 0:
+    rem_dice = dict(next_session.get("remaining_dice", {"axis": 0, "allies": 0}))
+    rem_ax = max(0, int(rem_dice.get("axis", 0)))
+    rem_al = max(0, int(rem_dice.get("allies", 0)))
+    if rem_ax > 0 or rem_al > 0:
         by_side = _tokens_by_side(next_session)
-        ax_batch = min(DICE_BATCH_SIZE, rem_ax_dice)
-        al_batch = min(DICE_BATCH_SIZE, rem_al_dice)
-        next_session["remaining_dice"] = {
-            "axis": rem_ax_dice - ax_batch,
-            "allies": rem_al_dice - al_batch,
-        }
+        batch_step = 4 if stage == "bombing" else DICE_BATCH_SIZE
+        prev_side = str(next_session.get("active_batch_side", ""))
+        batch_side = _pick_next_batch_side(rem_dice, prev_side, str(next_session.get("first_side", "axis")))
+        ax_batch = min(batch_step, rem_ax) if batch_side == "axis" else 0
+        al_batch = min(batch_step, rem_al) if batch_side == "allies" else 0
+        next_session["remaining_dice"] = {"axis": rem_ax - ax_batch, "allies": rem_al - al_batch}
+        next_session["active_batch_side"] = batch_side
         next_session["batch_index"] = int(next_session.get("batch_index", 1)) + 1
         _resolve_stage_dice_batch(
-            next_session, by_side, stage, is_sea, tile_id, ax_batch, al_batch, next_countries, next_tiles
+            next_session, by_side, stage, is_sea, tile_id, ax_batch, al_batch, next_countries, next_tiles, next_deps
         )
+        if pending_deployments is not None:
+            next_session["_updated_pending_deployments"] = next_deps
         return next_session, next_countries, next_tiles
 
     next_session["rolled"] = False
+    next_session["roll_confirmations"] = []
     next_session["raw_rolls"] = {}
     next_session["roll_batches"] = []
     next_session["pending_hits"] = {"axis": {}, "allies": {}}
+    next_session["pending_bombing_black"] = {"axis": 0, "allies": 0}
+    next_session["pending_escort_target"] = None
     next_session["remaining_dice"] = {"axis": 0, "allies": 0}
+    next_session["stage_total_dice"] = None
     next_session["batch_index"] = 0
-    if stage == "air":
+    next_session["active_batch_side"] = ""
+    if stage in ("air", "bombing"):
         by_side = _tokens_by_side(next_session)
-        ax_b = _compute_stage_power(by_side["axis"], "bombing", is_sea)
-        al_b = _compute_stage_power(by_side["allies"], "bombing", is_sea)
-        next_session["stage"] = "surface" if (ax_b == 0 and al_b == 0) else "bombing"
-    elif stage == "bombing":
-        by_side = _tokens_by_side(next_session)
-        if not by_side["axis"] or not by_side["allies"]:
-            next_session["stage"] = "done"
-        else:
-            next_session["stage"] = "surface"
+        next_stage = _next_combat_stage(stage, by_side, is_sea)
+        next_session["stage"] = next_stage
+        if next_stage == "surface":
+            next_session["surface_advantage"] = _compute_force_advantage(by_side, is_sea)
+        elif next_stage == "done":
+            _apply_post_combat_auto_repairs(next_session, next_countries, next_tiles)
     elif stage == "surface":
         next_session["stage"] = "done"
+        _apply_post_combat_auto_repairs(next_session, next_countries, next_tiles)
     return next_session, next_countries, next_tiles
 
 
+def decline_combat_escort(session: dict, country_id: str) -> dict:
+    stage = session["stage"]
+    if not session["rolled"] or stage != "surface":
+        raise ValueError("Cruiser Escort is only available during surface combat.")
+    if country_id not in session.get("participants", []):
+        raise ValueError(f"{country_id} is not a participant in this battle.")
+    esc_target = session.get("pending_escort_target")
+    if not isinstance(esc_target, dict):
+        raise ValueError("No active Cruiser Escort decision pending.")
+    side = _side_of(country_id)
+    if side != esc_target.get("side"):
+        raise PermissionError("Only defending side can decline Cruiser Escort.")
+
+    next_session = dict(session)
+    next_session["tokens"] = [dict(t) for t in session["tokens"]]
+    pending = {
+        "axis": dict(session["pending_hits"].get("axis", {})),
+        "allies": dict(session["pending_hits"].get("allies", {})),
+    }
+    color = str(esc_target["color"])
+    if pending[side].get(color, 0) <= 0:
+        raise ValueError(f"No pending {color} hits for {side}.")
+
+    by_side = _tokens_by_side(next_session)
+    target_tid = esc_target.get("token_id")
+    target = next(
+        (
+            t for t in by_side[side]
+            if (target_tid is None or t.get("token_id") == target_tid)
+            and t["country_id"] == esc_target["country_id"]
+            and t["unit_id"] == esc_target["unit_id"]
+            and t["troop"] == esc_target["troop"]
+            and t["stance"] == esc_target["stance"]
+            and int(t["hp"]) > 0
+            and not t.get("escaped", False)
+            and _can_hit_token(color, t, stage, False)
+        ),
+        None,
+    )
+    if target is None:
+        raise ValueError("Original escort target is no longer valid.")
+
+    target["hp"] = max(0, int(target["hp"]) - 1)
+    pending[side][color] -= 1
+    if pending[side][color] <= 0:
+        pending[side].pop(color, None)
+    next_session["pending_escort_target"] = None
+    rem, _ = _auto_allocate_hits(pending[side], by_side[side], stage)
+    pending[side] = rem
+    if not rem:
+        _flee_damaged_submarines(by_side[side])
+    next_session["pending_hits"] = pending
+    return next_session
+
+
+def assign_bombing_black(
+    session: dict,
+    country_id: str,
+    target_kind: str,
+    target_key: str,
+    countries: Mapping[str, Country],
+    tiles: Mapping[str, Tile],
+    pending_deployments: Mapping[str, dict[str, dict[str, int]]],
+) -> tuple[dict, dict[str, Country], dict[str, Tile], dict[str, dict[str, dict[str, int]]]]:
+    if session.get("stage") != "bombing" or not session.get("rolled"):
+        raise ValueError("Bombing black dice can only be assigned during rolled bombing stage.")
+    if country_id not in session.get("participants", []):
+        raise ValueError(f"{country_id} is not a participant in this battle.")
+    attacker_side = _side_of(country_id)
+    pending_bmb = dict(session.get("pending_bombing_black", {"axis": 0, "allies": 0}))
+    if int(pending_bmb.get(attacker_side, 0)) <= 0:
+        raise ValueError(f"No pending bombing black dice for {attacker_side}.")
+
+    next_session = dict(session)
+    next_countries = dict(countries)
+    next_tiles = dict(tiles)
+    next_deps = {
+        cid: {t_k: dict(tr_map) for t_k, tr_map in t_map.items()}
+        for cid, t_map in pending_deployments.items()
+    }
+    tile_id = str(session["tile_id"])
+    is_sea = bool(session.get("is_sea", False))
+
+    owner_by_tile: dict[str, str] = {}
+    for cid, c in next_countries.items():
+        for tid in c.tile_ids:
+            owner_by_tile[tid] = cid
+    tile_owner = owner_by_tile.get(tile_id)
+    t_obj = next_tiles.get(tile_id)
+
+    if target_kind == "infrastructure":
+        if is_sea or t_obj is None:
+            raise ValueError("Cannot destroy infrastructure on a sea tile.")
+        next_tiles[tile_id] = _apply_bomb_token(t_obj)
+    elif target_kind == "deployment":
+        if is_sea:
+            raise ValueError("No pending deployments on a sea tile.")
+        destroyed = False
+        for d_cid, t_map in next_deps.items():
+            if _side_of(d_cid) == attacker_side:
+                continue
+            tr_map = t_map.get(tile_id, {})
+            if int(tr_map.get(target_key, 0)) > 0:
+                tr_map[target_key] = int(tr_map[target_key]) - 1
+                if tr_map[target_key] <= 0:
+                    tr_map.pop(target_key, None)
+                destroyed = True
+                break
+        if not destroyed:
+            raise ValueError(f"No pending deployment of {target_key!r} on {tile_id!r}.")
+    elif target_kind == "resource":
+        if target_key not in ("oil", "iron", "osr"):
+            raise ValueError(f"Invalid resource {target_key!r}.")
+        used = dict(next_session.get("bombing_losses_so_far", {"oil": 0, "iron": 0, "osr": 0}))
+        applied = False
+        if not is_sea and t_obj is not None and tile_owner is not None and _side_of(tile_owner) != attacker_side:
+            cap = _tile_production(t_obj, next_countries, strict=False)
+            c = next_countries[tile_owner]
+            cap_val = getattr(cap, target_key) - int(used.get(target_key, 0))
+            sp_val = getattr(c.stockpile, target_key)
+            if cap_val > 0 and sp_val > 0:
+                next_countries[tile_owner] = replace(
+                    c, stockpile=replace(c.stockpile, **{target_key: sp_val - 1})
+                )
+                used[target_key] = int(used.get(target_key, 0)) + 1
+                next_session["bombing_losses_so_far"] = used
+                applied = True
+        elif is_sea and t_obj is not None:
+            for conv in t_obj.convoys:
+                if _side_of(conv.country_id) != attacker_side:
+                    c = next_countries.get(conv.country_id)
+                    if c is not None and getattr(conv.resources, target_key) - int(used.get(target_key, 0)) > 0 and getattr(c.stockpile, target_key) > 0:
+                        sp_val = getattr(c.stockpile, target_key)
+                        next_countries[conv.country_id] = replace(
+                            c, stockpile=replace(c.stockpile, **{target_key: sp_val - 1})
+                        )
+                        used[target_key] = int(used.get(target_key, 0)) + 1
+                        next_session["bombing_losses_so_far"] = used
+                        applied = True
+                        break
+        if not applied:
+            raise ValueError(f"Cannot deduct {target_key} with bombing black die.")
+    else:
+        raise ValueError(f"Unknown bombing black target_kind: {target_kind!r}.")
+
+    pending_bmb[attacker_side] = int(pending_bmb.get(attacker_side, 0)) - 1
+    next_session["pending_bombing_black"] = pending_bmb
+    return next_session, next_countries, next_tiles, next_deps
+
+
 def assign_combat_hit(
-    session: dict, country_id: str, color: str, troop: str, stance: str
+    session: dict,
+    country_id: str,
+    color: str,
+    troop: str,
+    stance: str,
+    actor_country_id: str | None = None,
+    unit_id: str | None = None,
 ) -> dict:
     stage = session["stage"]
     if not session["rolled"] or stage not in ("air", "surface"):
@@ -615,13 +1037,89 @@ def assign_combat_hit(
     }
     if pending[side].get(color, 0) <= 0:
         raise ValueError(f"No pending {color} hits for {side}.")
+    active_color = next((c for c in COLORS if pending[side].get(c, 0) > 0), None)
+    if color != active_color:
+        raise ValueError(f"Must resolve {active_color} hits before {color}.")
+
+    if actor_country_id is not None:
+        if actor_country_id not in next_session.get("participants", []):
+            raise ValueError(f"{actor_country_id} is not a participant in this battle.")
+        actor_side = _side_of(actor_country_id)
+    else:
+        actor_side = None
 
     by_side = _tokens_by_side(next_session)
-    allow_escort = stage == "surface" and _has_escortable_capital(by_side[side], color)
+    esc_target = next_session.get("pending_escort_target")
+    if isinstance(esc_target, dict):
+        if actor_side is not None and actor_side != esc_target.get("side"):
+            raise PermissionError("Waiting for defending Cruiser Escort decision.")
+        if not (stage == "surface" and troop == "CR" and stance == "护航" and color == esc_target.get("color")):
+            raise PermissionError("Must intercept with Cruiser Escort (CR 护航) or decline escort.")
+        cr_toks = [
+            t for t in by_side[side]
+            if t["country_id"] == country_id
+            and t["troop"] == "CR"
+            and t["stance"] == "护航"
+            and int(t["hp"]) > 0
+            and not t.get("escaped", False)
+        ]
+        if not cr_toks:
+            raise ValueError(f"No alive Cruiser Escort for {country_id}.")
+        target = min(cr_toks, key=lambda t: int(t["hp"]))
+        target["hp"] = max(0, int(target["hp"]) - 1)
+        pending[side][color] -= 1
+        if pending[side][color] <= 0:
+            pending[side].pop(color, None)
+        next_session["pending_escort_target"] = None
+        rem, _ = _auto_allocate_hits(pending[side], by_side[side], stage)
+        pending[side] = rem
+        if not rem:
+            _flee_damaged_submarines(by_side[side])
+        next_session["pending_hits"] = pending
+        return next_session
+
+    allow_escort = _has_escortable_capital(by_side[side], color, stage)
     slot_toks = [t for t in by_side[side] if t["troop"] == troop and t["stance"] == stance]
-    target = _pick_lowest_hp_token(slot_toks, color, stage, allow_escort)
-    if target is None:
+    valid_slot_toks = [
+        t for t in slot_toks
+        if int(t["hp"]) > 0 and not t.get("escaped", False) and _can_hit_token(color, t, stage, False)
+    ]
+    if not valid_slot_toks:
+        if actor_side == side and stage == "surface" and troop == "CR" and stance == "护航" and allow_escort:
+            raise ValueError("Attacker must select target capital ship first.")
         raise ValueError("No valid target in selected slot.")
+    min_hp = min(int(t["hp"]) for t in valid_slot_toks)
+    lowest_hp_toks = [t for t in valid_slot_toks if int(t["hp"]) == min_hp]
+    country_toks = [t for t in lowest_hp_toks if t["country_id"] == country_id]
+    if not country_toks:
+        raise ValueError(f"No valid lowest-HP target for {country_id} in selected slot.")
+    if unit_id is not None:
+        unit_toks = [t for t in country_toks if t["unit_id"] == unit_id]
+        if not unit_toks:
+            raise ValueError(f"No valid lowest-HP target for {country_id} unit {unit_id} in selected slot.")
+        target = unit_toks[0]
+    else:
+        target = country_toks[0]
+
+    if actor_side is not None and actor_side == side:
+        raise PermissionError("Defending side cannot assign hits to non-escort units.")
+
+    if (
+        stage == "surface"
+        and color in ("green", "red", "black", "white")
+        and target["troop"] in ("CV", "BB")
+        and _has_alive_cr_escort(by_side[side])
+    ):
+        next_session["pending_escort_target"] = {
+            "side": side,
+            "color": color,
+            "token_id": target.get("token_id"),
+            "country_id": target["country_id"],
+            "unit_id": target["unit_id"],
+            "troop": target["troop"],
+            "stance": target["stance"],
+        }
+        return next_session
 
     target["hp"] = max(0, int(target["hp"]) - 1)
     pending[side][color] -= 1
@@ -655,6 +1153,7 @@ def repair_combat_unit(
             for t in next_session["tokens"]
             if t["country_id"] == country_id
             and t["troop"] == troop
+            and t["troop"] != "SS"
             and t["stance"] == stance
             and t["hp"] == 1
             and t["hp"] < t["max_hp"]
@@ -681,8 +1180,31 @@ def repair_combat_unit(
         next_countries[country_id] = replace(
             c, stockpile=Resources(oil=sp["oil"], iron=sp["iron"], osr=sp["osr"])
         )
-    target["hp"] = 2
+    target["hp"] = int(target["max_hp"])
     return next_session, next_countries
+
+
+def countries_needing_repair_decision(
+    session: dict, countries: Mapping[str, Country]
+) -> list[str]:
+    if session.get("stage") != "done":
+        return []
+    need: list[str] = []
+    seen: set[str] = set()
+    for tok in session.get("tokens", []):
+        cid = str(tok.get("country_id", ""))
+        if not cid or cid in seen:
+            continue
+        if tok.get("escaped", False) or tok.get("troop") == "SS":
+            continue
+        hp = int(tok.get("hp", 0))
+        max_hp = int(tok.get("max_hp", 0))
+        if hp == 1 and hp < max_hp:
+            c = countries.get(cid)
+            if c is not None and (c.stockpile.oil + c.stockpile.iron + c.stockpile.osr) > 0:
+                seen.add(cid)
+                need.append(cid)
+    return need
 
 
 def tally_surviving_units(session: dict) -> list[dict]:
@@ -696,7 +1218,7 @@ def tally_surviving_units(session: dict) -> list[dict]:
         hp = int(tok["hp"])
         max_hp = int(tok["max_hp"])
         escaped = bool(tok.get("escaped", False))
-        if not escaped and (hp <= 0 or (hp == 1 and hp < max_hp)):
+        if hp <= 0 or (not escaped and tok["troop"] != "SS" and hp == 1 and hp < max_hp):
             continue
         st = grouped[key]["strength"]
         st[tok["troop"]] = st.get(tok["troop"], 0) + 1

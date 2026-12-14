@@ -45,6 +45,7 @@ var production_pool: Dictionary = {}
 var pending_deployments: Dictionary = {}
 var selected_production_troop := ""
 var morale_resolving_penalties := false
+var morale_status_reduced_countries: Array = []
 var pending_resource_discard: Dictionary = {}
 var pending_desertions: Dictionary = {}
 var pending_sea_raids: Array = []
@@ -279,6 +280,8 @@ var _strait_edges: Array[Dictionary] = []
 var _ports_by_land: Dictionary = {}
 var _port_coast_points: Array[Dictionary] = []
 var _disabled_ports: Dictionary = {}
+var _disabled_railways: Dictionary = {}
+var _bombed_tiles: Dictionary = {}
 var _convoys_by_sea: Dictionary = {}
 var _neutrals_by_tile: Dictionary = {}
 var _hovered_stacked_unit: Dictionary = {}
@@ -357,6 +360,8 @@ func _ready() -> void:
 			is_solo_mode = false
 			is_multiplayer_match = true
 			my_player_id = str(tree.get_meta("multiplayer_player_id", ""))
+			if my_player_id.is_empty() and "my_player_id" in _game_client:
+				my_player_id = str(_game_client.my_player_id)
 	_game_client.state_received.connect(_on_match_state_received)
 	_game_client.request_failed.connect(_on_match_request_failed)
 	if _game_client.get_parent() == null:
@@ -523,16 +528,28 @@ func combat_confirm(country_id: String, tile_id: String, confirmed: bool = true)
 		_game_client.combat_confirm(country_id, tile_id, confirmed)
 
 
-func combat_roll_or_advance(tile_id: String) -> void:
+func combat_roll_or_advance(tile_id: String, country_id: String = "") -> void:
 	if _game_client != null:
-		_game_client.combat_roll_or_advance(tile_id)
+		_game_client.combat_roll_or_advance(tile_id, country_id)
 
 
 func combat_assign_hit(
-	country_id: String, tile_id: String, color: String, troop: String, stance: String
+	country_id: String, tile_id: String, color: String, troop: String, stance: String, actor_country_id: String = "", unit_id: String = ""
 ) -> void:
 	if _game_client != null:
-		_game_client.combat_assign_hit(country_id, tile_id, color, troop, stance)
+		_game_client.combat_assign_hit(country_id, tile_id, color, troop, stance, actor_country_id, unit_id)
+
+
+func combat_decline_escort(country_id: String, tile_id: String) -> void:
+	if _game_client != null:
+		_game_client.combat_decline_escort(country_id, tile_id)
+
+
+func combat_assign_bombing_black(
+	country_id: String, tile_id: String, target_kind: String, target_key: String
+) -> void:
+	if _game_client != null:
+		_game_client.combat_assign_bombing_black(country_id, tile_id, target_kind, target_key)
 
 
 func combat_repair_unit(
@@ -542,9 +559,9 @@ func combat_repair_unit(
 		_game_client.combat_repair_unit(country_id, tile_id, troop, stance, resource)
 
 
-func combat_finalize(tile_id: String) -> void:
+func combat_finalize(tile_id: String, country_id: String = "") -> void:
 	if _game_client != null:
-		_game_client.combat_finalize(tile_id)
+		_game_client.combat_finalize(tile_id, country_id)
 
 
 func resolve_tile_battle(tile_id: String, surviving_units: Array) -> void:
@@ -704,6 +721,8 @@ func _on_match_state_received(state: Dictionary) -> void:
 	var raw_deps: Variant = state.get("pending_deployments", {})
 	pending_deployments = raw_deps if raw_deps is Dictionary else {}
 	morale_resolving_penalties = bool(state.get("morale_resolving_penalties", false))
+	var raw_reduced: Variant = state.get("morale_status_reduced_countries", [])
+	morale_status_reduced_countries = raw_reduced if raw_reduced is Array else []
 	var raw_discard: Variant = state.get("pending_resource_discard", {})
 	pending_resource_discard = raw_discard if raw_discard is Dictionary else {}
 	var raw_desert: Variant = state.get("pending_desertions", {})
@@ -763,12 +782,24 @@ func _on_match_state_received(state: Dictionary) -> void:
 	if raw_disabled_ports is Array:
 		for tid_p in raw_disabled_ports:
 			_disabled_ports[str(tid_p)] = true
+	var raw_disabled_rail: Variant = state.get("disabled_railway_tiles", [])
+	_disabled_railways.clear()
+	if raw_disabled_rail is Array:
+		for tid_r in raw_disabled_rail:
+			_disabled_railways[str(tid_r)] = true
+	var raw_bombed: Variant = state.get("bombed_tiles", {})
+	_bombed_tiles.clear()
+	if raw_bombed is Dictionary:
+		for tid_b in raw_bombed.keys():
+			_bombed_tiles[str(tid_b)] = int(raw_bombed[tid_b])
 	var raw_limits: Variant = state.get("tile_production_limits", {})
 	if raw_limits is Dictionary and not raw_limits.is_empty():
 		for tile in _tiles:
 			var tid_l := str(tile["id"])
 			if raw_limits.has(tid_l) and tile["economy"] is Dictionary:
 				tile["economy"]["production_unit_limit"] = int(raw_limits[tid_l])
+	_screen_labels.queue_redraw()
+	_railways.queue_redraw()
 	var countries: Variant = state.get("countries", {})
 	if countries is Dictionary:
 		var country_to_faction := {
@@ -800,14 +831,24 @@ func _on_match_state_received(state: Dictionary) -> void:
 		if not owner_by_tile.is_empty():
 			for tile in _tiles:
 				var tid_s := str(tile["id"])
+				var old_fac := str(tile.get("faction", ""))
+				var new_fac := old_fac
 				if owner_by_tile.has(tid_s):
-					tile["faction"] = owner_by_tile[tid_s]
+					new_fac = str(owner_by_tile[tid_s])
+				elif old_fac in ["Germany", "USSR", "USA", "UK", "Italy", "Japan", "China"]:
+					new_fac = "Neutral"
+				if new_fac != old_fac:
+					tile["faction"] = new_fac
+					_refresh_tile_style(tid_s)
 			queue_redraw()
 			_screen_labels.queue_redraw()
 	match_state_updated.emit(state)
 
 
 func _sync_units_from_server(raw_units: Dictionary) -> void:
+	var prev_sel_cid := str(_selected_unit.get("country_id", ""))
+	var prev_sel_uid := str(_selected_unit.get("id", ""))
+	var prev_sel_tid := str(_selected_unit.get("tile_id", ""))
 	_units_by_tile.clear()
 	for unit_val in raw_units.values():
 		if not (unit_val is Dictionary):
@@ -854,7 +895,13 @@ func _sync_units_from_server(raw_units: Dictionary) -> void:
 	for tile in _tiles:
 		var tid := str(tile["id"])
 		tile["units"] = _units_by_tile.get(tid, [])
-	_selected_unit = {}
+	var restored_sel := {}
+	if not prev_sel_cid.is_empty() and not prev_sel_uid.is_empty() and not prev_sel_tid.is_empty():
+		for candidate in _units_by_tile.get(prev_sel_tid, []):
+			if candidate is Dictionary and str(candidate.get("country_id", "")) == prev_sel_cid and str(candidate.get("id", "")) == prev_sel_uid:
+				restored_sel = (candidate as Dictionary).duplicate(true)
+				break
+	_selected_unit = restored_sel
 	_hovered_stacked_unit = {}
 	_screen_labels.queue_redraw()
 
@@ -1013,6 +1060,7 @@ func _load_tiles(enabled_ids: Dictionary) -> void:
 			"name_zh": str(item.get("name_zh", "")),
 			"kind": kind,
 			"faction": str(item.get("faction", "Neutral")),
+			"original_faction": str(item.get("faction", "Neutral")),
 			"center": center,
 			"label": label,
 			"label_scale": float(item.get("label_scale", 1.0)),
@@ -1355,6 +1403,7 @@ func _get_hovered_stacked_unit_at_screen(screen_position: Vector2) -> Dictionary
 func _tile_info(tile: Dictionary) -> Dictionary:
 	if tile.is_empty():
 		return {}
+	var tid := str(tile["id"])
 	return {
 		"id": tile["id"],
 		"name": tile["name"],
@@ -1365,6 +1414,9 @@ func _tile_info(tile: Dictionary) -> Dictionary:
 		"neighbors": tile["neighbors"],
 		"units": tile["units"],
 		"economy": tile.get("economy", {}),
+		"bomb_tokens": int(_bombed_tiles.get(tid, 0)),
+		"railway_disabled": bool(_disabled_railways.get(tid, false)),
+		"port_disabled": bool(_disabled_ports.get(tid, false)),
 	}
 
 
@@ -1855,6 +1907,8 @@ func get_producible_tiles_for(country_id: String) -> Array[Dictionary]:
 		var econ: Dictionary = tile.get("economy", {})
 		if bool(econ.get("can_produce_units", false)):
 			out.append(tile)
+		elif country_id == "CHN" and str(tile.get("original_faction", "")) == "China" and int(econ.get("victory_points", 0)) > 0:
+			out.append(tile)
 	return out
 
 
@@ -1987,6 +2041,10 @@ func get_sea_port_support(sea_tile_id: String) -> Dictionary:
 	var support := {"axis": false, "allies": false}
 	var axis_factions := ["Germany", "Italy", "Japan"]
 	var allied_factions := ["USA", "UK", "USSR", "China"]
+	var faction_to_cid := {
+		"Germany": "GER", "Italy": "ITA", "Japan": "JPN",
+		"USSR": "SOV", "USA": "USA", "UK": "UK", "China": "CHN",
+	}
 	for lid in _ports_by_land:
 		if bool(_disabled_ports.get(str(lid), false)):
 			continue
@@ -1994,6 +2052,11 @@ func get_sea_port_support(sea_tile_id: String) -> Dictionary:
 			if str(entry.get("sea_tile", "")) == sea_tile_id:
 				var ltile := get_tile(str(lid))
 				var fac := str(ltile.get("faction", ""))
+				var owner_cid: String = str(faction_to_cid.get(fac, ""))
+				if not owner_cid.is_empty():
+					var m_info := get_country_morale(owner_cid)
+					if not (str(m_info.get("status", "start")) in ["start", "labor_and_civil_unrest"]):
+						continue
 				if fac in axis_factions:
 					support["axis"] = true
 				elif fac in allied_factions:
@@ -2121,9 +2184,10 @@ func _draw_railways() -> void:
 		p_b.x = p_a.x + wrapf(p_b.x - p_a.x, -MAP_WIDTH * 0.5, MAP_WIDTH * 0.5)
 
 		var active: bool = _edit_mode or (bool(tile_a["scenario_enabled"]) and bool(tile_b["scenario_enabled"]))
+		var disrupted: bool = bool(_disabled_railways.get(str(tile_a["id"]), false)) or bool(_disabled_railways.get(str(tile_b["id"]), false))
 		var alpha := 0.90 if active else 0.25
 		var outer_color := Color(0.06, 0.08, 0.11, alpha)
-		var inner_color := Color(0.93, 0.90, 0.80, alpha)
+		var inner_color := Color(0.88, 0.34, 0.34, alpha) if disrupted else Color(0.93, 0.90, 0.80, alpha)
 
 		var seg_rect := Rect2(p_a, Vector2.ZERO).expand(p_b).grow(outer_width * 2.0)
 		for copy in range(copy_from, copy_to + 1):
@@ -2568,11 +2632,12 @@ func _draw_tile_stats(tile_id: String, faction: String, economy: Dictionary, ori
 		str(int(production["iron"])), str(int(production["osr"])),
 	]
 	var can_produce := bool(economy.get("can_produce_units", false))
+	var bomb_cnt := int(_bombed_tiles.get(tile_id, 0))
 	var gap := 4.0
 	var id_font_size := mini(roundi(icon_size * 0.42), floori(icon_size * 0.92 / maxf(float(tile_id.length()), 1.0)))
 	var id_text_width := _stat_number_font.get_string_size(tile_id, HORIZONTAL_ALIGNMENT_LEFT, -1, id_font_size).x
 	var id_width := maxf(icon_size, ceilf(id_text_width + icon_size * 0.36))
-	var extra_icons := (1 if can_produce else 0)
+	var extra_icons := (1 if can_produce else 0) + (1 if bomb_cnt > 0 else 0)
 	var total_width := id_width + gap + (TILE_STAT_ICONS.size() + extra_icons) * (icon_size + gap) - gap
 	var left := roundf(origin.x - total_width * 0.5)
 
@@ -2608,6 +2673,16 @@ func _draw_tile_stats(tile_id: String, faction: String, economy: Dictionary, ori
 			Color("ffd43b"),
 			3
 		)
+		left += icon_size + gap
+	if bomb_cnt > 0:
+		var b_rect := Rect2(left, origin.y, icon_size, icon_size)
+		var bc := b_rect.get_center()
+		var br := icon_size * 0.42
+		_screen_labels.draw_circle(bc, br, Color("7f1d1de8"))
+		_screen_labels.draw_arc(bc, br, 0.0, TAU, 24, Color("ff8787"), 1.6, true)
+		var b_str := "-%d" % bomb_cnt
+		var b_fs := mini(roundi(icon_size * 0.46), floori(icon_size * 1.35 / b_str.length()))
+		_draw_label_text(_stat_number_font, b_str, bc, b_fs, Color("ffe3e3"), 3)
 		left += icon_size + gap
 	return icon_size + 5.0
 

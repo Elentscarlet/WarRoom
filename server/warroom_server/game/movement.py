@@ -30,16 +30,11 @@ def update_conflict_markers(
     *,
     pact_active: bool = False,
 ) -> dict[str, Tile]:
-    """Mark tiles that contain units from opposing warring sides as in_conflict,
-    or sea tiles where bombers can raid enemy ports/convoys."""
+    """Mark tiles that contain units from opposing warring sides as in_conflict."""
     countries_by_tile: dict[str, set[str]] = {}
-    bombers_by_sea: dict[str, set[str]] = {}
     for (country_id, _), unit in units.items():
         if _unit_total_strength(unit) > 0:
             countries_by_tile.setdefault(unit.tile_id, set()).add(country_id)
-            t_obj = tiles.get(unit.tile_id)
-            if t_obj is not None and t_obj.is_sea and unit.unit_type == UnitType.AIR_FORCE:
-                bombers_by_sea.setdefault(unit.tile_id, set()).add(country_id)
 
     owner_by_tile: dict[str, str] = {}
     if countries is not None:
@@ -67,26 +62,6 @@ def update_conflict_markers(
                 )
                 if has_enemy_attacker:
                     has_conflict = True
-        if not has_conflict and tile.is_sea and tid in bombers_by_sea:
-            raiders = bombers_by_sea[tid]
-            has_enemy_convoy = any(
-                are_enemies(rc, conv.country_id, pact_active=pact_active)
-                for rc in raiders
-                for conv in tile.convoys
-            )
-            has_enemy_port = False
-            if countries is not None and not has_enemy_convoy:
-                for l_tid, l_tile in tiles.items():
-                    if l_tile.is_sea or not l_tile.ports or not l_tile.port_usable:
-                        continue
-                    l_owner = owner_by_tile.get(l_tid)
-                    if l_owner is None:
-                        continue
-                    if any(are_enemies(rc, l_owner, pact_active=pact_active) for rc in raiders) and any(p.sea_tile == tid for p in l_tile.ports):
-                        has_enemy_port = True
-                        break
-            if has_enemy_convoy or has_enemy_port:
-                has_conflict = True
 
         updated_tiles[tid] = replace(
             tile,
@@ -194,16 +169,38 @@ def _has_enemy_units_on_tile(
     )
 
 
+def _has_enemy_land_units_on_tile(
+    tile_id: str,
+    country_id: str,
+    units: Mapping[tuple[str, str], Unit],
+    *,
+    pact_active: bool = False,
+) -> bool:
+    return any(
+        u.tile_id == tile_id
+        and u.unit_type == UnitType.ARMY
+        and are_enemies(country_id, uc, pact_active=pact_active)
+        and _unit_total_strength(u) > 0
+        for (uc, _), u in units.items()
+    )
+
+
 def is_railway_tile_usable(
     tile_id: str,
     country_id: str,
+    countries: Mapping[str, Country],
     tiles: Mapping[str, Tile],
     units: Mapping[tuple[str, str], Unit],
+    *,
+    pact_active: bool = False,
 ) -> bool:
     tile = tiles.get(tile_id)
     if tile is None or tile.is_sea or not tile.railway_usable:
         return False
-    return not _has_enemy_units_on_tile(tile_id, country_id, units)
+    owner = _tile_owner(tile_id, countries)
+    if owner is None or are_enemies(country_id, owner):
+        return False
+    return not _has_enemy_land_units_on_tile(tile_id, country_id, units, pact_active=pact_active)
 
 
 def find_usable_railway_path(
@@ -214,15 +211,22 @@ def find_usable_railway_path(
     tiles: Mapping[str, Tile],
     units: Mapping[tuple[str, str], Unit],
     railways: Mapping[str, tuple[str, ...]],
+    *,
+    pact_active: bool = False,
 ) -> list[str] | None:
     if start_tile_id == goal_tile_id:
         return None
-    country = countries.get(country_id)
-    if country is None or goal_tile_id not in country.tile_ids:
+    if country_id not in countries:
         return None
-    if not is_railway_tile_usable(start_tile_id, country_id, tiles, units):
+    start_tile = tiles.get(start_tile_id)
+    if start_tile is None or start_tile.is_sea or not start_tile.railway_usable:
         return None
-    if not is_railway_tile_usable(goal_tile_id, country_id, tiles, units):
+    start_owner = _tile_owner(start_tile_id, countries)
+    if start_owner is None or are_enemies(country_id, start_owner):
+        return None
+    if not is_railway_tile_usable(
+        goal_tile_id, country_id, countries, tiles, units, pact_active=pact_active
+    ):
         return None
 
     queue: deque[list[str]] = deque([[start_tile_id]])
@@ -233,7 +237,9 @@ def find_usable_railway_path(
         for nxt in railways.get(curr, ()):
             if nxt in visited:
                 continue
-            if not is_railway_tile_usable(nxt, country_id, tiles, units):
+            if not is_railway_tile_usable(
+                nxt, country_id, countries, tiles, units, pact_active=pact_active
+            ):
                 continue
             new_path = path + [nxt]
             if nxt == goal_tile_id:
@@ -501,7 +507,14 @@ def _execute_single_order(
                 path = [unit.tile_id, to_tile_id]
             else:
                 path = find_usable_railway_path(
-                    unit.tile_id, to_tile_id, country_id, updated_countries, tiles, updated_units, railways
+                    unit.tile_id,
+                    to_tile_id,
+                    country_id,
+                    updated_countries,
+                    tiles,
+                    updated_units,
+                    railways,
+                    pact_active=pact_active,
                 )
                 mode = "rail"
         elif not start_tile.is_sea and dest_tile.is_sea:
@@ -542,16 +555,24 @@ def _execute_single_order(
         return {"country_id": country_id, "unit_id": unit_id, "to_tile_id": to_tile_id, "status": "invalid"}
 
     if mode == "rail":
-        updated_units[unit_key] = replace(unit, tile_id=to_tile_id, used=True)
+        status, splits = _execute_step_by_step(
+            unit_key,
+            [start_tile.id, to_tile_id],
+            updated_countries,
+            tiles,
+            updated_units,
+            leave_req,
+            pact_active=pact_active,
+        )
         return {
             "country_id": country_id,
             "unit_id": unit_id,
             "from_tile_id": start_tile.id,
-            "to_tile_id": to_tile_id,
+            "to_tile_id": updated_units[unit_key].tile_id,
             "mode": "rail",
             "path": path,
-            "status": "moved",
-            "splits": [],
+            "status": status,
+            "splits": splits,
         }
 
     status, splits = _execute_step_by_step(

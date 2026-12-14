@@ -44,13 +44,51 @@ static func roll_d12_batch(count: int) -> Dictionary:
 	return counts
 
 
+static func has_air_units(by_side: Dictionary) -> bool:
+	for side in ["axis", "allies"]:
+		for tok in by_side[side]:
+			if int(tok.get("hp", 0)) > 0 and not bool(tok.get("escaped", false)) and str(tok.get("troop", "")) in ["bmr", "ftr"]:
+				return true
+	return false
+
+
+static func has_surface_combat(by_side: Dictionary, is_sea: bool, slot_stats: Dictionary) -> bool:
+	var targets := ["BB", "CV", "CR", "SS"] if is_sea else ["arm", "art", "inf"]
+	var ax_t := false
+	for tok in by_side["axis"]:
+		if int(tok.get("hp", 0)) > 0 and not bool(tok.get("escaped", false)) and str(tok.get("troop", "")) in targets:
+			ax_t = true
+			break
+	var al_t := false
+	for tok in by_side["allies"]:
+		if int(tok.get("hp", 0)) > 0 and not bool(tok.get("escaped", false)) and str(tok.get("troop", "")) in targets:
+			al_t = true
+			break
+	var ax_p := compute_stage_power(by_side["axis"], "surface", slot_stats)
+	var al_p := compute_stage_power(by_side["allies"], "surface", slot_stats)
+	return (ax_t and al_p > 0) or (al_t and ax_p > 0)
+
+
+static func next_combat_stage(after_stage: String, by_side: Dictionary, is_sea: bool, slot_stats: Dictionary) -> String:
+	if after_stage == "setup" and has_air_units(by_side):
+		return "air"
+	if after_stage in ["setup", "air"]:
+		var ax_b := compute_stage_power(by_side["axis"], "bombing", slot_stats)
+		var al_b := compute_stage_power(by_side["allies"], "bombing", slot_stats)
+		if ax_b > 0 or al_b > 0:
+			return "bombing"
+	if after_stage in ["setup", "air", "bombing"] and has_surface_combat(by_side, is_sea, slot_stats):
+		return "surface"
+	return "done"
+
+
 static func compute_force_advantage(tokens_by_side: Dictionary, is_sea: bool) -> String:
 	var adv_troops: Array = SEA_ADV_TROOPS if is_sea else LAND_ADV_TROOPS
 	var counts := {"axis": 0, "allies": 0}
 	for side in ["axis", "allies"]:
 		var seen := {}
 		for tok in tokens_by_side.get(side, []):
-			if int(tok.get("hp", 0)) <= 0:
+			if int(tok.get("hp", 0)) <= 0 or bool(tok.get("escaped", false)):
 				continue
 			var tr := str(tok.get("troop", ""))
 			if adv_troops.has(tr):
@@ -84,16 +122,22 @@ static func compute_stage_power(
 	return mini(MAX_DICE_PER_STAGE, total)
 
 
-static func has_escortable_capital(side_tokens: Array, color: String) -> bool:
-	var target_troop := ""
-	if color == "green":
-		target_troop = "CV"
-	elif color == "red":
-		target_troop = "BB"
-	else:
+static func has_escortable_capital(side_tokens: Array, color: String, stage: String = "surface") -> bool:
+	if stage != "surface":
 		return false
 	for tok in side_tokens:
-		if int(tok.get("hp", 0)) > 0 and not bool(tok.get("escaped", false)) and str(tok.get("troop", "")) == target_troop:
+		if int(tok.get("hp", 0)) <= 0 or bool(tok.get("escaped", false)):
+			continue
+		var tr := str(tok.get("troop", ""))
+		if not (tr in ["CV", "BB"]):
+			continue
+		if color == "green" and tr == "CV":
+			return true
+		if color == "red" and tr == "BB":
+			return true
+		if color == "black":
+			return true
+		if color == "white" and int(tok.get("hp", 0)) == 1:
 			return true
 	return false
 
@@ -107,7 +151,7 @@ static func can_hit_token(color: String, tok: Dictionary, stage: String, allow_e
 		return false
 	if stage != "air" and troop in ["bmr", "ftr"]:
 		return false
-	if allow_escort and stage == "surface" and troop == "CR" and str(tok.get("stance", "")) == "护航" and color in ["green", "red"]:
+	if allow_escort and stage == "surface" and troop == "CR" and str(tok.get("stance", "")) == "护航" and color in ["green", "red", "black", "white"]:
 		return true
 	match color:
 		"yellow":
@@ -211,6 +255,8 @@ static func pick_repairable_token_index(slot_tokens: Array, country_id: String) 
 		var tok: Dictionary = slot_tokens[idx]
 		if str(tok.get("country_id", "")) != country_id:
 			continue
+		if bool(tok.get("escaped", false)) or str(tok.get("troop", "")) == "SS":
+			continue
 		var hp := int(tok.get("hp", 0))
 		var max_hp := int(tok.get("max_hp", 0))
 		if hp == 1 and hp < max_hp:
@@ -239,31 +285,35 @@ static func auto_allocate_unambiguous_hits(
 							slot_map[key] = []
 						slot_map[key].append(tok)
 				if slot_map.is_empty():
-					var has_earlier := false
-					if c == "white":
-						for pc in ["yellow", "blue", "green", "red", "black"]:
-							if int(hits.get(pc, 0)) > 0:
-								has_earlier = true
-								break
-					if has_earlier:
-						break
 					hits.erase(c)
 					changed = true
 					break
 				if slot_map.size() == 1:
 					var only_key: String = slot_map.keys()[0]
 					var slot_toks: Array = slot_map[only_key]
-					var idx := pick_lowest_hp_token_index(slot_toks, c, stage, allow_escort)
-					if idx < 0:
+					var min_hp := 999
+					for t in slot_toks:
+						var thp := int(t.get("hp", 0))
+						if thp < min_hp:
+							min_hp = thp
+					var min_toks: Array = []
+					var distinct := {}
+					for t in slot_toks:
+						if int(t.get("hp", 0)) == min_hp:
+							min_toks.append(t)
+							distinct["%s:%s:%d:%d" % [str(t.get("country_id", "")), str(t.get("unit_id", "")), int(t.get("hp", 0)), int(t.get("max_hp", 0))]] = true
+					if distinct.size() > 1:
+						return {"remaining": hits, "auto_applied": auto_applied}
+					if min_toks.is_empty():
 						hits.erase(c)
 						changed = true
 						break
-					slot_toks[idx]["hp"] = maxi(0, int(slot_toks[idx]["hp"]) - 1)
+					min_toks[0]["hp"] = maxi(0, int(min_toks[0]["hp"]) - 1)
 					hits[c] = int(hits[c]) - 1
 					if int(hits[c]) <= 0:
 						hits.erase(c)
 					auto_applied += 1
 					changed = true
 				else:
-					break
+					return {"remaining": hits, "auto_applied": auto_applied}
 	return {"remaining": hits, "auto_applied": auto_applied}

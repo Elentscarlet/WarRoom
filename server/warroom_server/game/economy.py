@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
-from .models import Country, Resources, Tile
+from .models import Country, CountryStatus, Resources, Tile
 from .phases import Phase, RoundState
 
 
@@ -37,7 +37,10 @@ def settle_economy(
             if tile.is_sea:
                 raise ValueError(f"Sea tile {tile_id} cannot be controlled.")
             claimed_tiles.add(tile_id)
-            if not country.is_collapsed:
+            if (
+                not country.is_collapsed
+                and country.status not in (CountryStatus.ECONOMIC_COLLAPSE, CountryStatus.MASS_DESERTIONS)
+            ):
                 income += _production(tile, countries)
 
         if not country.can_gain_oil:
@@ -49,7 +52,7 @@ def settle_economy(
     return EconomyResult(next_round_state, updated_countries)
 
 
-def _production(tile: Tile, countries: Mapping[str, Country]) -> Resources:
+def _production(tile: Tile, countries: Mapping[str, Country], strict: bool = True) -> Resources:
     depleted = tile.in_conflict
     if tile.original_country_id is not None:
         original = countries.get(tile.original_country_id)
@@ -59,6 +62,10 @@ def _production(tile: Tile, countries: Mapping[str, Country]) -> Resources:
 
     if not depleted:
         return tile.base_production
+    if tile.conflict_production is not None:
+        return tile.conflict_production
+    if strict:
+        raise ValueError(f"Tile {tile.id} is missing conflict_production.")
     base = tile.base_production
     if base.oil > 0:
         return Resources(base.oil - 1, base.iron, base.osr)
