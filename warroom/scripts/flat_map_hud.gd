@@ -2925,7 +2925,12 @@ func _show_pin_leave_dialog(order_index: int, pin_info: Dictionary) -> void:
 			if v > 0:
 				req[str(k)] = v
 		overlay.queue_free()
-		_map.execute_movement_order(order_index, req)
+		if pin_info.has("previous_choices"):
+			var choices: Dictionary = pin_info["previous_choices"].duplicate(true)
+			choices[from_tid] = req
+			_map.resume_pinned_order(cid, order_index, int(pin_info["version"]), choices)
+		else:
+			_map.execute_movement_order(order_index, req)
 	)
 	btn_row.add_child(confirm_btn)
 
@@ -3146,11 +3151,11 @@ func _on_save_exported(save_data: Dictionary) -> void:
 	_pending_save_context = {}
 	_pending_save_kind = ""
 	_pending_save_name = ""
-	var res: Dictionary = SAVE_MANAGER.save_to_file(save_data, req_name)
+	var res: Dictionary = SAVE_MANAGER.save_to_file(save_data, req_name, kind)
 	if bool(res.get("ok", false)):
 		var saved_name: String = str(res.get("name", ""))
 		if kind == "auto":
-			SAVE_MANAGER.prune_autosaves(3)
+			SAVE_MANAGER.prune_autosaves(str(save_data.get("match_id", "")), 3)
 			_show_save_toast("已自动存档：%s" % saved_name, false)
 		else:
 			_show_save_toast("存档已保存：%s" % saved_name, false)

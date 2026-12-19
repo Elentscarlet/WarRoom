@@ -49,7 +49,7 @@ static func _sanitize_filename(raw: String) -> String:
 	return out
 
 
-static func save_to_file(save_data: Dictionary, custom_name: String = "") -> Dictionary:
+static func save_to_file(save_data: Dictionary, custom_name: String = "", save_kind: String = "manual") -> Dictionary:
 	var abs_dir: String = ensure_save_dir()
 	var sc_id: String = str(save_data.get("scenario_id", "eastern_front"))
 	var round_num: int = int(save_data.get("round_number", 1))
@@ -62,6 +62,9 @@ static func save_to_file(save_data: Dictionary, custom_name: String = "") -> Dic
 
 	var payload: Dictionary = save_data.duplicate(true)
 	payload["name"] = display_name
+	payload["save_kind"] = save_kind
+	payload["created_ms"] = int(Time.get_unix_time_from_system() * 1000)
+	var match_id := str(payload.get("match_id", ""))
 
 	var dt: Dictionary = Time.get_datetime_dict_from_system()
 	var stamp: String = "%04d%02d%02d_%02d%02d%02d" % [
@@ -76,25 +79,15 @@ static func save_to_file(save_data: Dictionary, custom_name: String = "") -> Dic
 	var suffix := Crypto.new().generate_random_bytes(8).hex_encode()
 	var filename := "%s_%s_%s.json" % [stamp, safe_label, suffix]
 	var full_path: String = abs_dir.path_join(filename)
-	var temp_path := full_path + ".tmp"
-	var f := FileAccess.open(temp_path, FileAccess.WRITE)
-	if f == null:
-		return {
-			"ok": false,
-			"error": "无法写入存档文件：%s" % full_path,
-		}
-	var bytes := JSON.stringify(payload, "\t", false).to_utf8_buffer()
-	var written := f.store_buffer(bytes)
-	f.flush()
-	var complete := written and f.get_error() == OK and f.get_length() == bytes.size()
-	f.close()
-	if not complete or DirAccess.rename_absolute(temp_path, full_path) != OK:
-		DirAccess.remove_absolute(temp_path)
+	if not _write_verified(full_path, payload):
 		return {"ok": false, "error": "保存失败，请检查磁盘空间和目录权限。"}
-	# Same-name saves are overwritten (quick-save / re-saving under one name).
-	for old_entry: Dictionary in list_saves():
-		if str(old_entry.get("name", "")) == display_name and str(old_entry.get("path", "")) != full_path:
-			delete_save_file(str(old_entry.get("path", "")))
+	# Legacy files without explicit ownership never participate in replacement.
+	if not match_id.is_empty() and save_kind in ["quick", "manual"]:
+		for old_entry: Dictionary in list_saves():
+			if old_entry["match_id"] != match_id or old_entry["save_kind"] != save_kind:
+				continue
+			if old_entry["name"] == display_name and old_entry["path"] != full_path:
+				delete_save_file(old_entry["path"])
 	return {
 		"ok": true,
 		"path": full_path,
@@ -138,6 +131,9 @@ static func list_saves() -> Array[Dictionary]:
 				result.append({
 					"path": full_path,
 					"filename": fname,
+					"match_id": str(parsed.get("match_id", "")),
+					"save_kind": str(parsed.get("save_kind", "")),
+					"created_ms": int(parsed.get("created_ms", FileAccess.get_modified_time(full_path) * 1000)),
 					"name": display_name,
 					"countries": all_countries,
 					"human_countries": human_countries,
@@ -153,8 +149,8 @@ static func list_saves() -> Array[Dictionary]:
 		fname = dir.get_next()
 	dir.list_dir_end()
 	result.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
-		var ta: int = int(a.get("modified_time", 0))
-		var tb: int = int(b.get("modified_time", 0))
+		var ta: int = int(a["created_ms"])
+		var tb: int = int(b["created_ms"])
 		if ta != tb:
 			return ta > tb
 		return str(a.get("filename", "")) > str(b.get("filename", ""))
@@ -191,26 +187,33 @@ static func rename_save(path: String, new_name: String) -> bool:
 	if data.is_empty():
 		return false
 	data["name"] = clean
-	var temp_path: String = path + ".tmp"
+	return _write_verified(path, data)
+
+
+static func _write_verified(path: String, data: Dictionary) -> bool:
+	var temp_path := path + "." + Crypto.new().generate_random_bytes(8).hex_encode() + ".tmp"
 	var f := FileAccess.open(temp_path, FileAccess.WRITE)
 	if f == null:
 		return false
-	var bytes: PackedByteArray = JSON.stringify(data, "\t", false).to_utf8_buffer()
-	f.store_buffer(bytes)
+	var bytes := JSON.stringify(data, "\t", false).to_utf8_buffer()
+	var written := f.store_buffer(bytes)
 	f.flush()
+	var complete := written and f.get_error() == OK and f.get_length() == bytes.size()
 	f.close()
-	if DirAccess.rename_absolute(temp_path, path) != OK:
-		DirAccess.remove_absolute(temp_path)
-		return false
-	return true
+	if complete and FileAccess.get_file_as_bytes(temp_path) == bytes:
+		if DirAccess.rename_absolute(temp_path, path) == OK:
+			return true
+	DirAccess.remove_absolute(temp_path)
+	return false
 
 
-## Keeps only the newest `keep` auto-saves (named "[自动] ...").
-static func prune_autosaves(keep: int) -> void:
+static func prune_autosaves(match_id: String, keep: int) -> void:
+	if match_id.is_empty() or keep < 1:
+		return
 	var seen := 0
 	for entry: Dictionary in list_saves():
-		if not str(entry.get("name", "")).begins_with("[自动]"):
+		if entry["match_id"] != match_id or entry["save_kind"] != "auto":
 			continue
 		seen += 1
 		if seen > keep:
-			delete_save_file(str(entry.get("path", "")))
+			delete_save_file(entry["path"])

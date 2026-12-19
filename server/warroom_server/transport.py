@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .game.engine import GameEngine
+from .game.movement import PinChoiceRequired
 from .game.phases import OfficerAssignments
 from .game.save_load import deserialize_match_state, remap_state_players, serialize_match_state
 from .game.state import MatchState
@@ -466,8 +467,15 @@ class ClientSession:
                 players,
                 scheduler_player_id=self.room.host_player_id,
             )
-            self.room.engine = GameEngine(restored)
-            return self._snapshot_reply()
+            engine = GameEngine(restored)
+            # Build each player's view before committing the lobby transition.
+            for pid in self.room.players:
+                if pid != self.player_id:
+                    restored.to_snapshot(viewer_player_id=pid)
+            snapshot = restored.to_snapshot(viewer_player_id=self.player_id)
+            self.room.engine = engine
+            return {"type": "state_snapshot", "state": snapshot,
+                    "is_room_host": True, "my_player_id": self.player_id}
         scenario_path = _scenario_path(self.room.scenario_id)
         officers = OfficerAssignments(scheduler=self.room.host_player_id)
         engine = GameEngine.from_scenario(players, officers, scenario_path=scenario_path)
@@ -596,12 +604,22 @@ class ClientSession:
                 raise ValueError("Invalid leave_strength payload.")
             leave_strength = raw_leave
         eng = self._require_country_owner(country_id)
-        eng.execute_movement_order(
-            self._advance_actor(eng),
-            country_id,
-            order_index,
-            leave_strength=leave_strength,
-        )
+        choices = payload.get("leave_by_tile")
+        if choices is not None:
+            if not isinstance(choices, dict) or not all(isinstance(v, dict) for v in choices.values()):
+                raise ValueError("Invalid leave_by_tile payload.")
+            if payload.get("version") != eng.state.version:
+                raise ValueError("局面已变化，请重新执行移动指令。")
+        try:
+            eng.execute_movement_order(
+                self._advance_actor(eng), country_id, order_index,
+                leave_strength=leave_strength, leave_by_tile=choices,
+            )
+        except PinChoiceRequired as pending:
+            return {
+                "type": "movement_pin_choice", "order_index": order_index,
+                "country_id": country_id, "version": eng.state.version, **pending.info,
+            }
         return self._snapshot_reply()
 
     def _handle_skip_movement_order(self, payload: dict) -> dict:

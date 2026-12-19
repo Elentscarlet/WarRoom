@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from uuid import uuid4
 
 from .economy import expected_country_income
 from .models import Country, Resources, Tile, Unit, UnitType
@@ -62,6 +63,7 @@ class MatchState:
     game_winner: str | None = None
     game_over_reason: str = ""
     combat_sessions: dict[str, dict] = field(default_factory=dict)
+    match_id: str = field(default_factory=lambda: uuid4().hex)
 
     def to_snapshot(self, viewer_player_id: str | None = None) -> dict:
         owned_cids = (

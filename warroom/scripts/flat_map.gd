@@ -398,6 +398,7 @@ func _ready() -> void:
 			if my_player_id.is_empty() and "my_player_id" in _game_client:
 				my_player_id = str(_game_client.my_player_id)
 	_game_client.state_received.connect(_on_match_state_received)
+	_game_client.movement_pin_choice.connect(_on_movement_pin_choice)
 	_game_client.request_failed.connect(_on_match_request_failed)
 	if _game_client.has_signal("save_exported"):
 		_game_client.save_exported.connect(_on_save_exported)
@@ -1877,6 +1878,22 @@ func execute_movement_order(order_index: int, leave_strength: Dictionary = {}) -
 					pin_leave_choice_requested.emit(order_index, p_info)
 					return
 		_game_client.execute_movement_order(selected_country_id, order_index, leave_strength)
+
+
+func _on_movement_pin_choice(info: Dictionary) -> void:
+	if info.get("country_id") == selected_country_id and int(info["version"]) == match_version:
+		pin_leave_choice_requested.emit(int(info["order_index"]), info)
+
+
+func resume_pinned_order(cid: String, order_index: int, version: int, choices: Dictionary) -> void:
+	if selected_country_id != cid or active_movement_country != cid or match_version != version:
+		match_error.emit("局面已变化，请重新执行移动指令。")
+		return
+	# JSON numbers received from the server are floats in Godot.
+	for strength in choices.values():
+		for troop in strength:
+			strength[troop] = int(strength[troop])
+	_game_client.execute_movement_order(cid, order_index, {}, choices, version)
 
 
 func skip_movement_order(order_index: int) -> void:

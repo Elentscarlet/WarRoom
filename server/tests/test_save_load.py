@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest.mock import patch
 
 from server.warroom_server.game.engine import GameEngine
 from server.warroom_server.game.save_load import deserialize_match_state, serialize_match_state
@@ -7,6 +8,30 @@ from server.warroom_server.transport import ClientSession, RoomManager
 
 
 class SaveLoadTest(unittest.TestCase):
+    def test_match_id_survives_reload_and_is_generated_for_legacy_saves(self):
+        session = ClientSession(player_id="p", room_manager=RoomManager())
+        session.handle_message({"type": "start_solo", "country_id": "GER"})
+        data = session.handle_message({"type": "export_save"})["save_data"]
+        restored, _ = deserialize_match_state(data)
+        self.assertEqual(restored.match_id, data["match_id"])
+        original_id = data.pop("match_id")
+        legacy, _ = deserialize_match_state(data)
+        self.assertNotEqual(legacy.match_id, original_id)
+        self.assertEqual(legacy.match_id, serialize_match_state(legacy)["match_id"])
+
+    def test_saved_lobby_is_reusable_after_snapshot_failure(self):
+        session = ClientSession(player_id="host", room_manager=RoomManager())
+        session.handle_message({"type": "start_solo", "country_id": "GER"})
+        data = session.handle_message({"type": "export_save"})["save_data"]
+        session.handle_message({"type": "create_room_from_save", "save_data": data})
+        session.handle_message({"type": "select_room_country", "country_id": "GER", "claim": True})
+        with patch.object(type(session.room.saved_state), "to_snapshot", side_effect=ValueError("bad view")):
+            with self.assertRaisesRegex(ValueError, "bad view"):
+                session.handle_message({"type": "start_room_match"})
+        self.assertIsNone(session.room.engine)
+        session.handle_message({"type": "select_room_country", "country_id": "SOV", "claim": True})
+        self.assertEqual(session.handle_message({"type": "start_room_match"})["type"], "state_snapshot")
+
     def test_continue_after_roundtrip_at_each_phase(self):
         session = ClientSession(player_id="p", room_manager=RoomManager())
         session.handle_message({"type": "start_solo", "country_id": "GER"})
@@ -53,6 +78,7 @@ class SaveLoadTest(unittest.TestCase):
             lambda s: s.clear(),
             lambda s: s.update(units=[]),
             lambda s: s.update(tiles={}),
+            lambda s: s["tiles"]["G1"].update(original_country_id="missing"),
             lambda s: s["units"][0].update(tile_id="missing"),
             lambda s: s["units"].append(s["units"][0]),
             lambda s: s["countries"].pop("SOV"),

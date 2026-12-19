@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
+from uuid import uuid4
 
 from .models import Convoy, Country, CountryStatus, Port, Resources, Tile, Unit, UnitType
 from .phases import OfficerAssignments, Phase, RoundState
@@ -195,6 +196,7 @@ def serialize_match_state(
 
     return {
         "format_version": SAVE_FORMAT_VERSION,
+        "match_id": state.match_id,
         "saved_at": saved_at,
         "mode": mode,
         "name": name.strip() if name else "",
@@ -332,7 +334,11 @@ def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]
             is_carrier_air=bool(u_raw.get("is_carrier_air", False)),
         )
 
+    match_id = save_data.get("match_id")
+    if match_id is not None and (not isinstance(match_id, str) or not match_id.strip()):
+        raise ValueError("存档对局编号无效。")
     state = MatchState(
+        match_id=match_id or uuid4().hex,
         version=int(raw.get("version", 1)),
         scenario_id=str(raw.get("scenario_id", save_data.get("scenario_id", "eastern_front"))),
         round_state=round_state,
@@ -443,12 +449,15 @@ def _validate_state(state: MatchState) -> None:
     if state.round_state.round_number < 1 or any(t.id != tid for tid, t in state.tiles.items()):
         raise ValueError("存档轮次或地块编号无效。")
     claimed = set()
+    for tid, tile in state.tiles.items():
+        if tile.original_country_id is not None and tile.original_country_id not in countries:
+            raise ValueError(f"存档地块 {tid} 的原始所属国家不存在。")
     for cid, country in state.countries.items():
         ids = {uid for owner, uid in state.units if owner == cid}
         if len(country.unit_ids) != len(ids) or set(country.unit_ids) != ids:
             raise ValueError(f"存档国家 {cid} 的部队清单与单位数据不符。")
         for tid in country.tile_ids:
-            if tid not in state.tiles or tid in claimed:
+            if tid not in state.tiles or state.tiles[tid].is_sea or tid in claimed:
                 raise ValueError(f"存档领土 {tid} 缺失或重复归属。")
             claimed.add(tid)
     for mapping in (state.planning_orders, state.planning_bids, state.movement_order_states,

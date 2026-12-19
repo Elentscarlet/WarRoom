@@ -178,6 +178,7 @@ class GameEngine:
         country_id: str,
         order_index: int,
         leave_strength: Mapping[str, int] | None = None,
+        leave_by_tile: Mapping[str, Mapping[str, int]] | None = None,
     ) -> MatchState:
         order_states = self._state.movement_order_states
         if not order_states:
@@ -208,6 +209,7 @@ class GameEngine:
             pact_active=self._state.pact_active,
             scenario_id=self._state.scenario_id,
             leave_strength=leave_strength,
+            leave_by_tile=leave_by_tile,
         )
         next_tiles = dict(self._state.tiles)
         next_extra_stress = dict(self._state.round_extra_stress)

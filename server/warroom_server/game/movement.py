@@ -384,6 +384,19 @@ def _find_step_path(
     return None
 
 
+class PinChoiceRequired(Exception):
+    """The order can be replayed on fresh copies after the player chooses."""
+
+    def __init__(self, unit: Unit, destination: str, must_leave: int, splits: list[dict]):
+        super().__init__(f"Choose troops to leave on {unit.tile_id}.")
+        self.info = {
+            "tile_id": unit.tile_id, "to_tile_id": destination,
+            "unit_id": unit.id, "strength": dict(unit.strength),
+            "must_leave": must_leave,
+            "previous_choices": {s["tile_id"]: s["left_strength"] for s in splits},
+        }
+
+
 def _execute_step_by_step(
     unit_key: tuple[str, str],
     path: list[str],
@@ -392,6 +405,7 @@ def _execute_step_by_step(
     units: dict[tuple[str, str], Unit],
     leave_strength_req: Mapping[str, int] | None,
     *,
+    leave_by_tile: Mapping[str, Mapping[str, int]] | None = None,
     pact_active: bool = False,
 ) -> tuple[str, list[dict]]:
     country_id, unit_id = unit_key
@@ -410,9 +424,19 @@ def _execute_step_by_step(
             return "pinned_stopped", splits
 
         if must_leave > 0:
-            leave = _choose_leave_strength(
-                unit, must_leave, leave_strength_req if idx == 0 else None
-            )
+            requested = leave_strength_req if idx == 0 else None
+            if leave_by_tile is not None:
+                requested = leave_by_tile.get(unit.tile_id, requested)
+                if requested is None and sum(n > 0 for n in unit.strength.values()) > 1:
+                    raise PinChoiceRequired(unit, path[-1], must_leave, splits)
+                if requested is not None and (
+                    not isinstance(requested, Mapping)
+                    or any(type(n) is not int or not 0 <= n <= unit.strength.get(k, 0)
+                           for k, n in requested.items())
+                    or sum(requested.values()) != must_leave
+                ):
+                    raise ValueError(f"Invalid leave strength on {unit.tile_id}.")
+            leave = _choose_leave_strength(unit, must_leave, requested)
             new_id = _next_unit_id(countries[country_id])
             left_unit = Unit(
                 id=new_id,
@@ -452,6 +476,7 @@ def _execute_single_order(
     pact_active: bool = False,
     scenario_id: str = "",
     leave_strength_override: Mapping[str, int] | None = None,
+    leave_by_tile: Mapping[str, Mapping[str, int]] | None = None,
 ) -> dict:
     unit_id = str(order.get("unit_id", ""))
     to_tile_id = str(order.get("to_tile_id", ""))
@@ -567,6 +592,7 @@ def _execute_single_order(
             tiles,
             updated_units,
             leave_req,
+            leave_by_tile=leave_by_tile,
             pact_active=pact_active,
         )
         return {
@@ -587,6 +613,7 @@ def _execute_single_order(
         tiles,
         updated_units,
         leave_req,
+        leave_by_tile=leave_by_tile,
         pact_active=pact_active,
     )
     return {
@@ -780,6 +807,7 @@ def execute_movement_order(
     pact_active: bool = False,
     scenario_id: str = "",
     leave_strength: Mapping[str, int] | None = None,
+    leave_by_tile: Mapping[str, Mapping[str, int]] | None = None,
 ) -> tuple[RoundState, dict[str, Country], dict[tuple[str, str], Unit], dict[str, tuple[str, ...]], int, dict]:
     if round_state.phase != Phase.MOVEMENT:
         raise ValueError("Movement orders can only be executed during the MOVEMENT phase.")
@@ -804,6 +832,7 @@ def execute_movement_order(
         pact_active=pact_active,
         scenario_id=scenario_id,
         leave_strength_override=leave_strength,
+        leave_by_tile=leave_by_tile if leave_by_tile is not None else {},
     )
     entry["order_index"] = order_index
     actually_moved = entry["status"] == "moved" or (

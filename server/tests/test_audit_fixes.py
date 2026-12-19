@@ -25,6 +25,49 @@ from server.warroom_server.transport import ClientSession, RoomManager, read_ws_
 
 
 class AuditFixesTests(unittest.TestCase):
+    def test_intermediate_pin_waits_for_choice_without_committing_earlier_splits(self):
+        session = ClientSession(player_id="p", room_manager=RoomManager())
+        session.handle_message({"type": "start_solo", "scenario_id": "global_war", "country_id": "GER"})
+        initial = session.engine.state
+        for pin_at_start in (False, True):
+            units = {
+                ("GER", "910"): Unit("910", "P-1", UnitType.NAVY, {"CR": 2, "BB": 1}, False),
+                ("USA", "911"): Unit("911", "P-2", UnitType.NAVY, {"CR": 1}, False),
+            }
+            if pin_at_start:
+                units["USA", "912"] = Unit("912", "P-1", UnitType.NAVY, {"CR": 1}, False)
+            state = replace(
+                initial, units=units, round_state=replace(initial.round_state, phase=Phase.MOVEMENT),
+                turn_order=tuple(initial.countries),
+                planning_orders={"GER": [{"unit_id": "910", "to_tile_id": "P-3"}]},
+                movement_order_states={"GER": ("pending",)},
+            )
+            session.engine = GameEngine(state)
+            cmd = {"type": "execute_movement_order", "country_id": "GER", "order_index": 0}
+            if pin_at_start:
+                cmd["leave_strength"] = {"CR": 1}
+            prompt = session.handle_message(cmd)
+            self.assertEqual(prompt["type"], "movement_pin_choice")
+            self.assertEqual(prompt["tile_id"], "P-2")
+            self.assertEqual(prompt["must_leave"], 1)
+            self.assertEqual(prompt["strength"], {"CR": 2 - int(pin_at_start), "BB": 1})
+            self.assertIs(session.engine.state, state)
+            cmd.pop("leave_strength", None)
+            cmd.update(version=prompt["version"], leave_by_tile=prompt["previous_choices"])
+            cmd["leave_by_tile"]["P-2"] = {"BB": 2}
+            with self.assertRaises(ValueError):
+                session.handle_message(cmd)
+            cmd["leave_by_tile"]["P-2"] = {"BB": 1}
+            with self.assertRaises(ValueError):
+                session.handle_message({**cmd, "version": state.version - 1})
+            self.assertIs(session.engine.state, state)
+            self.assertEqual(session.handle_message(cmd)["type"], "state_snapshot")
+            after = session.engine.state
+            self.assertEqual(after.units["GER", "910"].tile_id, "P-3")
+            self.assertEqual(after.units["GER", "910"].strength, {"CR": 2 - int(pin_at_start)})
+            self.assertEqual(len(after.movement_log), 1)
+            self.assertEqual(after.movement_log[0]["splits"][-1]["left_strength"], {"BB": 1})
+
     def test_planning_oil_bid_validation_and_deduction(self):
         engine = GameEngine.from_scenario({"GER": "p1", "SOV": "p2"}, OfficerAssignments("p1"))
         engine.settle_economy("p1", expected_round=1)

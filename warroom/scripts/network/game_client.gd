@@ -5,6 +5,7 @@ extends Node
 signal state_received(state: Dictionary)
 signal lobby_received(lobby: Dictionary)
 signal save_exported(save_data: Dictionary)
+signal movement_pin_choice(info: Dictionary)
 signal left_room()
 signal request_failed(message: String)
 
@@ -261,7 +262,7 @@ func pick_turn_order_slot(country_id: String, slot_index: int) -> void:
 	})
 
 
-func execute_movement_order(country_id: String, order_index: int, leave_strength: Dictionary = {}) -> void:
+func execute_movement_order(country_id: String, order_index: int, leave_strength: Dictionary = {}, leave_by_tile: Dictionary = {}, version: int = -1) -> void:
 	var msg := {
 		"type": "execute_movement_order",
 		"country_id": country_id,
@@ -269,6 +270,9 @@ func execute_movement_order(country_id: String, order_index: int, leave_strength
 	}
 	if not leave_strength.is_empty():
 		msg["leave_strength"] = leave_strength
+	if not leave_by_tile.is_empty():
+		msg["leave_by_tile"] = leave_by_tile
+		msg["version"] = version
 	_send_or_queue(msg)
 
 
@@ -692,6 +696,8 @@ func _drain_packets() -> void:
 			my_player_id = str(parsed["lobby"].get("my_player_id", my_player_id))
 			is_room_host = (my_player_id == str(parsed["lobby"].get("host_player_id", "")))
 			lobby_received.emit(parsed["lobby"])
+		elif msg_type == "movement_pin_choice":
+			movement_pin_choice.emit(parsed)
 		elif msg_type == "save_exported" and parsed.get("save_data") is Dictionary:
 			save_exported.emit(parsed["save_data"])
 		elif msg_type == "left_room":
