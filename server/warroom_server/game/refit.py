@@ -58,9 +58,14 @@ def valid_air_landing_tiles(
     valid: list[str] = []
     for tid in reachable:
         tile = tiles[tid]
-        if tile.in_conflict or tile.is_impassable or _has_enemy_units_on_tile(
-            tid, country_id, units, pact_active=pact_active
-        ):
+        has_blocking_enemy = any(
+            u.tile_id == tid
+            and are_enemies(country_id, uc, pact_active=pact_active)
+            and _unit_total_strength(u) > 0
+            and not (u.unit_type == UnitType.AIR_FORCE and u.used)
+            for (uc, _), u in units.items()
+        )
+        if tile.in_conflict or tile.is_impassable or has_blocking_enemy:
             continue
         if not tile.is_sea:
             owner = _tile_owner(tid, countries)
@@ -98,7 +103,7 @@ def eliminate_stranded_air_units(
             removed_by_country.setdefault(cid, set()).add(uid)
 
     refreshed_tiles = update_conflict_markers(
-        tiles, next_units, countries, pact_active=pact_active
+        tiles, next_units, countries, pact_active=pact_active, ignore_used_air=True
     )
 
     # Pass 2: eliminate land-based air units that have no valid landing tile within 2 steps.

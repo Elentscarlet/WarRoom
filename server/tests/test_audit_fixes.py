@@ -390,6 +390,100 @@ class AuditFixesTests(unittest.TestCase):
             finally:
                 coro.close()
 
+    def test_land_tile_captured_when_defender_only_has_air_left(self) -> None:
+        engine = GameEngine.from_scenario(
+            {"GER": "p1", "SOV": "p2"},
+            OfficerAssignments("p1"),
+        )
+        # Put GER army + SOV air on SOV's tile R4 during COMBAT phase.
+        st = engine.state
+        units = dict(st.units)
+        ger_army = Unit(id="901", tile_id="R4", unit_type=UnitType.ARMY, strength={"inf": 2}, used=True)
+        sov_air = Unit(id="902", tile_id="R4", unit_type=UnitType.AIR_FORCE, strength={"ftr": 1}, used=False)
+        units[("GER", "901")] = ger_army
+        units[("SOV", "902")] = sov_air
+        countries = dict(st.countries)
+        countries["GER"] = replace(countries["GER"], unit_ids=[*countries["GER"].unit_ids, "901"])
+        countries["SOV"] = replace(countries["SOV"], unit_ids=[*countries["SOV"].unit_ids, "902"])
+        tiles = dict(st.tiles)
+        tiles["R4"] = replace(tiles["R4"], in_conflict=True, conflict_flipped=False)
+        engine._state = replace(
+            st,
+            round_state=RoundState(round_number=1, phase=Phase.COMBAT, officers=st.round_state.officers),
+            countries=countries,
+            tiles=tiles,
+            units=units,
+        )
+        # After battle, GER army, GER air, and SOV air survive (SOV has no army left on R4).
+        ger_air = Unit(id="903", tile_id="R4", unit_type=UnitType.AIR_FORCE, strength={"ftr": 1}, used=False)
+        units[("GER", "903")] = ger_air
+        countries["GER"] = replace(countries["GER"], unit_ids=[*countries["GER"].unit_ids, "903"])
+        engine._state = replace(engine.state, countries=countries, units=units)
+        after = engine.resolve_tile_battle(
+            "R4",
+            [
+                {"country_id": "GER", "unit_id": "901", "strength": {"inf": 2}},
+                {"country_id": "GER", "unit_id": "903", "strength": {"ftr": 1}},
+                {"country_id": "SOV", "unit_id": "902", "strength": {"ftr": 1}},
+            ],
+        )
+        self.assertIn("R4", after.countries["GER"].tile_ids)
+        self.assertNotIn("R4", after.countries["SOV"].tile_ids)
+        # Conflict marker must be removed immediately since only SOV air remains.
+        self.assertFalse(after.tiles["R4"].in_conflict)
+        # GER air can immediately land on R4; SOV air cannot.
+        from warroom_server.game.refit import valid_air_landing_tiles
+        ger_valid = valid_air_landing_tiles(after.units[("GER", "903")], "GER", after.countries, after.tiles, after.units)
+        sov_valid = valid_air_landing_tiles(after.units[("SOV", "902")], "SOV", after.countries, after.tiles, after.units)
+        self.assertIn("R4", ger_valid)
+        self.assertNotIn("R4", sov_valid)
+        # Battle report should also include remaining_units.
+        self.assertTrue(after.battle_reports)
+        rep = after.battle_reports[-1]
+        self.assertEqual(rep["remaining_units"].get("GER"), {"inf": 2, "ftr": 1})
+        self.assertEqual(rep["remaining_units"].get("SOV"), {"ftr": 1})
+
+    def test_execute_movement_order_with_player_chosen_leave_strength(self) -> None:
+        engine = GameEngine.from_scenario(
+            {"GER": "p1", "SOV": "p2"},
+            OfficerAssignments("p1"),
+        )
+        st = engine.state
+        units = dict(st.units)
+        # Clear G4 so only our test units are on G4 (GER mixed army of 2 inf + 1 arm, SOV army of 1 inf -> must_leave = 1)
+        units = {k: u for k, u in units.items() if u.tile_id != "G4"}
+        units[("GER", "910")] = Unit(id="910", tile_id="G4", unit_type=UnitType.ARMY, strength={"inf": 2, "arm": 1}, used=False)
+        units[("SOV", "911")] = Unit(id="911", tile_id="G4", unit_type=UnitType.ARMY, strength={"inf": 1}, used=False)
+        countries = dict(st.countries)
+        countries["GER"] = replace(countries["GER"], unit_ids=[u for u in countries["GER"].unit_ids if ("GER", u) in units] + ["910"])
+        countries["SOV"] = replace(countries["SOV"], unit_ids=[u for u in countries["SOV"].unit_ids if ("SOV", u) in units] + ["911"])
+        engine._state = replace(
+            st,
+            round_state=RoundState(round_number=1, phase=Phase.MOVEMENT, officers=st.round_state.officers),
+            countries=countries,
+            units=units,
+            turn_order=("GER", "SOV"),
+            movement_turn_index=0,
+            planning_orders={"GER": [{"unit_id": "910", "to_tile_id": "G1"}], "SOV": []},
+            movement_order_states={"GER": ("pending",), "SOV": ()},
+        )
+        snap = engine.state.to_snapshot()
+        self.assertIn("0", snap["movement_pin_info"])
+        self.assertEqual(snap["movement_pin_info"]["0"]["must_leave"], 1)
+        self.assertEqual(snap["movement_pin_info"]["0"]["strength"], {"inf": 2, "arm": 1})
+
+        # Player explicitly chooses to leave the tank ("arm": 1) behind instead of default infantry.
+        after = engine.execute_movement_order("p1", "GER", 0, leave_strength={"arm": 1})
+        moved_unit = after.units[("GER", "910")]
+        self.assertEqual(moved_unit.tile_id, "G1")
+        self.assertEqual(moved_unit.strength, {"inf": 2})
+        left_units = [
+            u for (cid, uid), u in after.units.items()
+            if cid == "GER" and uid != "910" and u.tile_id == "G4"
+        ]
+        self.assertEqual(len(left_units), 1)
+        self.assertEqual(left_units[0].strength, {"arm": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

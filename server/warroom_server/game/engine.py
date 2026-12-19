@@ -173,7 +173,11 @@ class GameEngine:
         return self._state
 
     def execute_movement_order(
-        self, player_id: str, country_id: str, order_index: int
+        self,
+        player_id: str,
+        country_id: str,
+        order_index: int,
+        leave_strength: Mapping[str, int] | None = None,
     ) -> MatchState:
         order_states = self._state.movement_order_states
         if not order_states:
@@ -203,6 +207,7 @@ class GameEngine:
             player_id,
             pact_active=self._state.pact_active,
             scenario_id=self._state.scenario_id,
+            leave_strength=leave_strength,
         )
         next_tiles = dict(self._state.tiles)
         next_extra_stress = dict(self._state.round_extra_stress)
@@ -409,6 +414,7 @@ class GameEngine:
         battle_participants: list[str] = []
         battle_participating_units: dict[str, dict[str, int]] = {}
         battle_casualties: dict[str, dict[str, int]] = {}
+        battle_remaining_units: dict[str, dict[str, int]] = {}
         next_casualties = {
             cid: dict(c_map) for cid, c_map in self._state.round_casualties.items()
         }
@@ -434,6 +440,10 @@ class GameEngine:
                         c_cas = next_casualties.setdefault(cid, {})
                         c_cas[troop] = c_cas.get(troop, 0) + lost
             if sum(new_strength.values()) > 0:
+                r_map = battle_remaining_units.setdefault(cid, {})
+                for troop, rem_cnt in new_strength.items():
+                    if int(rem_cnt) > 0:
+                        r_map[troop] = r_map.get(troop, 0) + int(rem_cnt)
                 next_units[key] = replace(
                     unit,
                     strength=new_strength,
@@ -473,18 +483,29 @@ class GameEngine:
             and u.unit_type == UnitType.ARMY
             and sum(u.strength.values()) > 0
         })
+        has_ground_conflict = any(
+            _are_enemies(army_present[i], army_present[j], pact_active=self._state.pact_active)
+            for i in range(len(army_present))
+            for j in range(i + 1, len(army_present))
+        )
         next_lost_vp = dict(self._state.round_lost_tile_vp)
         next_deps = {
             cid: {tid: dict(u_d) for tid, u_d in t_map.items()}
             for cid, t_map in self._state.pending_deployments.items()
         }
         next_pact_active = self._state.pact_active
-        if not tile.is_sea and not has_conflict and army_present:
+        if not tile.is_sea and not has_ground_conflict and army_present:
             current_owner = next(
                 (cid for cid, c in next_countries.items() if tile_id in c.tile_ids),
                 None,
             )
-            if current_owner not in army_present:
+            owner_is_friendly = (
+                current_owner is not None
+                and not _are_enemies(
+                    current_owner, army_present[0], pact_active=self._state.pact_active
+                )
+            )
+            if not owner_is_friendly:
                 orig_cid = tile.original_country_id
                 orig_obj = next_countries.get(orig_cid) if orig_cid else None
                 can_restore_orig = (
@@ -542,11 +563,25 @@ class GameEngine:
                 if tile_id in ("R1", "G1"):
                     next_pact_active = False
 
+        navy_present = list({
+            cid
+            for (cid, _), u in next_units.items()
+            if u.tile_id == tile_id
+            and u.unit_type == UnitType.NAVY
+            and sum(u.strength.values()) > 0
+        })
+        has_naval_conflict = any(
+            _are_enemies(navy_present[i], navy_present[j], pact_active=self._state.pact_active)
+            for i in range(len(navy_present))
+            for j in range(i + 1, len(navy_present))
+        )
+        post_battle_conflict = has_naval_conflict if tile.is_sea else has_ground_conflict
+
         next_tiles = dict(self._state.tiles)
         next_tiles[tile_id] = replace(
             tile,
-            in_conflict=has_conflict,
-            conflict_flipped=has_conflict,
+            in_conflict=post_battle_conflict,
+            conflict_flipped=post_battle_conflict,
         )
 
         winner, win_reason = _check_victory(
@@ -566,6 +601,7 @@ class GameEngine:
                 "participants": battle_participants,
                 "participating_units": battle_participating_units,
                 "casualties": battle_casualties,
+                "remaining_units": battle_remaining_units,
                 "summary": ("伤亡 " + "；".join(cas_summary_parts)) if cas_summary_parts else "双方无伤亡",
             }
             next_reports = (*next_reports, battle_report)
@@ -776,6 +812,7 @@ class GameEngine:
             next_units,
             next_countries,
             pact_active=self._state.pact_active,
+            ignore_used_air=True,
         )
         self._state = replace(
             self._state,
@@ -811,6 +848,7 @@ class GameEngine:
             next_units,
             self._state.countries,
             pact_active=self._state.pact_active,
+            ignore_used_air=True,
         )
         self._state = replace(
             self._state,
@@ -897,6 +935,7 @@ class GameEngine:
             next_units,
             next_countries,
             pact_active=self._state.pact_active,
+            ignore_used_air=True,
         )
         self._state = replace(
             self._state,

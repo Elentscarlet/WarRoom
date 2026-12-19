@@ -1,7 +1,13 @@
 from dataclasses import dataclass, field
 
+from .economy import expected_country_income
 from .models import Country, Resources, Tile, Unit, UnitType
-from .movement import ALLIED_COUNTRIES, AXIS_COUNTRIES, are_enemies
+from .movement import (
+    ALLIED_COUNTRIES,
+    AXIS_COUNTRIES,
+    _required_pinned_troops,
+    are_enemies,
+)
 from .phases import Phase, RoundState
 from .refit import valid_air_landing_tiles
 
@@ -107,6 +113,7 @@ class MatchState:
                 and 0 <= self.movement_turn_index < len(self.turn_order)
                 else None
             ),
+            "movement_pin_info": self._compute_movement_pin_info(),
             "carrier_pending_fleets": [
                 {"country_id": cid, "unit_id": uid}
                 for cid, uid in self.carrier_pending_fleets
@@ -201,6 +208,9 @@ class MatchState:
                     "player_id": country.player_id,
                     "status": country.status.value,
                     "income": _resources_to_dict(country.income),
+                    "expected_income": _resources_to_dict(
+                        expected_country_income(country, self.countries, self.tiles)
+                    ),
                     "stockpile": _resources_to_dict(country.stockpile),
                     "tile_ids": list(country.tile_ids),
                     "unit_ids": list(country.unit_ids),
@@ -214,6 +224,44 @@ class MatchState:
                 for country_id, country in self.countries.items()
             },
         }
+
+    def _compute_movement_pin_info(self) -> dict[str, dict]:
+        if self.round_state.phase != Phase.MOVEMENT:
+            return {}
+        if not (0 <= self.movement_turn_index < len(self.turn_order)):
+            return {}
+        active_cid = self.turn_order[self.movement_turn_index]
+        if not active_cid:
+            return {}
+        orders = self.planning_orders.get(active_cid, [])
+        states = self.movement_order_states.get(active_cid, ())
+        info: dict[str, dict] = {}
+        for idx, order in enumerate(orders):
+            if idx < len(states) and states[idx] != "pending":
+                continue
+            uid = str(order.get("unit_id", ""))
+            unit = self.units.get((active_cid, uid))
+            if unit is None or unit.used:
+                continue
+            curr_tile = self.tiles.get(unit.tile_id)
+            if curr_tile is None:
+                continue
+            total = sum(int(v) for v in unit.strength.values() if int(v) > 0)
+            if total <= 0:
+                continue
+            must_leave = _required_pinned_troops(
+                unit, active_cid, curr_tile, self.units, pact_active=self.pact_active
+            )
+            if 0 < must_leave < total:
+                info[str(idx)] = {
+                    "unit_id": uid,
+                    "unit_type": unit.unit_type.value,
+                    "tile_id": unit.tile_id,
+                    "to_tile_id": str(order.get("to_tile_id", "")),
+                    "must_leave": must_leave,
+                    "strength": {k: int(v) for k, v in unit.strength.items() if int(v) > 0},
+                }
+        return info
 
     def _filter_raids_for_viewer(
         self, raids: tuple[dict, ...] | list[dict], viewer_player_id: str | None = None

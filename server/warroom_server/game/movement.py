@@ -29,10 +29,13 @@ def update_conflict_markers(
     countries: Mapping[str, Country] | None = None,
     *,
     pact_active: bool = False,
+    ignore_used_air: bool = False,
 ) -> dict[str, Tile]:
     """Mark tiles that contain units from opposing warring sides as in_conflict."""
     countries_by_tile: dict[str, set[str]] = {}
     for (country_id, _), unit in units.items():
+        if ignore_used_air and unit.unit_type == UnitType.AIR_FORCE and unit.used:
+            continue
         if _unit_total_strength(unit) > 0:
             countries_by_tile.setdefault(unit.tile_id, set()).add(country_id)
 
@@ -56,6 +59,7 @@ def update_conflict_markers(
                 has_enemy_attacker = any(
                     u.tile_id == tid
                     and u.unit_type in (UnitType.ARMY, UnitType.AIR_FORCE)
+                    and not (ignore_used_air and u.unit_type == UnitType.AIR_FORCE and u.used)
                     and _unit_total_strength(u) > 0
                     and are_enemies(uc, l_owner, pact_active=pact_active)
                     for (uc, _), u in units.items()
@@ -447,12 +451,13 @@ def _execute_single_order(
     *,
     pact_active: bool = False,
     scenario_id: str = "",
+    leave_strength_override: Mapping[str, int] | None = None,
 ) -> dict:
     unit_id = str(order.get("unit_id", ""))
     to_tile_id = str(order.get("to_tile_id", ""))
     from_tile_id = order.get("from_tile_id")
     explicit_path = order.get("path")
-    leave_req = order.get("leave_strength")
+    leave_req = leave_strength_override if leave_strength_override is not None else order.get("leave_strength")
     unit_key = (country_id, unit_id)
 
     unit = updated_units.get(unit_key)
@@ -774,6 +779,7 @@ def execute_movement_order(
     *,
     pact_active: bool = False,
     scenario_id: str = "",
+    leave_strength: Mapping[str, int] | None = None,
 ) -> tuple[RoundState, dict[str, Country], dict[tuple[str, str], Unit], dict[str, tuple[str, ...]], int, dict]:
     if round_state.phase != Phase.MOVEMENT:
         raise ValueError("Movement orders can only be executed during the MOVEMENT phase.")
@@ -797,6 +803,7 @@ def execute_movement_order(
         railways,
         pact_active=pact_active,
         scenario_id=scenario_id,
+        leave_strength_override=leave_strength,
     )
     entry["order_index"] = order_index
     actually_moved = entry["status"] == "moved" or (

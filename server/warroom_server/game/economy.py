@@ -52,6 +52,28 @@ def settle_economy(
     return EconomyResult(next_round_state, updated_countries)
 
 
+def expected_country_income(
+    country: Country,
+    countries: Mapping[str, Country],
+    tiles: Mapping[str, Tile],
+) -> Resources:
+    """Compute a country's live expected next-round income from currently controlled tiles."""
+    if country.is_collapsed or country.status in (
+        CountryStatus.ECONOMIC_COLLAPSE,
+        CountryStatus.MASS_DESERTIONS,
+    ):
+        return Resources(0, 0, 0)
+    income = Resources(0, 0, 0)
+    for tile_id in country.tile_ids:
+        tile = tiles.get(tile_id)
+        if tile is None or tile.is_sea:
+            continue
+        income += _production(tile, countries, strict=False)
+    if not country.can_gain_oil:
+        income = replace(income, oil=0)
+    return income
+
+
 def _production(tile: Tile, countries: Mapping[str, Country], strict: bool = True) -> Resources:
     depleted = tile.in_conflict
     if tile.original_country_id is not None:

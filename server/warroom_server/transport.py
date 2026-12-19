@@ -9,6 +9,8 @@ from pathlib import Path
 
 from .game.engine import GameEngine
 from .game.phases import OfficerAssignments
+from .game.save_load import deserialize_match_state, remap_state_players, serialize_match_state
+from .game.state import MatchState
 from .scenarios import DEFAULT_SCENARIO, _read_config, get_data_dir
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -28,6 +30,19 @@ def _scenario_path(scenario_id: str) -> Path:
     return get_data_dir() / filename
 
 
+def _load_saved_match(data: dict) -> tuple[MatchState, dict]:
+    state, meta = deserialize_match_state(data)
+    if state.scenario_id not in _SCENARIO_FILES:
+        raise ValueError("存档剧本不存在。")
+    scenario = _read_config(_scenario_path(state.scenario_id))
+    expected = set(scenario["sea_tiles"]) | set(scenario["neutral_tiles"]) | set(scenario.get("impassable_tiles", []))
+    for country in scenario["countries"].values():
+        expected.update(country["controlled_tiles"])
+    if set(state.countries) != set(scenario["countries"]) or set(state.tiles) != expected:
+        raise ValueError("存档国家或地块清单与剧本不符。")
+    return state, meta
+
+
 @dataclass
 class Room:
     room_id: str
@@ -36,9 +51,14 @@ class Room:
     players: dict[str, str] = field(default_factory=dict)
     country_assignments: dict[str, str | None] = field(default_factory=dict)
     engine: GameEngine | None = None
+    saved_state: MatchState | None = None
+    save_meta: dict | None = None
     clients: dict[asyncio.StreamWriter, str] = field(default_factory=dict)
 
     def reset_country_assignments(self) -> None:
+        if self.saved_state is not None:
+            self.country_assignments = {cid: None for cid in self.saved_state.countries}
+            return
         sc_path = _scenario_path(self.scenario_id)
         sc_data = _read_config(sc_path)
         self.country_assignments = {cid: None for cid in sc_data["countries"]}
@@ -50,6 +70,8 @@ class Room:
             "my_player_id": viewer_player_id,
             "scenario_id": self.scenario_id,
             "started": self.engine is not None,
+            "from_save": self.saved_state is not None,
+            "save_meta": dict(self.save_meta) if self.save_meta else {},
             "players": dict(self.players),
             "country_assignments": dict(self.country_assignments),
         }
@@ -60,14 +82,28 @@ class RoomManager:
         self.rooms: dict[str, Room] = {}
 
     def create_room(
-        self, host_player_id: str, player_name: str, scenario_id: str = "eastern_front"
+        self,
+        host_player_id: str,
+        player_name: str,
+        scenario_id: str = "eastern_front",
+        *,
+        saved_state: MatchState | None = None,
+        save_meta: dict | None = None,
     ) -> Room:
-        if scenario_id not in _SCENARIO_FILES:
+        if saved_state is not None:
+            scenario_id = saved_state.scenario_id
+        elif scenario_id not in _SCENARIO_FILES:
             raise ValueError(f"Unknown scenario {scenario_id!r}.")
         for _ in range(32):
             code = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(4))
             if code not in self.rooms:
-                room = Room(room_id=code, host_player_id=host_player_id, scenario_id=scenario_id)
+                room = Room(
+                    room_id=code,
+                    host_player_id=host_player_id,
+                    scenario_id=scenario_id,
+                    saved_state=saved_state,
+                    save_meta=dict(save_meta) if save_meta else None,
+                )
                 room.players[host_player_id] = player_name or host_player_id
                 room.reset_country_assignments()
                 self.rooms[code] = room
@@ -190,7 +226,11 @@ class ClientSession:
     def _snapshot_reply(self) -> dict:
         eng = self._require_engine()
         viewer = self.player_id if self.room is not None else None
-        reply: dict = {"type": "state_snapshot", "state": eng.state.to_snapshot(viewer_player_id=viewer)}
+        reply: dict = {
+            "type": "state_snapshot",
+            "state": eng.state.to_snapshot(viewer_player_id=viewer),
+            "is_room_host": (self.room is None or self.player_id == self.room.host_player_id),
+        }
         if viewer is not None:
             reply["my_player_id"] = viewer
         return reply
@@ -200,6 +240,8 @@ class ClientSession:
             raise ValueError("Message payload must be a JSON object.")
         msg_type = payload.get("type")
         if msg_type == "create_room":
+            return self._handle_create_room(payload)
+        if msg_type == "create_room_from_save":
             return self._handle_create_room(payload)
         if msg_type == "join_room":
             return self._handle_join_room(payload)
@@ -217,6 +259,10 @@ class ClientSession:
             return {"type": "lobby_state", "lobby": self.room.to_lobby_dict(self.player_id)}
         if msg_type == "start_solo":
             return self._handle_start_solo(payload)
+        if msg_type == "start_solo_from_save":
+            return self._handle_start_solo_from_save(payload)
+        if msg_type == "export_save":
+            return self._handle_export_save(payload)
         if msg_type == "settle_economy":
             return self._handle_settle_economy(payload)
         if msg_type == "submit_planning":
@@ -312,6 +358,12 @@ class ClientSession:
     def _handle_create_room(self, payload: dict) -> dict:
         player_name = str(payload.get("player_name", "房主")).strip() or "房主"
         scenario_id = str(payload.get("scenario_id", "eastern_front"))
+        save_data = payload.get("save_data")
+        saved_state: MatchState | None = None
+        save_meta: dict | None = None
+        if save_data is not None:
+            saved_state, save_meta = _load_saved_match(save_data)
+            scenario_id = saved_state.scenario_id
         self._leave_current_room()
         if payload.get("player_id") is not None:
             req_pid = str(payload["player_id"]).strip()
@@ -319,7 +371,13 @@ class ClientSession:
                 raise ValueError("Invalid player_id.")
             if self._writer is None:
                 self.player_id = req_pid
-        room = self._room_manager.create_room(self.player_id, player_name, scenario_id)
+        room = self._room_manager.create_room(
+            self.player_id,
+            player_name,
+            scenario_id,
+            saved_state=saved_state,
+            save_meta=save_meta,
+        )
         self.room = room
         self.engine = None
         if self._writer is not None:
@@ -361,6 +419,8 @@ class ClientSession:
             raise PermissionError("Only the room host can change the scenario.")
         if self.room.engine is not None:
             raise ValueError("Match has already started.")
+        if self.room.saved_state is not None:
+            raise ValueError("从存档创建的房间无法切换剧本。")
         scenario_id = str(payload.get("scenario_id", ""))
         if scenario_id not in _SCENARIO_FILES:
             raise ValueError(f"Unknown scenario {scenario_id!r}.")
@@ -396,11 +456,19 @@ class ClientSession:
             return self._snapshot_reply()
         if not any(pid is not None for pid in self.room.country_assignments.values()):
             raise ValueError("At least one country must be claimed by a player.")
-        scenario_path = _scenario_path(self.room.scenario_id)
         players = {
             cid: (pid if pid is not None else f"ai_{cid}")
             for cid, pid in self.room.country_assignments.items()
         }
+        if self.room.saved_state is not None:
+            restored = remap_state_players(
+                self.room.saved_state,
+                players,
+                scheduler_player_id=self.room.host_player_id,
+            )
+            self.room.engine = GameEngine(restored)
+            return self._snapshot_reply()
+        scenario_path = _scenario_path(self.room.scenario_id)
         officers = OfficerAssignments(scheduler=self.room.host_player_id)
         engine = GameEngine.from_scenario(players, officers, scenario_path=scenario_path)
         if payload.get("auto_settle_economy", True):
@@ -429,7 +497,42 @@ class ClientSession:
         if payload.get("auto_settle_economy", True):
             engine.settle_economy(self.player_id, expected_round=1)
         self.engine = engine
-        return {"type": "state_snapshot", "state": engine.state.to_snapshot()}
+        return {"type": "state_snapshot", "state": engine.state.to_snapshot(), "is_room_host": True}
+
+    def _handle_start_solo_from_save(self, payload: dict) -> dict:
+        save_data = payload.get("save_data")
+        restored, _meta = _load_saved_match(save_data)
+        country_ids = list(restored.countries.keys())
+        primary_cid = save_data.get("selected_country_id")
+        if primary_cid not in country_ids:
+            primary_cid = next(
+                (cid for cid, c in restored.countries.items()
+                 if c.player_id == restored.round_state.officers.scheduler),
+                country_ids[0],
+            )
+        players = {
+            cid: (self.player_id if cid == primary_cid else f"ai_{cid}")
+            for cid in country_ids
+        }
+        remapped = remap_state_players(restored, players, scheduler_player_id=self.player_id)
+        snapshot = remapped.to_snapshot()
+        snapshot["selected_country_id"] = primary_cid
+        self._leave_current_room()
+        self.engine = GameEngine(remapped)
+        return {
+            "type": "state_snapshot",
+            "state": snapshot,
+            "is_room_host": True,
+        }
+
+    def _handle_export_save(self, payload: dict) -> dict:
+        eng = self._require_engine()
+        if self.room is not None and self.player_id != self.room.host_player_id:
+            raise PermissionError("多人模式下仅房主可以存档。")
+        save_name = str(payload.get("name", "")).strip()
+        mode = "multiplayer" if self.room is not None else "solo"
+        save_data = serialize_match_state(eng.state, mode=mode, name=save_name)
+        return {"type": "save_exported", "save_data": save_data}
 
     def _handle_settle_economy(self, payload: dict) -> dict:
         eng = self._require_room_host_or_actor(self._require_engine())
@@ -481,10 +584,24 @@ class ClientSession:
     def _handle_execute_movement_order(self, payload: dict) -> dict:
         country_id = payload.get("country_id")
         order_index = payload.get("order_index")
+        raw_leave = payload.get("leave_strength")
         if not isinstance(country_id, str) or type(order_index) is not int:
             raise ValueError("Invalid execute_movement_order payload.")
+        leave_strength: dict[str, int] | None = None
+        if raw_leave is not None:
+            if not isinstance(raw_leave, dict) or not all(
+                isinstance(k, str) and type(v) is int and v >= 0
+                for k, v in raw_leave.items()
+            ):
+                raise ValueError("Invalid leave_strength payload.")
+            leave_strength = raw_leave
         eng = self._require_country_owner(country_id)
-        eng.execute_movement_order(self._advance_actor(eng), country_id, order_index)
+        eng.execute_movement_order(
+            self._advance_actor(eng),
+            country_id,
+            order_index,
+            leave_strength=leave_strength,
+        )
         return self._snapshot_reply()
 
     def _handle_skip_movement_order(self, payload: dict) -> dict:
@@ -994,6 +1111,7 @@ async def _broadcast_room(room: Room, msg_type: str) -> None:
                         "type": "state_snapshot",
                         "state": room.engine.state.to_snapshot(viewer_player_id=pid),
                         "my_player_id": pid,
+                        "is_room_host": (pid == room.host_player_id),
                     },
                 )
             elif msg_type == "lobby_state":

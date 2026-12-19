@@ -4,6 +4,7 @@ extends Node
 
 signal state_received(state: Dictionary)
 signal lobby_received(lobby: Dictionary)
+signal save_exported(save_data: Dictionary)
 signal left_room()
 signal request_failed(message: String)
 
@@ -13,6 +14,7 @@ const INITIAL_SPAWN_DELAY := 0.35
 const RETRY_INTERVAL := 0.2
 const ATTEMPT_TIMEOUT := 1.0
 const CONNECT_TIMEOUT := 15.0
+const MAX_MESSAGE_BYTES := 16 * 1024 * 1024
 
 var target_host := DEFAULT_HOST
 var target_port := DEFAULT_PORT
@@ -27,6 +29,7 @@ var _connect_elapsed := 0.0
 var _attempt_elapsed := 0.0
 var _retry_delay := 0.0
 var my_player_id := ""
+var is_room_host := true
 
 
 func start_solo_match(country_id: String, scenario_id: String = "eastern_front") -> void:
@@ -34,6 +37,20 @@ func start_solo_match(country_id: String, scenario_id: String = "eastern_front")
 		"type": "start_solo",
 		"scenario_id": scenario_id,
 		"country_id": country_id,
+	})
+
+
+func start_solo_from_save(save_data: Dictionary) -> void:
+	_send_or_queue({
+		"type": "start_solo_from_save",
+		"save_data": save_data,
+	})
+
+
+func export_save(save_name: String = "") -> void:
+	_send_or_queue({
+		"type": "export_save",
+		"name": save_name,
 	})
 
 
@@ -77,6 +94,17 @@ func create_room(player_name: String, scenario_id: String = "eastern_front", pla
 		"type": "create_room",
 		"player_name": player_name,
 		"scenario_id": scenario_id,
+	}
+	if not player_id.is_empty():
+		msg["player_id"] = player_id
+	_send_or_queue(msg)
+
+
+func create_room_from_save(player_name: String, save_data: Dictionary, player_id: String = "") -> void:
+	var msg := {
+		"type": "create_room_from_save",
+		"player_name": player_name,
+		"save_data": save_data,
 	}
 	if not player_id.is_empty():
 		msg["player_id"] = player_id
@@ -233,12 +261,15 @@ func pick_turn_order_slot(country_id: String, slot_index: int) -> void:
 	})
 
 
-func execute_movement_order(country_id: String, order_index: int) -> void:
-	_send_or_queue({
+func execute_movement_order(country_id: String, order_index: int, leave_strength: Dictionary = {}) -> void:
+	var msg := {
 		"type": "execute_movement_order",
 		"country_id": country_id,
 		"order_index": order_index,
-	})
+	}
+	if not leave_strength.is_empty():
+		msg["leave_strength"] = leave_strength
+	_send_or_queue(msg)
 
 
 func skip_movement_order(country_id: String, order_index: int) -> void:
@@ -506,6 +537,8 @@ func _start_connecting() -> void:
 
 func _connect_once() -> void:
 	_peer = WebSocketPeer.new()
+	_peer.inbound_buffer_size = MAX_MESSAGE_BYTES
+	_peer.outbound_buffer_size = MAX_MESSAGE_BYTES
 	_attempt_elapsed = 0.0
 	var url := "ws://%s:%d" % [target_host, target_port]
 	var err := _peer.connect_to_url(url)
@@ -637,7 +670,9 @@ func _process(delta: float) -> void:
 func _flush_pending() -> void:
 	while not _pending_messages.is_empty():
 		var msg: Dictionary = _pending_messages.pop_front()
-		_peer.send_text(JSON.stringify(msg))
+		var err := _peer.send_text(JSON.stringify(msg))
+		if err != OK:
+			request_failed.emit("发送请求 %s 失败：%s" % [msg.get("type", ""), error_string(err)])
 
 
 func _drain_packets() -> void:
@@ -650,10 +685,15 @@ func _drain_packets() -> void:
 		if msg_type == "state_snapshot" and parsed.get("state") is Dictionary:
 			if parsed.has("my_player_id"):
 				my_player_id = str(parsed.get("my_player_id", ""))
+			if parsed.has("is_room_host"):
+				is_room_host = bool(parsed.get("is_room_host", true))
 			state_received.emit(parsed["state"])
 		elif msg_type == "lobby_state" and parsed.get("lobby") is Dictionary:
 			my_player_id = str(parsed["lobby"].get("my_player_id", my_player_id))
+			is_room_host = (my_player_id == str(parsed["lobby"].get("host_player_id", "")))
 			lobby_received.emit(parsed["lobby"])
+		elif msg_type == "save_exported" and parsed.get("save_data") is Dictionary:
+			save_exported.emit(parsed["save_data"])
 		elif msg_type == "left_room":
 			left_room.emit()
 		elif msg_type == "error":

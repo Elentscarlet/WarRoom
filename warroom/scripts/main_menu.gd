@@ -2,6 +2,7 @@ extends Control
 
 const BOARD_SCENE := "res://scenes/flat_map.tscn"
 const GAME_CLIENT := preload("res://scripts/network/game_client.gd")
+const SAVE_MANAGER := preload("res://scripts/save_manager.gd")
 const TERRAIN := preload("res://assets/world_terrain.jpg")
 const TEXT_COLOR := Color("e4edf0")
 const ACCENT := Color("e9d5a8")
@@ -34,6 +35,19 @@ var _mode_page: VBoxContainer
 var _scenario_page: VBoxContainer
 var _multi_connect_page: VBoxContainer
 var _lobby_page: VBoxContainer
+var _saves_page: VBoxContainer
+var _saves_title: Label
+var _saves_list_box: VBoxContainer
+var _saves_status: Label
+var _saves_mode := "solo"
+var _busy := false
+var _busy_text := ""
+var _busy_time := 0.0
+var _busy_label: Label = null
+var _create_btn: Button
+var _join_btn: Button
+var _save_room_btn: Button
+var _confirm_delete_path := ""
 var _solo_button: Button
 var _scenario_button: Button
 var _europe_button: Button
@@ -66,21 +80,38 @@ func _ready() -> void:
 
 	var panel := PanelContainer.new()
 	panel.custom_minimum_size = Vector2(540.0, 0.0)
-	panel.add_theme_stylebox_override(
-		"panel", _box(Color("0b1824f5"), Color("435764"), 32.0, 26.0)
-	)
+	var panel_style := _box(Color("0b1824f5"), Color("435764"), 32.0, 26.0)
+	panel_style.set_corner_radius_all(10)
+	panel_style.shadow_color = Color(0.0, 0.0, 0.0, 0.55)
+	panel_style.shadow_size = 26
+	panel.add_theme_stylebox_override("panel", panel_style)
 	center.add_child(panel)
 
 	var body := VBoxContainer.new()
 	body.add_theme_constant_override("separation", 20)
 	panel.add_child(body)
-	body.add_child(_heading("WARROOM", 36, ACCENT))
+	var title_box := VBoxContainer.new()
+	title_box.add_theme_constant_override("separation", 2)
+	body.add_child(title_box)
+	var title := _heading("WARROOM", 42, ACCENT)
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title_box.add_child(title)
+	var subtitle := _heading("二战战略指挥 · 多国联机桌游", 13, Color("8fa8b3"))
+	subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title_box.add_child(subtitle)
 	body.add_child(HSeparator.new())
 	_add_mode_page(body)
 	_add_scenario_page(body)
 	_add_multi_connect_page(body)
 	_add_lobby_page(body)
+	_add_saves_page(body)
+	var version_text: String = str(ProjectSettings.get_setting("application/config/version", "1.0"))
+	var version_lbl := _heading("v%s" % version_text, 11, Color("5f7886"))
+	version_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	body.add_child(version_lbl)
 	_show_modes()
+	panel.modulate.a = 0.0
+	create_tween().tween_property(panel, "modulate:a", 1.0, 0.45).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
 
 
 func _add_backdrop() -> void:
@@ -115,6 +146,16 @@ func _add_backdrop() -> void:
 	add_child(shade)
 	shade.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
+	# Slow cinematic pan of the backdrop map.
+	var base_x: float = terrain_size.x * 0.45
+	var apply_drift := func(v: float) -> void:
+		map_crop.region = Rect2(
+			Vector2(base_x + sin(v) * terrain_size.x * 0.035, terrain_size.y * 0.12),
+			terrain_size * Vector2(0.38, 0.44)
+		)
+	var drift := create_tween().set_loops()
+	drift.tween_method(apply_drift, 0.0, TAU, 70.0)
+
 
 func _add_mode_page(parent: VBoxContainer) -> void:
 	_mode_page = VBoxContainer.new()
@@ -122,11 +163,18 @@ func _add_mode_page(parent: VBoxContainer) -> void:
 	parent.add_child(_mode_page)
 	_mode_page.add_child(_heading("选择模式", 23, TEXT_COLOR))
 
-	_solo_button = _button("单人模式", &"SinglePlayer")
+	_solo_button = _button("单人模式\n对战 AI · 选择剧本开始", &"SinglePlayer")
+	_solo_button.custom_minimum_size.y = 68.0
 	_solo_button.pressed.connect(_show_scenarios)
 	_mode_page.add_child(_solo_button)
 
-	var multiplayer := _button("多人模式", &"Multiplayer")
+	var load_btn := _button("读取存档\n继续之前保存的对局", &"LoadSoloSave")
+	load_btn.custom_minimum_size.y = 68.0
+	load_btn.pressed.connect(func() -> void: _show_saves("solo"))
+	_mode_page.add_child(load_btn)
+
+	var multiplayer := _button("多人模式\n局域网联机 · 也可从存档开房", &"Multiplayer")
+	multiplayer.custom_minimum_size.y = 68.0
 	multiplayer.pressed.connect(_show_multi_connect)
 	_mode_page.add_child(multiplayer)
 
@@ -225,9 +273,10 @@ func _add_multi_connect_page(parent: VBoxContainer) -> void:
 		var port_num: int = int(_port_input.text.strip_edges()) if _port_input.text.strip_edges().is_valid_int() else 8765
 		var client := _ensure_net_client()
 		client.configure_remote("127.0.0.1", port_num, true, "0.0.0.0")
-		_multi_status.text = "正在启动本机服务并创建房间..."
+		_begin_busy(_multi_status, "正在启动本机服务并创建房间")
 		client.create_room(pname, "eastern_front")
 	)
+	_create_btn = create_btn
 	btn_row.add_child(create_btn)
 
 	var join_btn := _button("加入房间", &"JoinRoom")
@@ -235,7 +284,7 @@ func _add_multi_connect_page(parent: VBoxContainer) -> void:
 	join_btn.pressed.connect(func() -> void:
 		var code: String = _room_input.text.strip_edges().to_upper()
 		if code.is_empty():
-			_multi_status.text = "请输入房间号"
+			_set_status(_multi_status, "请输入房间号", true)
 			return
 		var pname: String = _name_input.text.strip_edges()
 		if pname.is_empty():
@@ -246,13 +295,22 @@ func _add_multi_connect_page(parent: VBoxContainer) -> void:
 		var port_num: int = int(_port_input.text.strip_edges()) if _port_input.text.strip_edges().is_valid_int() else 8765
 		var client := _ensure_net_client()
 		client.configure_remote(host_str, port_num, false)
-		_multi_status.text = "正在连接 %s:%d 加入房间 %s..." % [host_str, port_num, code]
+		_begin_busy(_multi_status, "正在连接 %s:%d 加入房间 %s" % [host_str, port_num, code])
 		client.join_room(code, pname)
 	)
+	_join_btn = join_btn
 	btn_row.add_child(join_btn)
 
+	var save_room_btn := _button("从存档创建房间(本机开服)", &"CreateRoomFromSave")
+	save_room_btn.pressed.connect(func() -> void: _show_saves("multiplayer"))
+	_save_room_btn = save_room_btn
+	_multi_connect_page.add_child(save_room_btn)
+
 	var back := _button("返回", &"MultiBack")
-	back.pressed.connect(_show_modes)
+	back.pressed.connect(func() -> void:
+		_cancel_network()
+		_show_modes()
+	)
 	_multi_connect_page.add_child(back)
 
 
@@ -315,6 +373,38 @@ func _add_lobby_page(parent: VBoxContainer) -> void:
 	lobby_actions.add_child(_lobby_start_button)
 
 
+func _add_saves_page(parent: VBoxContainer) -> void:
+	_saves_page = VBoxContainer.new()
+	_saves_page.add_theme_constant_override("separation", 10)
+	parent.add_child(_saves_page)
+
+	_saves_title = _heading("选择存档", 22, ACCENT)
+	_saves_page.add_child(_saves_title)
+
+	var scroll := ScrollContainer.new()
+	scroll.custom_minimum_size = Vector2(0.0, 290.0)
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_saves_page.add_child(scroll)
+
+	_saves_list_box = VBoxContainer.new()
+	_saves_list_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_saves_list_box.add_theme_constant_override("separation", 8)
+	scroll.add_child(_saves_list_box)
+
+	_saves_status = _heading("", 13, ACCENT)
+	_saves_page.add_child(_saves_status)
+
+	var back := _button("返回", &"SavesBack")
+	back.pressed.connect(func() -> void:
+		_cancel_network()
+		if _saves_mode == "multiplayer":
+			_show_multi_connect()
+		else:
+			_show_modes()
+	)
+	_saves_page.add_child(back)
+
+
 func _ensure_net_client() -> Node:
 	if _net_client != null and is_instance_valid(_net_client):
 		return _net_client
@@ -334,17 +424,62 @@ func _ensure_net_client() -> Node:
 	return _net_client
 
 
+func _process(delta: float) -> void:
+	if not _busy or _busy_label == null or not is_instance_valid(_busy_label):
+		return
+	_busy_time += delta
+	_busy_label.text = _busy_text + ".".repeat(int(_busy_time * 2.5) % 4)
+
+
+func _begin_busy(label: Label, text: String) -> void:
+	_busy = true
+	_busy_label = label
+	_busy_text = text
+	_busy_time = 0.0
+	label.add_theme_color_override("font_color", ACCENT)
+	label.text = text
+	_refresh_busy_buttons()
+
+
+func _end_busy() -> void:
+	_busy = false
+	_busy_label = null
+	_refresh_busy_buttons()
+
+
+func _refresh_busy_buttons() -> void:
+	for b: Button in [_create_btn, _join_btn, _save_room_btn]:
+		if b != null:
+			b.disabled = _busy
+
+
+func _set_status(label: Label, text: String, is_error: bool) -> void:
+	if label == null:
+		return
+	label.add_theme_color_override("font_color", Color("ff8787") if is_error else ACCENT)
+	label.text = text
+
+
+func _cancel_network() -> void:
+	if not _busy:
+		return
+	_end_busy()
+	if _net_client != null and is_instance_valid(_net_client) and _net_client.has_method("disconnect_from_server"):
+		_net_client.disconnect_from_server()
+
+
 func _on_lobby_received(lobby: Dictionary) -> void:
+	_end_busy()
 	_latest_lobby = lobby
 	_show_lobby()
 	_refresh_lobby_ui()
 
 
 func _on_multi_error(message: String) -> void:
-	if _multi_status != null:
-		_multi_status.text = message
-	if _lobby_status != null:
-		_lobby_status.text = message
+	_end_busy()
+	_set_status(_multi_status, message, true)
+	_set_status(_lobby_status, message, true)
+	_set_status(_saves_status, message, true)
 
 
 func _on_multi_match_started(state: Dictionary) -> void:
@@ -372,7 +507,19 @@ func _refresh_lobby_ui() -> void:
 	var players: Dictionary = _latest_lobby.get("players", {})
 	var assigns: Dictionary = _latest_lobby.get("country_assignments", {})
 
-	_lobby_title.text = "房间号: %s · %s" % [room_id, str(SCENARIO_LABELS.get(sc_id, sc_id))]
+	var from_save: bool = bool(_latest_lobby.get("from_save", false))
+	var save_meta_v: Variant = _latest_lobby.get("save_meta", {})
+	var save_meta: Dictionary = save_meta_v if save_meta_v is Dictionary else {}
+	if from_save:
+		var sname: String = str(save_meta.get("name", "")).strip_edges()
+		if sname.is_empty():
+			sname = str(SCENARIO_LABELS.get(sc_id, sc_id))
+		var rnum: int = int(save_meta.get("round_number", 1))
+		var ph_key: String = str(save_meta.get("phase", ""))
+		var ph_zh: String = str(SAVE_MANAGER.PHASE_LABELS.get(ph_key, ph_key))
+		_lobby_title.text = "房间号: %s · 存档: %s（第%d轮·%s）" % [room_id, sname, rnum, ph_zh]
+	else:
+		_lobby_title.text = "房间号: %s · %s" % [room_id, str(SCENARIO_LABELS.get(sc_id, sc_id))]
 	var p_names: Array[String] = []
 	for pid_k in players.keys():
 		var pname: String = str(players[pid_k])
@@ -381,10 +528,11 @@ func _refresh_lobby_ui() -> void:
 		p_names.append(pname)
 	_lobby_players_label.text = "在线玩家: %s" % "、".join(p_names)
 
+	_lobby_scenarios_box.visible = not from_save
 	var sc_keys := ["eastern_front", "war_in_europe", "war_in_the_pacific", "global_war"]
 	for i in range(mini(sc_keys.size(), _lobby_scenarios_box.get_child_count())):
 		var b := _lobby_scenarios_box.get_child(i) as Button
-		b.disabled = not is_host
+		b.disabled = (not is_host) or from_save
 		b.modulate = Color(1.0, 1.0, 1.0) if sc_keys[i] == sc_id else Color(0.72, 0.78, 0.82)
 
 	for ch in _lobby_countries_grid.get_children():
@@ -490,6 +638,8 @@ func _show_modes() -> void:
 		_multi_connect_page.hide()
 	if _lobby_page != null:
 		_lobby_page.hide()
+	if _saves_page != null:
+		_saves_page.hide()
 	_mode_page.show()
 	_solo_button.grab_focus()
 
@@ -498,6 +648,8 @@ func _show_multi_connect() -> void:
 	_mode_page.hide()
 	_scenario_page.hide()
 	_lobby_page.hide()
+	if _saves_page != null:
+		_saves_page.hide()
 	_multi_status.text = ""
 	_multi_connect_page.show()
 
@@ -506,6 +658,8 @@ func _show_lobby() -> void:
 	_mode_page.hide()
 	_scenario_page.hide()
 	_multi_connect_page.hide()
+	if _saves_page != null:
+		_saves_page.hide()
 	_lobby_page.show()
 
 
@@ -515,6 +669,8 @@ func _show_scenarios() -> void:
 		_multi_connect_page.hide()
 	if _lobby_page != null:
 		_lobby_page.hide()
+	if _saves_page != null:
+		_saves_page.hide()
 	_scenario_button.set_pressed_no_signal(false)
 	_europe_button.set_pressed_no_signal(false)
 	_pacific_button.set_pressed_no_signal(false)
@@ -523,6 +679,183 @@ func _show_scenarios() -> void:
 	_start_button.disabled = true
 	_scenario_page.show()
 	_scenario_button.grab_focus()
+
+
+func _show_saves(mode: String) -> void:
+	_saves_mode = mode
+	_confirm_delete_path = ""
+	_mode_page.hide()
+	_scenario_page.hide()
+	_multi_connect_page.hide()
+	_lobby_page.hide()
+	_saves_title.text = "从存档创建多人房间" if mode == "multiplayer" else "读取单人存档"
+	_saves_status.text = ""
+	_refresh_saves_list()
+	_saves_page.show()
+
+
+func _refresh_saves_list() -> void:
+	for ch in _saves_list_box.get_children():
+		_saves_list_box.remove_child(ch)
+		ch.queue_free()
+
+	var saves: Array[Dictionary] = SAVE_MANAGER.list_saves()
+	if saves.is_empty():
+		var empty_lbl := _heading("暂无本地存档（在对局右上角点击「存档」即可保存）", 14, Color("9ab0ba"))
+		empty_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		empty_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		_saves_list_box.add_child(empty_lbl)
+		return
+
+	for entry in saves:
+		var row_panel := PanelContainer.new()
+		row_panel.add_theme_stylebox_override("panel", _box(Color("112434"), Color("3d5a6c"), 12.0, 8.0))
+		_saves_list_box.add_child(row_panel)
+
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 10)
+		row_panel.add_child(row)
+
+		var info := VBoxContainer.new()
+		info.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		info.add_theme_constant_override("separation", 2)
+		row.add_child(info)
+
+		var is_mp_save: bool = str(entry.get("mode", "solo")) == "multiplayer"
+		var entry_name: String = str(entry.get("name", ""))
+		var name_row := HBoxContainer.new()
+		name_row.add_theme_constant_override("separation", 6)
+		info.add_child(name_row)
+
+		var mode_chip := PanelContainer.new()
+		mode_chip.add_theme_stylebox_override("panel", _box(Color("1d3a4c") if is_mp_save else Color("2a3d2c"), Color("5aa0c8") if is_mp_save else Color("6db37a"), 6.0, 0.0))
+		var chip_lbl := _heading("多人" if is_mp_save else "单人", 11, TEXT_COLOR)
+		mode_chip.add_child(chip_lbl)
+		name_row.add_child(mode_chip)
+
+		var name_lbl := _heading(entry_name, 15, TEXT_COLOR)
+		name_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		name_lbl.clip_text = true
+		name_lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		name_row.add_child(name_lbl)
+
+		var name_edit := LineEdit.new()
+		name_edit.visible = false
+		name_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		name_row.add_child(name_edit)
+
+		var flags_row := HBoxContainer.new()
+		flags_row.add_theme_constant_override("separation", 4)
+		info.add_child(flags_row)
+		var human_list: Array = entry.get("human_countries", [])
+		for cid_v in entry.get("countries", []):
+			var cid: String = str(cid_v)
+			if not COUNTRY_FLAG_TEXTURES.has(cid):
+				continue
+			var is_human: bool = human_list.has(cid)
+			var flag := TextureRect.new()
+			flag.texture = COUNTRY_FLAG_TEXTURES[cid] as Texture2D
+			flag.custom_minimum_size = Vector2(26.0, 17.0)
+			flag.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+			flag.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+			flag.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
+			flag.modulate = Color.WHITE if is_human else Color(1.0, 1.0, 1.0, 0.4)
+			flag.tooltip_text = "%s（%s）" % [str(COUNTRY_LABELS.get(cid, cid)), "玩家" if is_human else "AI"]
+			flags_row.add_child(flag)
+
+		var sub_text: String = "%s · 第%d轮 %s · %s" % [
+			str(entry.get("scenario_label", "")),
+			int(entry.get("round_number", 1)),
+			str(entry.get("phase_label", "")),
+			str(entry.get("saved_at", "")).replace("T", " ").left(19),
+		]
+		var sub_lbl := _heading(sub_text, 12, Color("9eb6c0"))
+		info.add_child(sub_lbl)
+
+		var save_path: String = str(entry.get("path", ""))
+		var load_btn := Button.new()
+		load_btn.text = "开房" if _saves_mode == "multiplayer" else "加载"
+		load_btn.custom_minimum_size = Vector2(72.0, 36.0)
+		load_btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		load_btn.add_theme_font_size_override("font_size", 14)
+		load_btn.add_theme_color_override("font_color", Color("8ce99a"))
+		load_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		load_btn.pressed.connect(func() -> void: _on_save_chosen(save_path))
+		row.add_child(load_btn)
+
+		var rename_btn := Button.new()
+		rename_btn.text = "改名"
+		rename_btn.custom_minimum_size = Vector2(56.0, 36.0)
+		rename_btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		rename_btn.add_theme_font_size_override("font_size", 13)
+		rename_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		rename_btn.pressed.connect(func() -> void:
+			name_lbl.visible = false
+			name_edit.visible = true
+			name_edit.text = entry_name
+			name_edit.grab_focus()
+			name_edit.select_all()
+		)
+		name_edit.text_submitted.connect(func(new_text: String) -> void:
+			if SAVE_MANAGER.rename_save(save_path, new_text):
+				_refresh_saves_list()
+			else:
+				_set_status(_saves_status, "重命名失败", true)
+		)
+		row.add_child(rename_btn)
+
+		var confirming: bool = (_confirm_delete_path == save_path)
+		var del_btn := Button.new()
+		del_btn.text = "确认删除?" if confirming else "删除"
+		del_btn.custom_minimum_size = Vector2(88.0 if confirming else 56.0, 36.0)
+		del_btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		del_btn.add_theme_font_size_override("font_size", 13)
+		del_btn.add_theme_color_override("font_color", Color.WHITE if confirming else Color("ff8787"))
+		if confirming:
+			del_btn.add_theme_stylebox_override("normal", _box(Color("7a2a2a"), Color("ff8787"), 10.0, 6.0))
+			del_btn.add_theme_stylebox_override("hover", _box(Color("923232"), Color("ffa8a8"), 10.0, 6.0))
+		del_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		del_btn.pressed.connect(func() -> void:
+			if _confirm_delete_path == save_path:
+				_confirm_delete_path = ""
+				SAVE_MANAGER.delete_save_file(save_path)
+				_refresh_saves_list()
+				return
+			_confirm_delete_path = save_path
+			_refresh_saves_list()
+			get_tree().create_timer(3.0).timeout.connect(func() -> void:
+				if _confirm_delete_path == save_path and _saves_page.visible:
+					_confirm_delete_path = ""
+					_refresh_saves_list()
+			)
+		)
+		row.add_child(del_btn)
+
+
+func _on_save_chosen(save_path: String) -> void:
+	if _busy:
+		return
+	var save_data: Dictionary = SAVE_MANAGER.load_save_file(save_path)
+	if save_data.is_empty():
+		_set_status(_saves_status, "存档文件损坏或格式不受支持", true)
+		return
+	var sc_id: String = str(save_data.get("scenario_id", "eastern_front"))
+	if _saves_mode == "multiplayer":
+		var pname: String = _name_input.text.strip_edges()
+		if pname.is_empty():
+			pname = "房主"
+		var port_num: int = int(_port_input.text.strip_edges()) if _port_input.text.strip_edges().is_valid_int() else 8765
+		var client := _ensure_net_client()
+		client.configure_remote("127.0.0.1", port_num, true, "0.0.0.0")
+		_begin_busy(_saves_status, "正在启动本机服务并从存档创建房间")
+		client.create_room_from_save(pname, save_data)
+	else:
+		var tree := get_tree()
+		if tree == null:
+			return
+		tree.set_meta("selected_scenario_id", sc_id)
+		tree.set_meta("solo_save_data", save_data)
+		tree.change_scene_to_file(BOARD_SCENE)
 
 
 func _start_game() -> void:

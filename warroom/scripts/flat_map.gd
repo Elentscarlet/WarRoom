@@ -14,12 +14,17 @@ signal conflict_tile_selected(tile_id: String)
 signal edit_state_changed(enabled: bool, undo_count: int, dirty: bool, selected_tile: Dictionary)
 signal unit_split_requested(unit: Dictionary)
 signal refit_selection_changed(units: Array)
+signal save_exported(save_data: Dictionary)
+signal pin_leave_choice_requested(order_index: int, pin_info: Dictionary)
 
 const MAX_PLANNING_ORDERS := 9
 
 var selected_country_id := ""
 var is_solo_mode := true
 var is_multiplayer_match := false
+var is_loading_solo_save := false
+var _loaded_drafts: Dictionary = {}
+var is_room_host := true
 var my_player_id := ""
 var owned_country_ids: Array[String] = []
 var combat_sessions: Dictionary = {}
@@ -35,6 +40,7 @@ var active_movement_country := ""
 var planning_bids: Dictionary = {}
 var server_planning_orders: Dictionary = {}
 var movement_order_states: Dictionary = {}
+var movement_pin_info: Dictionary = {}
 var carrier_pending_fleets: Array = []
 var refit_pending_air: Array = []
 var round_casualties: Dictionary = {}
@@ -271,6 +277,7 @@ var _stat_number_font := FontVariation.new()
 var _unit_display_mode := "auto"
 var _units_by_tile: Dictionary = {}
 var _country_stockpiles: Dictionary = {}
+var _country_incomes: Dictionary = {}
 var _country_morale: Dictionary = {}
 var _game_client := GAME_CLIENT.new()
 
@@ -327,7 +334,7 @@ var _edit_box_end := Vector2.ZERO
 
 
 func _enter_tree() -> void:
-	# Initialize multiplayer flags before child HUD._ready() runs.
+	# Initialize multiplayer / solo-save flags before child HUD._ready() runs.
 	var tree := get_tree()
 	if tree != null and tree.has_meta("multiplayer_client"):
 		var shared_client: Variant = tree.get_meta("multiplayer_client")
@@ -338,6 +345,13 @@ func _enter_tree() -> void:
 			my_player_id = str(tree.get_meta("multiplayer_player_id", ""))
 			if my_player_id.is_empty() and "my_player_id" in _game_client:
 				my_player_id = str(_game_client.my_player_id)
+			if "is_room_host" in _game_client:
+				is_room_host = bool(_game_client.is_room_host)
+	elif tree != null and tree.has_meta("solo_save_data"):
+		is_loading_solo_save = true
+		is_solo_mode = true
+		is_multiplayer_match = false
+		is_room_host = true
 
 
 func _ready() -> void:
@@ -385,8 +399,18 @@ func _ready() -> void:
 				my_player_id = str(_game_client.my_player_id)
 	_game_client.state_received.connect(_on_match_state_received)
 	_game_client.request_failed.connect(_on_match_request_failed)
+	if _game_client.has_signal("save_exported"):
+		_game_client.save_exported.connect(_on_save_exported)
 	if _game_client.get_parent() == null:
 		add_child(_game_client)
+	if tree != null and tree.has_meta("solo_save_data"):
+		var save_payload: Variant = tree.get_meta("solo_save_data")
+		tree.remove_meta("solo_save_data")
+		if save_payload is Dictionary:
+			if save_payload.get("local_drafts") is Dictionary:
+				_loaded_drafts = save_payload["local_drafts"]
+				save_payload.erase("local_drafts")
+			_game_client.start_solo_from_save(save_payload)
 	if tree != null and tree.has_meta("multiplayer_initial_state"):
 		var init_st: Variant = tree.get_meta("multiplayer_initial_state")
 		tree.remove_meta("multiplayer_initial_state")
@@ -502,6 +526,10 @@ func get_selected_tile() -> Dictionary:
 
 func get_country_stockpile(country_id: String) -> Dictionary:
 	return _country_stockpiles.get(country_id, {})
+
+
+func get_country_income(country_id: String) -> Dictionary:
+	return _country_incomes.get(country_id, {})
 
 
 func get_country_morale(country_id: String) -> Dictionary:
@@ -623,6 +651,19 @@ func _focus_camera_on_tile(focus_tile_id: String) -> bool:
 	return true
 
 
+func get_planning_drafts() -> Dictionary:
+	return _planning_orders_by_country.duplicate(true)
+
+
+func request_save_game(save_name: String = "") -> void:
+	if _game_client != null and _game_client.has_method("export_save"):
+		_game_client.export_save(save_name)
+
+
+func _on_save_exported(save_data: Dictionary) -> void:
+	save_exported.emit(save_data)
+
+
 func select_country(country_id: String, focus_tile_id: String) -> bool:
 	if not _focus_camera_on_tile(focus_tile_id):
 		return false
@@ -704,6 +745,7 @@ func _focus_country(country_id: String, focus_tile_id: String) -> bool:
 
 
 func _on_match_state_received(state: Dictionary) -> void:
+	var initial_snapshot := match_version == 0
 	var prev_round := current_round
 	var prev_phase := current_phase
 	match_version = int(state.get("version", 0))
@@ -729,8 +771,27 @@ func _on_match_state_received(state: Dictionary) -> void:
 	planning_bids = raw_bids if raw_bids is Dictionary else {}
 	var raw_orders: Variant = state.get("planning_orders", {})
 	server_planning_orders = raw_orders if raw_orders is Dictionary else {}
+	if is_loading_solo_save:
+		state["local_drafts"] = _loaded_drafts
+		_loaded_drafts = {}
+	if current_phase == "PLANNING" and initial_snapshot:
+		var draft_orders: Variant = state.get("local_drafts", {}).get("orders", {})
+		var restored_orders: Dictionary = draft_orders.duplicate() if draft_orders is Dictionary else {}
+		for cid in server_planning_orders:
+			if planning_bids.has(cid) or not restored_orders.has(cid):
+				restored_orders[cid] = server_planning_orders[cid]
+		for cid in restored_orders:
+			if not restored_orders[cid] is Array:
+				continue
+			var orders: Array[Dictionary] = []
+			for order in restored_orders[cid]:
+				if order is Dictionary:
+					orders.append(order.duplicate(true))
+			_planning_orders_by_country[cid] = orders
 	var raw_order_states: Variant = state.get("movement_order_states", {})
 	movement_order_states = raw_order_states if raw_order_states is Dictionary else {}
+	var raw_pin_info: Variant = state.get("movement_pin_info", {})
+	movement_pin_info = raw_pin_info if raw_pin_info is Dictionary else {}
 	var active_mv: Variant = state.get("active_movement_country")
 	active_movement_country = str(active_mv) if active_mv != null else ""
 	var raw_carrier: Variant = state.get("carrier_pending_fleets", [])
@@ -764,6 +825,8 @@ func _on_match_state_received(state: Dictionary) -> void:
 	var raw_traded: Variant = state.get("round_traded_countries", [])
 	round_traded_countries = raw_traded if raw_traded is Array else []
 	is_multiplayer_match = is_multiplayer_match or bool(state.get("is_multiplayer", false))
+	if _game_client != null and "is_room_host" in _game_client:
+		is_room_host = bool(_game_client.is_room_host)
 	var raw_cs: Variant = state.get("combat_sessions", {})
 	combat_sessions = raw_cs if raw_cs is Dictionary else {}
 	var raw_win: Variant = state.get("game_winner")
@@ -779,6 +842,22 @@ func _on_match_state_received(state: Dictionary) -> void:
 					owned_country_ids.append(str(cid_k))
 		if not owned_country_ids.is_empty() and not owned_country_ids.has(selected_country_id):
 			selected_country_id = owned_country_ids[0]
+	elif is_loading_solo_save:
+		is_loading_solo_save = false
+		var raw_c_solo: Variant = state.get("countries", {})
+		if raw_c_solo is Dictionary and not raw_c_solo.is_empty():
+			var first_cid := str(state.get("selected_country_id", raw_c_solo.keys()[0]))
+			selected_country_id = first_cid
+			var sc_loaded: String = str(state.get("scenario_id", get_selected_scenario_id()))
+			var focus_tid: String = str(COUNTRY_FOCUS_TILES.get(first_cid, ""))
+			if sc_loaded == "war_in_the_pacific":
+				if first_cid == "USA":
+					focus_tid = "U3"
+				elif first_cid == "UK":
+					focus_tid = "B18"
+			if not focus_tid.is_empty():
+				_focus_camera_on_tile(focus_tid)
+			country_selected.emit(selected_country_id)
 	if current_phase != "PRODUCTION":
 		selected_production_troop = ""
 	if not _can_reorganize_units() and not _refit_selected_units.is_empty():
@@ -845,6 +924,9 @@ func _on_match_state_received(state: Dictionary) -> void:
 			if entry is Dictionary:
 				if entry.get("stockpile") is Dictionary:
 					_country_stockpiles[country_id] = entry["stockpile"]
+				var exp_inc: Variant = entry.get("expected_income", entry.get("income", null))
+				if exp_inc is Dictionary:
+					_country_incomes[country_id] = exp_inc
 				_country_morale[country_id] = {
 					"status": str(entry.get("status", "start")),
 					"stress": int(entry.get("stress", 0)),
@@ -1771,7 +1853,7 @@ func execute_next_movement_order() -> void:
 			return
 
 
-func execute_movement_order(order_index: int) -> void:
+func execute_movement_order(order_index: int, leave_strength: Dictionary = {}) -> void:
 	if current_phase != "MOVEMENT" or active_movement_country.is_empty():
 		return
 	if active_movement_country != selected_country_id:
@@ -1780,7 +1862,21 @@ func execute_movement_order(order_index: int) -> void:
 	if order_index < 0 or order_index >= states.size():
 		return
 	if str(states[order_index]) == "pending":
-		_game_client.execute_movement_order(selected_country_id, order_index)
+		var key_str: String = str(order_index)
+		if leave_strength.is_empty() and movement_pin_info.has(key_str):
+			var p_v: Variant = movement_pin_info[key_str]
+			if p_v is Dictionary:
+				var p_info: Dictionary = p_v
+				var str_v: Variant = p_info.get("strength", {})
+				var str_map: Dictionary = str_v if str_v is Dictionary else {}
+				var distinct_types := 0
+				for k in str_map.keys():
+					if int(str_map.get(k, 0)) > 0:
+						distinct_types += 1
+				if distinct_types >= 2:
+					pin_leave_choice_requested.emit(order_index, p_info)
+					return
+		_game_client.execute_movement_order(selected_country_id, order_index, leave_strength)
 
 
 func skip_movement_order(order_index: int) -> void:
