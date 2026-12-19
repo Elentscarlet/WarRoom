@@ -283,11 +283,8 @@ def _auto_allocate_hits(raw_hits: dict[str, int], side_tokens: list[dict], stage
                 if len(slot_keys) == 1:
                     min_hp = min(int(tok["hp"]) for tok in valid_toks)
                     min_hp_toks = [tok for tok in valid_toks if int(tok["hp"]) == min_hp]
-                    distinct_targets = {
-                        (tok["country_id"], tok["unit_id"], int(tok["hp"]), int(tok["max_hp"]))
-                        for tok in min_hp_toks
-                    }
-                    if len(distinct_targets) > 1:
+                    distinct_countries = {tok["country_id"] for tok in min_hp_toks}
+                    if len(distinct_countries) > 1:
                         return hits, auto_applied
                     target = min_hp_toks[0]
                     target["hp"] = max(0, int(target["hp"]) - 1)
@@ -416,6 +413,17 @@ def set_combat_stances(session: dict, country_id: str, updates: list[dict]) -> d
     return next_session
 
 
+def _confirmed_side_counts(confirmed_countries: list[str], participants: list[str]) -> tuple[int, int]:
+    required_sides = {_side_of(cid) for cid in participants}
+    confirmed_sides = {_side_of(cid) for cid in confirmed_countries if cid in participants}
+    return len(confirmed_sides & required_sides), len(required_sides)
+
+
+def _all_sides_confirmed(confirmed_countries: list[str], participants: list[str]) -> bool:
+    done, total = _confirmed_side_counts(confirmed_countries, participants)
+    return total > 0 and done >= total
+
+
 def confirm_combat_session(
     session: dict,
     country_id: str,
@@ -434,7 +442,7 @@ def confirm_combat_session(
         conf.remove(country_id)
     next_session["confirmed_countries"] = conf
 
-    if next_session["stage"] == "setup" and set(conf) == set(next_session["participants"]):
+    if next_session["stage"] == "setup" and _all_sides_confirmed(conf, next_session["participants"]):
         by_side = _tokens_by_side(next_session)
         has_ax = len(by_side["axis"]) > 0
         has_al = len(by_side["allies"]) > 0
@@ -768,9 +776,10 @@ def roll_or_advance_combat(
             else:
                 roll_confs.append(country_id)
             next_session["roll_confirmations"] = roll_confs
-            if set(roll_confs) != set(next_session["participants"]):
+            done_sides, total_sides = _confirmed_side_counts(roll_confs, next_session["participants"])
+            if done_sides < total_sides:
                 next_session["note"] = (
-                    f"等待双方确认掷骰 ({len(roll_confs)}/{len(next_session['participants'])})"
+                    f"等待双方确认掷骰 ({done_sides}/{total_sides})"
                 )
                 return next_session, next_countries, next_tiles
             next_session["roll_confirmations"] = []
@@ -1093,7 +1102,7 @@ def assign_combat_hit(
     country_toks = [t for t in lowest_hp_toks if t["country_id"] == country_id]
     if not country_toks:
         raise ValueError(f"No valid lowest-HP target for {country_id} in selected slot.")
-    if unit_id is not None:
+    if unit_id:
         unit_toks = [t for t in country_toks if t["unit_id"] == unit_id]
         if not unit_toks:
             raise ValueError(f"No valid lowest-HP target for {country_id} unit {unit_id} in selected slot.")

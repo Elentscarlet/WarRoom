@@ -2,6 +2,7 @@
   "version": 1,
   "convoys": [
     {"country_id": "USA", "sea_tile": "A-9", "resources": {"oil": 1, "iron": 1, "osr": 3}},
-    {"country_id": "UK", "sea_tile": "A-8", "resources": {"oil": 1, "iron": 1, "osr": 1}}
+    {"country_id": "UK", "sea_tile": "A-8", "resources": {"oil": 1, "iron": 1, "osr": 1}},
+    {"country_id": "USA", "sea_tile": "A-3", "resources": {"oil": 1, "iron": 0, "osr": 1}}
   ]
 }

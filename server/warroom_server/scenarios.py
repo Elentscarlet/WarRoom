@@ -1,4 +1,6 @@
 import json
+import os
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,12 +11,34 @@ from .game.phases import OfficerAssignments, RoundState
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_SCENARIO = _PROJECT_ROOT / "warroom/data/eastern_front.json"
-DEFAULT_RAILWAYS = _PROJECT_ROOT / "warroom/data/railways.json"
-DEFAULT_PORTS = _PROJECT_ROOT / "warroom/data/ports.json"
-DEFAULT_CONVOYS = _PROJECT_ROOT / "warroom/data/convoys.json"
-DEFAULT_NEUTRALS = _PROJECT_ROOT / "warroom/data/neutrals.json"
-DEFAULT_UNITS = _PROJECT_ROOT / "warroom/data/units.json"
+
+
+def get_data_dir() -> Path:
+    """Resolve the Warroom JSON data directory for both source and frozen builds."""
+    env_dir = os.environ.get("WARROOM_DATA_DIR", "").strip()
+    if env_dir:
+        candidate = Path(env_dir).expanduser().resolve()
+        if candidate.is_dir():
+            return candidate
+    if getattr(sys, "frozen", False):
+        exe_data = Path(sys.executable).resolve().parent / "data"
+        if exe_data.is_dir():
+            return exe_data
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bundled = Path(meipass) / "warroom" / "data"
+            if bundled.is_dir():
+                return bundled
+    return _PROJECT_ROOT / "warroom" / "data"
+
+
+DATA_DIR = get_data_dir()
+DEFAULT_SCENARIO = DATA_DIR / "eastern_front.json"
+DEFAULT_RAILWAYS = DATA_DIR / "railways.json"
+DEFAULT_PORTS = DATA_DIR / "ports.json"
+DEFAULT_CONVOYS = DATA_DIR / "convoys.json"
+DEFAULT_NEUTRALS = DATA_DIR / "neutrals.json"
+DEFAULT_UNITS = DATA_DIR / "units.json"
 
 
 @dataclass
@@ -31,12 +55,26 @@ def load_setup(
     players: Mapping[str, str],
     officers: OfficerAssignments,
     *,
-    scenario_path: Path = DEFAULT_SCENARIO,
-    common_path: Path = _PROJECT_ROOT / "warroom/data/common.json",
-    board_path: Path = _PROJECT_ROOT / "warroom/data/board_tiles.json",
-    railways_path: Path = DEFAULT_RAILWAYS,
+    scenario_path: Path | None = None,
+    common_path: Path | None = None,
+    board_path: Path | None = None,
+    railways_path: Path | None = None,
 ) -> InitialSetup:
     """Build a fresh match from the scenario and its country-to-player assignments."""
+    data_dir = get_data_dir()
+    if scenario_path is None:
+        scenario_path = data_dir / "eastern_front.json"
+    if common_path is None:
+        common_path = data_dir / "common.json"
+    if board_path is None:
+        board_path = data_dir / "board_tiles.json"
+    if railways_path is None:
+        railways_path = data_dir / "railways.json"
+    ports_path = data_dir / "ports.json"
+    convoys_path = data_dir / "convoys.json"
+    neutrals_path = data_dir / "neutrals.json"
+    units_path = data_dir / "units.json"
+
     scenario = _read_config(scenario_path)
     common = _read_config(common_path)
     board = _read_config(board_path)
@@ -68,18 +106,18 @@ def load_setup(
         _enable_tile(owners, board_tiles, tile_id, None, is_sea=True)
 
     ports_by_land: dict[str, list[dict]] = {}
-    if DEFAULT_PORTS.exists():
-        for p_entry in _read_config(DEFAULT_PORTS).get("ports", []):
+    if ports_path.exists():
+        for p_entry in _read_config(ports_path).get("ports", []):
             ports_by_land.setdefault(str(p_entry["land_tile"]), []).append(p_entry)
 
     convoys_by_sea: dict[str, list[dict]] = {}
-    if DEFAULT_CONVOYS.exists():
-        for c_entry in _read_config(DEFAULT_CONVOYS).get("convoys", []):
+    if convoys_path.exists():
+        for c_entry in _read_config(convoys_path).get("convoys", []):
             convoys_by_sea.setdefault(str(c_entry["sea_tile"]), []).append(c_entry)
 
     neutrals_by_tile: dict[str, dict] = {}
-    if DEFAULT_NEUTRALS.exists():
-        neutrals_by_tile = dict(_read_config(DEFAULT_NEUTRALS).get("neutrals", {}))
+    if neutrals_path.exists():
+        neutrals_by_tile = dict(_read_config(neutrals_path).get("neutrals", {}))
 
     tiles = {
         tile_id: _make_tile(
@@ -101,8 +139,8 @@ def load_setup(
                 tiles[sea_b].neighbor_ids.append(sea_a)
 
     global_units_by_country: dict[str, list[dict]] = {}
-    if DEFAULT_UNITS.exists():
-        global_units_by_country = dict(_read_config(DEFAULT_UNITS).get("units", {}))
+    if units_path.exists():
+        global_units_by_country = dict(_read_config(units_path).get("units", {}))
 
     countries: dict[str, Country] = {}
     units: dict[tuple[str, str], Unit] = {}

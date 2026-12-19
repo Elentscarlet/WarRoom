@@ -12,7 +12,7 @@ const DEFAULT_PORT := 8765
 const INITIAL_SPAWN_DELAY := 0.35
 const RETRY_INTERVAL := 0.2
 const ATTEMPT_TIMEOUT := 1.0
-const CONNECT_TIMEOUT := 8.0
+const CONNECT_TIMEOUT := 15.0
 
 var target_host := DEFAULT_HOST
 var target_port := DEFAULT_PORT
@@ -515,25 +515,54 @@ func _connect_once() -> void:
 
 func _spawn_local_server() -> void:
 	_spawned_server = true
-	var root_dir := ProjectSettings.globalize_path("res://").path_join("..").simplify_path()
-	var script_path := root_dir.path_join("server/warroom_server/__main__.py")
 	var bind_host := spawn_bind_host
-	var server_args := [script_path, "--host", bind_host, "--port", str(target_port)]
+	var bin_args := PackedStringArray(["--host", bind_host, "--port", str(target_port)])
 
-	for candidate: Array in _python_candidates(root_dir):
-		var executable: String = candidate[0]
-		var prefix_args: Array = candidate[1]
-		var args := PackedStringArray()
-		for arg in prefix_args:
-			args.append(str(arg))
-		for arg in server_args:
-			args.append(str(arg))
-		_server_pid = OS.create_process(executable, args)
+	# 1. Packaged build: prefer standalone bundled warroom-server binary next to the game executable.
+	for server_bin: String in _bundled_server_candidates():
+		_server_pid = OS.create_process(server_bin, bin_args)
 		if _server_pid > 0:
 			return
 
+	# 2. Development fallback: run server/warroom_server/__main__.py via local Python.
+	var root_dir := ProjectSettings.globalize_path("res://").path_join("..").simplify_path()
+	var script_path := root_dir.path_join("server/warroom_server/__main__.py")
+	if FileAccess.file_exists(script_path):
+		var server_args := [script_path, "--host", bind_host, "--port", str(target_port)]
+		for candidate: Array in _python_candidates(root_dir):
+			var executable: String = candidate[0]
+			var prefix_args: Array = candidate[1]
+			var args := PackedStringArray()
+			for arg in prefix_args:
+				args.append(str(arg))
+			for arg in server_args:
+				args.append(str(arg))
+			_server_pid = OS.create_process(executable, args)
+			if _server_pid > 0:
+				return
+
 	_connecting = false
-	request_failed.emit("启动本地 Python 结算服务失败")
+	request_failed.emit("启动本地结算服务失败（未找到内置 warroom-server 或 Python 环境）")
+
+
+func _bundled_server_candidates() -> Array[String]:
+	var candidates: Array[String] = []
+	var env_bin := OS.get_environment("WARROOM_SERVER_BIN").strip_edges()
+	if not env_bin.is_empty() and FileAccess.file_exists(env_bin):
+		candidates.append(env_bin)
+
+	var exe_dir := OS.get_executable_path().get_base_dir()
+	var bin_name := "warroom-server.exe" if OS.get_name() == "Windows" else "warroom-server"
+	var rel_paths := [
+		bin_name,
+		"server".path_join(bin_name),
+		"warroom-server".path_join(bin_name),
+	]
+	for rel: String in rel_paths:
+		var full_path := exe_dir.path_join(rel)
+		if FileAccess.file_exists(full_path):
+			candidates.append(full_path)
+	return candidates
 
 
 func _python_candidates(root_dir: String) -> Array[Array]:

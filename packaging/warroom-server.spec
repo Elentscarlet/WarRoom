@@ -1,0 +1,63 @@
+# -*- mode: python ; coding: utf-8 -*-
+
+from pathlib import Path
+
+ROOT = Path(SPECPATH).resolve().parent
+DATA_DIR = ROOT / "warroom" / "data"
+
+datas = [
+    (str(p), "warroom/data")
+    for p in sorted(DATA_DIR.glob("*.json"))
+]
+
+a = Analysis(
+    [str(ROOT / "packaging" / "server_entry.py")],
+    pathex=[str(ROOT)],
+    binaries=[],
+    datas=datas,
+    hiddenimports=[
+        "server.warroom_server.transport",
+        "server.warroom_server.scenarios",
+        "server.warroom_server.game.engine",
+        "server.warroom_server.game.models",
+        "server.warroom_server.game.phases",
+        "server.warroom_server.game.state",
+        "server.warroom_server.game.economy",
+        "server.warroom_server.game.movement",
+        "server.warroom_server.game.combat_session",
+        "server.warroom_server.game.refit",
+        "server.warroom_server.game.morale",
+        "server.warroom_server.game.production",
+    ],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=["numpy", "PIL", "shapely", "tkinter", "unittest", "pydoc", "test"],
+    noarchive=False,
+)
+
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="warroom-server",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="warroom-server",
+)

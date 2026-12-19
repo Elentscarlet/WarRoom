@@ -1,9 +1,46 @@
+import json
 import unittest
+from dataclasses import replace
 
 from server.warroom_server.game.economy import settle_economy
 from server.warroom_server.game.models import Resources
 from server.warroom_server.game.phases import OfficerAssignments, Phase
-from server.warroom_server.scenarios import load_setup
+from server.warroom_server.game.production import assign_production_unit
+from server.warroom_server.game.refit import deploy_create_unit
+from server.warroom_server.scenarios import DATA_DIR, load_setup
+
+
+class NavalProductionTests(unittest.TestCase):
+    def test_ports_outside_scenario_reject_ships_but_allow_infantry(self):
+        for scenario, cid, tid in [
+            ("eastern_front", "SOV", "R16"),
+            ("war_in_europe", "SOV", "R16"),
+            ("war_in_the_pacific", "USA", "U2"),
+        ]:
+            with self.subTest(scenario=scenario, tile=tid):
+                path = DATA_DIR / f"{scenario}.json"
+                players = dict.fromkeys(json.loads(path.read_text(encoding="utf-8-sig"))["countries"], "p1")
+                setup = load_setup(players, OfficerAssignments("p1"), scenario_path=path)
+                state = replace(setup.round_state, phase=Phase.PRODUCTION)
+                pool = {cid: {"CR": 1, "inf": 1}}
+                with self.assertRaisesRegex(ValueError, "enabled sea region"):
+                    assign_production_unit(state, setup.countries, setup.tiles, pool, {}, cid, tid, "CR")
+                _, pending = assign_production_unit(state, setup.countries, setup.tiles, pool, {}, cid, tid, "inf")
+                self.assertEqual(pending[cid][tid], {"inf": 1})
+
+    def test_ship_deploys_to_active_port_sea(self):
+        setup = load_setup({"GER": "p1", "SOV": "p2"}, OfficerAssignments("p1"))
+        _, pending = assign_production_unit(
+            replace(setup.round_state, phase=Phase.PRODUCTION), setup.countries,
+            setup.tiles, {"GER": {"CR": 1}}, {}, "GER", "G1", "CR",
+        )
+        _, units, remaining = deploy_create_unit(
+            replace(setup.round_state, phase=Phase.REFIT_DEPLOY), setup.countries,
+            setup.units, pending, "GER", "G1", {"CR": 1}, tiles=setup.tiles,
+        )
+        new_key, = units.keys() - setup.units.keys()
+        self.assertEqual(units[new_key].tile_id, "A-5")
+        self.assertFalse(remaining["GER"])
 
 
 class EasternFrontTests(unittest.TestCase):

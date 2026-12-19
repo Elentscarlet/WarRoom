@@ -4,6 +4,7 @@ from dataclasses import replace
 from .models import Country, Resources, Tile, Unit, UnitType
 from .movement import AXIS_COUNTRIES, are_enemies
 from .phases import Phase, RoundState
+from .refit import naval_deploy_sea_tiles
 
 UNIT_PRODUCTION_COSTS: dict[str, Resources] = {
     "inf": Resources(oil=0, iron=0, osr=2),
@@ -146,8 +147,8 @@ def assign_production_unit(
     )
     if not tile.can_produce_units and not can_chn_mobilize:
         raise ValueError(f"Tile {tile_id!r} cannot produce units for {country_id}.")
-    if troop in ("BB", "CV", "CR", "SS") and not tile.ports:
-        raise ValueError(f"Naval units require a port in {tile_id!r}.")
+    if troop in ("BB", "CV", "CR", "SS") and not naval_deploy_sea_tiles(tile_id, tiles):
+        raise ValueError(f"Naval units require a port with an enabled sea region in {tile_id!r}.")
     if tile.in_conflict:
         raise ValueError(f"Tile {tile_id!r} is in conflict.")
     if count <= 0:

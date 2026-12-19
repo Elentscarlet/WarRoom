@@ -1,0 +1,8 @@
+# Build & release outputs
+build/
+dist/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.spec.bak

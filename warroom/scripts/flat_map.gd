@@ -122,8 +122,8 @@ const RENDER_ORDER := {
 
 const FACTION_PALETTES := {
 	"USA": {
-		"fill": Color(0.28, 0.56, 0.34, 0.16),
-		"border": Color(0.55, 0.88, 0.60, 0.85),
+		"fill": Color(0.20, 0.44, 0.74, 0.18),
+		"border": Color(0.46, 0.74, 0.98, 0.88),
 	},
 	"UK": {
 		"fill": Color(0.68, 0.56, 0.34, 0.16),
@@ -134,8 +134,8 @@ const FACTION_PALETTES := {
 		"border": Color(0.78, 0.83, 0.87, 0.85),
 	},
 	"Italy": {
-		"fill": Color(0.49, 0.58, 0.29, 0.17),
-		"border": Color(0.75, 0.88, 0.48, 0.85),
+		"fill": Color(0.42, 0.54, 0.22, 0.18),
+		"border": Color(0.72, 0.86, 0.40, 0.88),
 	},
 	"USSR": {
 		"fill": Color(0.62, 0.30, 0.28, 0.17),
@@ -150,8 +150,12 @@ const FACTION_PALETTES := {
 		"border": Color(0.96, 0.80, 0.42, 0.88),
 	},
 	"Neutral": {
-		"fill": Color(0.72, 0.70, 0.63, 0.13),
-		"border": Color(0.88, 0.86, 0.78, 0.78),
+		"fill": Color(0.64, 0.64, 0.62, 0.15),
+		"border": Color(0.80, 0.80, 0.78, 0.78),
+	},
+	"ProAlliedNeutral": {
+		"fill": Color(0.32, 0.72, 0.52, 0.18),
+		"border": Color(0.56, 0.92, 0.72, 0.86),
 	},
 	"Impassable": {
 		"fill": Color(0.80, 0.78, 0.72, 0.14),
@@ -164,14 +168,15 @@ const FACTION_PALETTES := {
 }
 
 const TILE_ID_FACTION_COLORS := {
-	"USA": Color("2f663cf0"),
+	"USA": Color("26528af0"),
 	"UK": Color("8d6e35f0"),
 	"Germany": Color("3b443ef0"),
 	"Italy": Color("4a6128f0"),
 	"USSR": Color("8f2d2af0"),
 	"Japan": Color("963b22f0"),
 	"China": Color("997324f0"),
-	"Neutral": Color("5a574df0"),
+	"Neutral": Color("5c5c5af0"),
+	"ProAlliedNeutral": Color("2f7352f0"),
 }
 
 const INACTIVE_PALETTE := {
@@ -285,8 +290,10 @@ var _bombed_tiles: Dictionary = {}
 var _convoys_by_sea: Dictionary = {}
 var _neutrals_by_tile: Dictionary = {}
 var _hovered_stacked_unit: Dictionary = {}
+var _hovered_compact_key := ""
 var _unit_selection_phase := 0.0
 var _drawn_unit_cards: Array[Dictionary] = []
+var _drawn_compact_badges: Array[Dictionary] = []
 var _drawn_conflict_tokens: Array[Dictionary] = []
 var _confirmed_conflict_tiles: Dictionary = {}
 var _refit_selected_units: Array[Dictionary] = []
@@ -317,6 +324,20 @@ var _edit_snap_point := Vector2.INF
 var _edit_box_active := false
 var _edit_box_start := Vector2.ZERO
 var _edit_box_end := Vector2.ZERO
+
+
+func _enter_tree() -> void:
+	# Initialize multiplayer flags before child HUD._ready() runs.
+	var tree := get_tree()
+	if tree != null and tree.has_meta("multiplayer_client"):
+		var shared_client: Variant = tree.get_meta("multiplayer_client")
+		if shared_client is Node and is_instance_valid(shared_client):
+			_game_client = shared_client
+			is_solo_mode = false
+			is_multiplayer_match = true
+			my_player_id = str(tree.get_meta("multiplayer_player_id", ""))
+			if my_player_id.is_empty() and "my_player_id" in _game_client:
+				my_player_id = str(_game_client.my_player_id)
 
 
 func _ready() -> void:
@@ -373,14 +394,15 @@ func _ready() -> void:
 			_on_match_state_received(init_st)
 			if not owned_country_ids.is_empty():
 				selected_country_id = owned_country_ids[0]
-				var focus_tid := str(COUNTRY_FOCUS_TILES.get(selected_country_id, ""))
+				var sc_now: String = get_selected_scenario_id()
+				var focus_tid: String = str(COUNTRY_FOCUS_TILES.get(selected_country_id, ""))
+				if sc_now == "war_in_the_pacific":
+					if selected_country_id == "USA":
+						focus_tid = "U3"
+					elif selected_country_id == "UK":
+						focus_tid = "B18"
 				if not focus_tid.is_empty():
-					var ft := get_tile(focus_tid)
-					if not ft.is_empty():
-						var center_ll: Vector2 = ft["center"]
-						_camera.position = lonlat_to_map(center_ll.x, center_ll.y)
-						_clamp_camera()
-						_refresh_camera_view()
+					_focus_camera_on_tile(focus_tid)
 				country_selected.emit(selected_country_id)
 
 
@@ -570,7 +592,7 @@ func resolve_tile_battle(tile_id: String, surviving_units: Array) -> void:
 		_game_client.resolve_tile_battle(tile_id, surviving_units)
 
 
-func select_country(country_id: String, focus_tile_id: String) -> bool:
+func _focus_camera_on_tile(focus_tile_id: String) -> bool:
 	var tile := get_tile(focus_tile_id)
 	if tile.is_empty():
 		return false
@@ -598,6 +620,12 @@ func select_country(country_id: String, focus_tile_id: String) -> bool:
 	_camera.zoom = Vector2.ONE * clampf(maxf(zoom, centered_zoom), _fit_zoom(), MAX_ZOOM)
 	_clamp_camera()
 	_refresh_camera_view()
+	return true
+
+
+func select_country(country_id: String, focus_tile_id: String) -> bool:
+	if not _focus_camera_on_tile(focus_tile_id):
+		return false
 	selected_country_id = country_id
 	country_selected.emit(country_id)
 	_game_client.start_solo_match(country_id, get_selected_scenario_id())
@@ -903,6 +931,7 @@ func _sync_units_from_server(raw_units: Dictionary) -> void:
 				break
 	_selected_unit = restored_sel
 	_hovered_stacked_unit = {}
+	_hovered_compact_key = ""
 	_screen_labels.queue_redraw()
 
 
@@ -931,6 +960,11 @@ func set_overlays_visible(visible_flag: bool) -> void:
 func set_labels_visible(visible_flag: bool) -> void:
 	_labels_visible = visible_flag
 	_screen_labels.queue_redraw()
+
+
+func redraw_screen_labels() -> void:
+	if _screen_labels != null:
+		_screen_labels.queue_redraw()
 
 
 func set_unit_display_mode(mode: String) -> void:
@@ -1368,12 +1402,15 @@ func _tile_under_mouse() -> Dictionary:
 
 func _update_hover() -> void:
 	var mouse := get_viewport().get_mouse_position()
-	var next_hovered_unit := _get_hovered_stacked_unit_at_screen(mouse) if get_viewport_rect().has_point(mouse) else {}
+	var in_view := get_viewport_rect().has_point(mouse)
+	var next_hovered_unit := _get_hovered_stacked_unit_at_screen(mouse) if in_view else {}
+	var next_compact_key := _get_hovered_compact_badge_key_at_screen(mouse) if in_view else ""
 	var hover_changed := (next_hovered_unit.is_empty() != _hovered_stacked_unit.is_empty()) or (
 		not next_hovered_unit.is_empty() and not _is_same_unit(next_hovered_unit, _hovered_stacked_unit)
-	)
+	) or (next_compact_key != _hovered_compact_key)
 	if hover_changed:
 		_hovered_stacked_unit = next_hovered_unit.duplicate() if not next_hovered_unit.is_empty() else {}
+		_hovered_compact_key = next_compact_key
 		_screen_labels.queue_redraw()
 
 	var tile := _tile_under_mouse()
@@ -1398,6 +1435,17 @@ func _get_hovered_stacked_unit_at_screen(screen_position: Vector2) -> Dictionary
 		if Geometry2D.is_point_in_polygon(screen_position, polygon):
 			return card["unit"]
 	return {}
+
+
+func _get_hovered_compact_badge_key_at_screen(screen_position: Vector2) -> String:
+	if _camera.zoom.x >= COMPACT_UNIT_MAX_ZOOM:
+		return ""
+	for index in range(_drawn_compact_badges.size() - 1, -1, -1):
+		var badge: Dictionary = _drawn_compact_badges[index]
+		var rect: Rect2 = badge["rect"]
+		if rect.grow(3.0).has_point(screen_position):
+			return str(badge["key"])
+	return ""
 
 
 func _tile_info(tile: Dictionary) -> Dictionary:
@@ -1591,7 +1639,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				not _edit_mode
 				and _can_reorganize_units()
 				and _press_button == MOUSE_BUTTON_LEFT
-				and (motion.ctrl_pressed or motion.shift_pressed)
+				and motion.ctrl_pressed
 				and motion.position.distance_to(_press_position) >= DRAG_THRESHOLD
 			):
 				_refit_box_active = true
@@ -1602,8 +1650,9 @@ func _unhandled_input(event: InputEvent) -> void:
 				return
 			if not _dragging and motion.position.distance_to(_press_position) >= DRAG_THRESHOLD:
 				_dragging = true
-				if not _hovered_stacked_unit.is_empty():
+				if not _hovered_stacked_unit.is_empty() or not _hovered_compact_key.is_empty():
 					_hovered_stacked_unit = {}
+					_hovered_compact_key = ""
 					_screen_labels.queue_redraw()
 			if _dragging:
 				_pan_by(motion.relative)
@@ -1664,6 +1713,10 @@ func reorder_planning_order(from_index: int, to_index: int) -> void:
 
 func is_planning_confirmed() -> bool:
 	return bool(_planning_confirmed_by_country.get(selected_country_id, false))
+
+
+func is_country_planning_confirmed(country_id: String) -> bool:
+	return bool(_planning_confirmed_by_country.get(country_id, false))
 
 
 func confirm_planning(oil_bid: int) -> void:
@@ -1747,6 +1800,39 @@ func is_carrier_fleet_available(country_id: String, unit_id: String) -> bool:
 		if entry is Dictionary and str(entry.get("country_id", "")) == country_id and str(entry.get("unit_id", "")) == unit_id:
 			return true
 	return false
+
+
+func find_unit(country_id: String, unit_id: String) -> Dictionary:
+	for tile in _tiles:
+		var u_list: Array = tile.get("units", [])
+		for u_v in u_list:
+			if u_v is Dictionary:
+				var u: Dictionary = u_v
+				if str(u.get("country_id", "")) == country_id and str(u.get("id", "")) == unit_id:
+					return u.duplicate(true)
+	return {}
+
+
+func focus_and_select_unit(country_id: String, unit_id: String) -> bool:
+	var u: Dictionary = find_unit(country_id, unit_id)
+	if u.is_empty():
+		return false
+	var tid: String = str(u.get("tile_id", ""))
+	var tile: Dictionary = get_tile(tid)
+	if tile.is_empty():
+		return false
+	var label_ll: Vector2 = tile["label"]
+	_camera.position = lonlat_to_map(label_ll.x, label_ll.y)
+	if _camera.zoom.x < 0.65:
+		var target_z: float = clampf(0.65, _fit_zoom(), MAX_ZOOM)
+		_camera.zoom = Vector2(target_z, target_z)
+	_clamp_camera()
+	_refresh_camera_view()
+	_selected_unit = u
+	_flash_times[tid] = 0.0
+	_screen_labels.queue_redraw()
+	unit_selected.emit(_selected_unit)
+	return true
 
 
 func finish_carrier_phase() -> void:
@@ -1867,8 +1953,15 @@ func execute_trade(neutral_tile_id: String, give_resource: String) -> void:
 		_game_client.execute_trade(selected_country_id, neutral_tile_id, give_resource)
 
 
+func has_production_port(tile_id: String, troop: String) -> bool:
+	return troop not in ["BB", "CV", "CR", "SS"] or not get_port_sea_tiles(tile_id).is_empty()
+
+
 func assign_production_unit(tile_id: String, troop: String, count: int = 1) -> void:
 	if current_phase == "PRODUCTION" and not selected_country_id.is_empty():
+		if not has_production_port(tile_id, troop):
+			match_error.emit("%s 没有通往当前剧本开放海域的港口，无法生产军舰" % tile_id)
+			return
 		_game_client.assign_production_unit(selected_country_id, tile_id, troop, count)
 
 
@@ -1931,7 +2024,10 @@ func _select_at(screen_position: Vector2) -> void:
 				_screen_labels.queue_redraw()
 				unit_selected.emit(_selected_unit)
 				return
-			_toggle_refit_selected_unit(clicked_air)
+			if Input.is_key_pressed(KEY_CTRL):
+				_toggle_refit_selected_unit(clicked_air)
+			else:
+				_select_single_refit_unit(clicked_air)
 			return
 		if not _selected_unit.is_empty():
 			var sel_entry := get_refit_pending_air_entry(selected_country_id, str(_selected_unit.get("id", "")))
@@ -2037,6 +2133,17 @@ func _get_conflict_token_at_screen(screen_position: Vector2) -> String:
 	return ""
 
 
+func get_port_sea_tiles(land_tile_id: String) -> Array[String]:
+	var result: Array[String] = []
+	for entry in _ports_by_land.get(land_tile_id, []):
+		if entry is Dictionary:
+			var sid: String = str(entry.get("sea_tile", ""))
+			var sea := get_tile(sid)
+			if sea.get("kind") == "sea" and sea.get("scenario_enabled", false) and not result.has(sid):
+				result.append(sid)
+	return result
+
+
 func get_sea_port_support(sea_tile_id: String) -> Dictionary:
 	var support := {"axis": false, "allies": false}
 	var axis_factions := ["Germany", "Italy", "Japan"]
@@ -2104,17 +2211,25 @@ func get_sea_port_raid_targets(sea_tile_id: String) -> Array[Dictionary]:
 			continue
 		for entry in _ports_by_land[lid]:
 			if str(entry.get("sea_tile", "")) == sea_tile_id:
+				var p_res_v: Variant = entry.get("resources", {})
+				var p_res: Dictionary = p_res_v if p_res_v is Dictionary else {}
+				if int(p_res.get("oil", 0)) + int(p_res.get("iron", 0)) + int(p_res.get("osr", 0)) <= 0:
+					continue
 				targets.append({
 					"owner": owner_cid,
 					"label": "%s港口" % str(lid),
-					"resources": entry.get("resources", {}),
+					"resources": p_res,
 				})
 	for ce in _convoys_by_sea.get(sea_tile_id, []):
 		if ce is Dictionary:
+			var c_res_v: Variant = ce.get("resources", {})
+			var c_res: Dictionary = c_res_v if c_res_v is Dictionary else {}
+			if int(c_res.get("oil", 0)) + int(c_res.get("iron", 0)) + int(c_res.get("osr", 0)) <= 0:
+				continue
 			targets.append({
 				"owner": str(ce.get("country_id", "")),
 				"label": "%s护航" % str(ce.get("country_id", "")),
-				"resources": ce.get("resources", {}),
+				"resources": c_res,
 			})
 	return targets
 
@@ -2295,10 +2410,19 @@ static func _miller_lat(y: float) -> float:
 	return rad_to_deg((atan(exp(y / 1.25)) - PI * 0.25) / 0.4)
 
 
+func _effective_tile_faction_key(tile_id: String, faction: String) -> String:
+	if faction == "Neutral" and _neutrals_by_tile.has(tile_id):
+		var n_entry: Variant = _neutrals_by_tile[tile_id]
+		if n_entry is Dictionary and bool(n_entry.get("pro_allied", false)):
+			return "ProAlliedNeutral"
+	return faction
+
+
 func _tile_palette(tile: Dictionary) -> Dictionary:
 	if not tile["scenario_enabled"] and not _edit_mode:
 		return INACTIVE_PALETTE
-	return FACTION_PALETTES.get(tile["faction"], FACTION_PALETTES["Neutral"])
+	var fkey := _effective_tile_faction_key(str(tile.get("id", "")), str(tile.get("faction", "Neutral")))
+	return FACTION_PALETTES.get(fkey, FACTION_PALETTES["Neutral"])
 
 
 func _refresh_all_tile_styles() -> void:
@@ -2335,6 +2459,7 @@ func _refresh_tile_style(id: String) -> void:
 
 func _draw_screen_labels() -> void:
 	_drawn_unit_cards.clear()
+	_drawn_compact_badges.clear()
 	_drawn_conflict_tokens.clear()
 	var viewport := get_viewport_rect()
 	var cull_rect := viewport.grow(140.0)
@@ -2365,9 +2490,11 @@ func _draw_planning_order_arrows(viewport_size: Vector2, copy_from: int, copy_to
 	var orders := get_planning_orders()
 	if orders.is_empty():
 		return
-	var arrow_col := Color("ffd43b")
 	var font := ThemeDB.fallback_font
-	for ord in orders:
+	for ord_idx in range(orders.size()):
+		var ord: Dictionary = orders[ord_idx]
+		var warn := precheck_planning_order(ord, ord_idx, orders)
+		var arrow_col := Color("ff6b6b") if not warn.is_empty() else Color("ffd43b")
 		var cid := str(ord.get("country_id", selected_country_id))
 		var from_id := str(ord.get("from_tile_id", ""))
 		var to_id := str(ord.get("to_tile_id", ""))
@@ -2435,6 +2562,153 @@ func _draw_planning_order_arrows(viewport_size: Vector2, copy_from: int, copy_to
 				_draw_label_text(font, "#" + uid, mid, 12, arrow_col, 2)
 
 
+func precheck_planning_order(order: Dictionary, order_index: int = -1, all_orders: Array = []) -> String:
+	var cid := str(order.get("country_id", selected_country_id))
+	var uid := str(order.get("unit_id", ""))
+	var from_id := str(order.get("from_tile_id", ""))
+	var to_id := str(order.get("to_tile_id", ""))
+	var unit_type := str(order.get("unit_type", ""))
+
+	if uid.is_empty() or to_id.is_empty():
+		return "指令缺少部队或目标地块"
+
+	if order_index > 0:
+		for prev_i in range(mini(order_index, all_orders.size())):
+			var prev: Dictionary = all_orders[prev_i]
+			if str(prev.get("country_id", cid)) == cid and str(prev.get("unit_id", "")) == uid:
+				return "该部队已在第 %d 条指令中行动" % (prev_i + 1)
+
+	var from_tile := get_tile(from_id)
+	var to_tile := get_tile(to_id)
+	if from_tile.is_empty():
+		return "未找到起点地块 %s" % from_id
+	if to_tile.is_empty():
+		return "未找到目标地块 %s" % to_id
+	if from_id == to_id:
+		return "起点与目标相同"
+	if not bool(to_tile.get("scenario_enabled", true)):
+		return "目标地块未在当前剧本启用"
+	if str(to_tile.get("kind", "")) == "impassable":
+		return "目标地块不可通行"
+
+	var start_sea := str(from_tile.get("kind", "")) == "sea"
+	var dest_sea := str(to_tile.get("kind", "")) == "sea"
+
+	if cid == "CHN" and unit_type == "army" and dest_sea:
+		return "中国陆军不可下海"
+
+	if unit_type == "air_force":
+		if not _precheck_step_reachable(from_id, to_id, 2, false):
+			return "超出空军2格航程"
+		return ""
+
+	if unit_type == "navy":
+		if not start_sea or not dest_sea:
+			return "海军只能在海域间移动"
+		if not _precheck_step_reachable(from_id, to_id, 2, true):
+			return "超出海军2格航程或无连通海域"
+		return ""
+
+	# Army movement precheck
+	if not start_sea and not dest_sea:
+		var neighbors: Array = from_tile.get("neighbors", [])
+		if neighbors.has(to_id):
+			return ""
+		if _precheck_railway_reachable(from_id, to_id, cid):
+			return ""
+		return "超出陆军1格移动（且无可用己方/盟友铁路连通）"
+	if not start_sea and dest_sea:
+		if not _precheck_step_reachable(from_id, to_id, 2, true):
+			return "超出陆军出海2格范围"
+		return ""
+	if start_sea and not dest_sea:
+		var neighbors: Array = from_tile.get("neighbors", [])
+		if not neighbors.has(to_id):
+			return "海上陆军仅能登陆相邻陆地"
+		return ""
+	# Sea to sea for embarked army
+	if not _precheck_step_reachable(from_id, to_id, 2, true):
+		return "超出海上2格航程"
+	return ""
+
+
+func _precheck_step_reachable(start_id: String, dest_id: String, max_steps: int, sea_only_next: bool) -> bool:
+	var queue: Array[Array] = [[start_id, 0]]
+	var visited: Dictionary = {start_id: 0}
+	while not queue.is_empty():
+		var cur: Array = queue.pop_front()
+		var cur_id: String = str(cur[0])
+		var steps: int = int(cur[1])
+		if steps >= max_steps:
+			continue
+		var tile := get_tile(cur_id)
+		var neighbors: Array = tile.get("neighbors", [])
+		for nb_v in neighbors:
+			var nb := str(nb_v)
+			var nb_tile := get_tile(nb)
+			if nb_tile.is_empty() or not bool(nb_tile.get("scenario_enabled", true)):
+				continue
+			if str(nb_tile.get("kind", "")) == "impassable":
+				continue
+			if sea_only_next and str(nb_tile.get("kind", "")) != "sea":
+				continue
+			if nb == dest_id:
+				return true
+			var next_steps := steps + 1
+			if not visited.has(nb) or int(visited[nb]) > next_steps:
+				visited[nb] = next_steps
+				queue.append([nb, next_steps])
+	return false
+
+
+func _precheck_railway_reachable(start_id: String, dest_id: String, country_id: String) -> bool:
+	if _railway_edges.is_empty():
+		return false
+	if bool(_disabled_railways.get(start_id, false)) or bool(_disabled_railways.get(dest_id, false)):
+		return false
+	var axis_factions := ["Germany", "Italy", "Japan"]
+	var allied_factions := ["USA", "UK", "USSR", "China"]
+	var is_axis := country_id in ["GER", "ITA", "JPN"]
+	var friendly_factions := axis_factions if is_axis else allied_factions
+
+	var start_tile := get_tile(start_id)
+	var dest_tile := get_tile(dest_id)
+	if not (str(start_tile.get("faction", "")) in friendly_factions) or not (str(dest_tile.get("faction", "")) in friendly_factions):
+		return false
+
+	var adj: Dictionary = {}
+	for edge in _railway_edges:
+		var a := str(edge[0])
+		var b := str(edge[1])
+		if not adj.has(a):
+			adj[a] = []
+		if not adj.has(b):
+			adj[b] = []
+		adj[a].append(b)
+		adj[b].append(a)
+
+	var queue: Array[String] = [start_id]
+	var visited: Dictionary = {start_id: true}
+	while not queue.is_empty():
+		var cur: String = str(queue.pop_front())
+		for nb_v in adj.get(cur, []):
+			var nb := str(nb_v)
+			if visited.has(nb):
+				continue
+			var nb_tile := get_tile(nb)
+			if nb_tile.is_empty() or not bool(nb_tile.get("scenario_enabled", true)):
+				continue
+			if str(nb_tile.get("kind", "")) == "sea" or bool(_disabled_railways.get(nb, false)):
+				continue
+			if not (str(nb_tile.get("faction", "")) in friendly_factions):
+				continue
+			if nb == dest_id:
+				return true
+			visited[nb] = true
+			queue.append(nb)
+	return false
+
+
 func _try_right_click_split_unit(screen_position: Vector2) -> bool:
 	if _edit_mode or not _can_reorganize_units():
 		return false
@@ -2443,6 +2717,15 @@ func _try_right_click_split_unit(screen_position: Vector2) -> bool:
 		unit_split_requested.emit(clicked_unit.duplicate(true))
 		return true
 	return false
+
+
+func _select_single_refit_unit(unit: Dictionary) -> void:
+	if _refit_selected_units.size() == 1 and _is_same_unit(_refit_selected_units[0], unit):
+		_refit_selected_units.clear()
+	else:
+		_refit_selected_units = [unit.duplicate(true)]
+	_screen_labels.queue_redraw()
+	refit_selection_changed.emit(_refit_selected_units)
 
 
 func _toggle_refit_selected_unit(unit: Dictionary) -> void:
@@ -2499,9 +2782,28 @@ func _draw_refit_selection_overlay() -> void:
 
 
 func _draw_hovered_stacked_unit_tooltip(viewport_size: Vector2) -> void:
-	if _dragging or _hovered_stacked_unit.is_empty():
+	if _dragging:
 		return
-	if _camera.zoom.x < COMPACT_UNIT_MAX_ZOOM or not _should_draw_stacked_units():
+	if _camera.zoom.x < COMPACT_UNIT_MAX_ZOOM:
+		_hovered_stacked_unit = {}
+		if _hovered_compact_key.is_empty():
+			return
+		for index in range(_drawn_compact_badges.size() - 1, -1, -1):
+			var badge: Dictionary = _drawn_compact_badges[index]
+			if str(badge["key"]) == _hovered_compact_key:
+				var anchor_rect: Rect2 = badge["rect"]
+				_screen_labels.draw_rect(anchor_rect.grow(2.0), Color("e9d5a8b8"), false, 1.8)
+				UNIT_SYMBOLS.draw_compact_group_tooltip(
+					_screen_labels, ThemeDB.fallback_font, _stat_number_font, badge["units"], anchor_rect, viewport_size
+				)
+				return
+		_hovered_compact_key = ""
+		return
+
+	_hovered_compact_key = ""
+	if _hovered_stacked_unit.is_empty():
+		return
+	if not _should_draw_stacked_units():
 		_hovered_stacked_unit = {}
 		return
 	for index in range(_drawn_unit_cards.size() - 1, -1, -1):
@@ -2643,7 +2945,8 @@ func _draw_tile_stats(tile_id: String, faction: String, economy: Dictionary, ori
 
 	var id_rect := Rect2(left, origin.y, id_width, icon_size)
 	var backdrop_inset := icon_size * 0.07
-	var id_bg: Color = TILE_ID_FACTION_COLORS.get(faction, Color("0b0f14e8"))
+	var fkey := _effective_tile_faction_key(tile_id, faction)
+	var id_bg: Color = TILE_ID_FACTION_COLORS.get(fkey, Color("0b0f14e8"))
 	_screen_labels.draw_rect(id_rect.grow(-backdrop_inset), id_bg)
 	_screen_labels.draw_texture_rect(TILE_ID_FRAME, id_rect, false)
 	_draw_label_text(_stat_number_font, tile_id, id_rect.get_center(), id_font_size, Color.WHITE, 2)
@@ -2738,8 +3041,6 @@ func _draw_coastline_ports(viewport: Rect2, copy_from: int, copy_to: int) -> voi
 			if zoom >= 0.22 and not res_items.is_empty():
 				var row_w := res_items.size() * (res_sz + 2.0) - 2.0
 				var row_origin := Vector2(screen.x - row_w * 0.5, port_rect.end.y + 3.0)
-				var bg_rect := Rect2(row_origin - Vector2(4.0, 2.0), Vector2(row_w + 8.0, res_sz + 4.0))
-				_screen_labels.draw_rect(bg_rect, Color("081420d8"))
 				_draw_resource_icon_row(res_items, row_origin, res_sz)
 
 
@@ -2884,11 +3185,21 @@ func _draw_compact_units(units: Array, origin: Vector2) -> void:
 	var groups := {}
 	for unit in units:
 		var is_cv := bool(unit.get("is_carrier_air", false))
-		var key := "%s:%s:%s" % [unit["country_id"], unit["unit_type"], "cv" if is_cv else "std"]
+		var is_pending := bool(unit.get("is_pending_production", false))
+		var key := "%s:%s:%s:%s" % [unit["country_id"], unit["unit_type"], "cv" if is_cv else "std", "p" if is_pending else "a"]
 		if groups.has(key):
 			groups[key]["count"] += 1
+			groups[key]["units"].append(unit)
 		else:
-			groups[key] = {"type": unit["unit_type"], "country": unit["country_id"], "count": 1, "is_cv": is_cv}
+			groups[key] = {
+				"key": key,
+				"type": unit["unit_type"],
+				"country": unit["country_id"],
+				"count": 1,
+				"is_cv": is_cv,
+				"tile_id": str(unit.get("tile_id", "")),
+				"units": [unit],
+			}
 	var c_scale := _compact_scale()
 	var badge_size := clampf(24.0 * 0.85 * c_scale, 9.0, 20.4)
 	var gap := maxf(2.0, 4.0 * 0.85 * c_scale)
@@ -2901,6 +3212,11 @@ func _draw_compact_units(units: Array, origin: Vector2) -> void:
 		)
 		if bool(group.get("is_cv", false)):
 			_screen_labels.draw_rect(Rect2(rect.position.x + 2.0, rect.end.y - 3.5, rect.size.x - 4.0, 2.5), Color("38bdf8"))
+		_drawn_compact_badges.append({
+			"key": "%s|%s|%d" % [str(group["tile_id"]), str(group["key"]), roundi(rect.position.x)],
+			"rect": rect,
+			"units": group["units"],
+		})
 		left += badge_size + gap
 
 

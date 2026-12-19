@@ -14,6 +14,15 @@ const COUNTRY_LABELS := {
 	"USA": "美国",
 	"CHN": "中国",
 }
+const COUNTRY_FLAG_TEXTURES := {
+	"GER": preload("res://assets/flags/Flag_of_Germany_(1935–1945).svg"),
+	"ITA": preload("res://assets/flags/Flag_of_Italy_(1861–1946).svg"),
+	"JPN": preload("res://assets/flags/Flag_of_Japan_(1870–1999).svg"),
+	"CHN": preload("res://assets/flags/Flag_of_the_Republic_of_China.svg"),
+	"SOV": preload("res://assets/flags/Flag_of_the_Soviet_Union_(1936_–_1955).svg"),
+	"UK": preload("res://assets/flags/Flag_of_the_United_Kingdom_(3-5).svg"),
+	"USA": preload("res://assets/flags/Flag_of_the_United_States_(1912-1959).svg"),
+}
 const SCENARIO_LABELS := {
 	"eastern_front": "东线战场",
 	"war_in_europe": "欧洲战场",
@@ -56,7 +65,7 @@ func _ready() -> void:
 	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(460.0, 0.0)
+	panel.custom_minimum_size = Vector2(540.0, 0.0)
 	panel.add_theme_stylebox_override(
 		"panel", _box(Color("0b1824f5"), Color("435764"), 32.0, 26.0)
 	)
@@ -393,16 +402,77 @@ func _refresh_lobby_ui() -> void:
 		if claimed:
 			owner_name = str(players.get(str(owner_pid), str(owner_pid)))
 		var btn := Button.new()
-		btn.text = "%s (%s)" % [str(COUNTRY_LABELS.get(cid, cid)), owner_name]
-		btn.custom_minimum_size = Vector2(180.0, 40.0)
+		btn.text = ""
+		btn.clip_contents = true
+		btn.tooltip_text = "%s（%s）" % [str(COUNTRY_LABELS.get(cid, cid)), owner_name]
+		btn.custom_minimum_size = Vector2(200.0, 112.0)
 		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		btn.add_theme_font_size_override("font_size", 14)
-		var mine := claimed and str(owner_pid) == my_pid
+		btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		var mine: bool = claimed and str(owner_pid) == my_pid
 		btn.disabled = claimed and not mine and not is_host
-		if mine:
-			btn.add_theme_color_override("font_color", Color("8ce99a"))
-		var target_cid := cid
-		var will_claim := not mine
+		var border_col: Color = Color("51cf66") if mine else (Color("e9d5a8") if claimed else Color("738f98"))
+		var btn_style := StyleBoxFlat.new()
+		btn_style.bg_color = Color("0e1e2e")
+		btn_style.border_color = border_col
+		btn_style.set_border_width_all(2)
+		btn_style.set_corner_radius_all(6)
+		btn_style.set_content_margin_all(0)
+		btn.add_theme_stylebox_override("normal", btn_style)
+		var hover_style: StyleBoxFlat = btn_style.duplicate() as StyleBoxFlat
+		hover_style.border_color = Color("ffd43b") if not mine else Color("8ce99a")
+		btn.add_theme_stylebox_override("hover", hover_style)
+		btn.add_theme_stylebox_override("pressed", hover_style)
+		btn.add_theme_stylebox_override("disabled", btn_style)
+
+		if COUNTRY_FLAG_TEXTURES.has(cid):
+			var flag := TextureRect.new()
+			flag.texture = COUNTRY_FLAG_TEXTURES[cid] as Texture2D
+			flag.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+			flag.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+			flag.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
+			flag.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			flag.modulate = Color(0.62, 0.62, 0.62, 1.0) if btn.disabled else Color.WHITE
+			btn.add_child(flag)
+			flag.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+			flag.offset_left = 2.0
+			flag.offset_top = 2.0
+			flag.offset_right = -2.0
+			flag.offset_bottom = -2.0
+
+		var overlay_bar := ColorRect.new()
+		overlay_bar.color = Color("081420c8")
+		overlay_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		btn.add_child(overlay_bar)
+		overlay_bar.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
+		overlay_bar.offset_left = 2.0
+		overlay_bar.offset_right = -2.0
+		overlay_bar.offset_top = -26.0
+		overlay_bar.offset_bottom = -2.0
+
+		var lbl := Label.new()
+		lbl.text = owner_name
+		lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		lbl.add_theme_font_size_override("font_size", 14)
+		var lbl_col: Color = Color("8ce99a") if mine else (Color("c9d5d9") if claimed else Color("e4edf0"))
+		lbl.add_theme_color_override("font_color", lbl_col)
+		overlay_bar.add_child(lbl)
+		lbl.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+		var frame_border := Panel.new()
+		frame_border.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var frame_sb := StyleBoxFlat.new()
+		frame_sb.draw_center = false
+		frame_sb.border_color = border_col
+		frame_sb.set_border_width_all(2)
+		frame_sb.set_corner_radius_all(6)
+		frame_border.add_theme_stylebox_override("panel", frame_sb)
+		btn.add_child(frame_border)
+		frame_border.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+		var target_cid: String = cid
+		var will_claim: bool = not mine
 		btn.pressed.connect(func() -> void:
 			if _net_client != null:
 				_net_client.select_room_country(target_cid, will_claim)

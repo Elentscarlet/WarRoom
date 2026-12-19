@@ -477,10 +477,12 @@ func is_tile_fully_confirmed(tile_id: String) -> bool:
 	if not (participants is Array) or participants.is_empty():
 		return false
 	var conf: Dictionary = _confirmed_by_tile.get(tile_id, {})
+	var confirmed: Array = []
 	for cid in participants:
-		if not bool(conf.get(str(cid), false)):
-			return false
-	return true
+		if bool(conf.get(str(cid), false)):
+			confirmed.append(cid)
+	var required := _count_distinct_sides(participants)
+	return required > 0 and _count_distinct_sides(confirmed) == required
 
 
 func open_battle(tile_info: Dictionary, is_sea: bool, units: Array, my_country_id: String) -> void:
@@ -823,8 +825,11 @@ func _refresh_all() -> void:
 			_roll_btn.disabled = false
 			if multiplayer_mode and not solo_hotseat:
 				var rconfs: Array = st_dict.get("roll_confirmations", [])
-				var p_cnt := maxi(1, (_participants_by_tile.get(_current_tile_id, []) as Array).size())
-				_roll_btn.text = ("取消掷骰 (%d/%d)" if rconfs.has(_my_country_id) else "确认掷骰 (%d/%d)") % [rconfs.size(), p_cnt]
+				var parts: Array = _participants_by_tile.get(_current_tile_id, [])
+				var total_sides := _count_distinct_sides(parts)
+				var done_sides := _count_distinct_sides(rconfs)
+				var my_side_done := _side_confirmed_in(rconfs, my_side)
+				_roll_btn.text = ("取消掷骰 (%d/%d)" if rconfs.has(_my_country_id) else ("盟友已确认掷骰 (%d/%d)" if my_side_done else "确认掷骰 (%d/%d)")) % [done_sides, maxi(1, total_sides)]
 			else:
 				_roll_btn.text = "掷骰计算"
 		elif not any_pending:
@@ -937,15 +942,17 @@ func _refresh_all() -> void:
 				_hits_box.add_child(wait_lbl)
 		if not _pending_target_choices.is_empty():
 			var pick_lbl := Label.new()
-			pick_lbl.text = " · 选择目标国家/编队:"
+			pick_lbl.text = " · 选择目标国家:"
 			pick_lbl.add_theme_font_size_override("font_size", 11)
 			pick_lbl.add_theme_color_override("font_color", Color("ffd43b"))
 			_hits_box.add_child(pick_lbl)
 			for ch_opt in _pending_target_choices:
 				var opt_btn := Button.new()
-				opt_btn.text = "%s #%s (%d/%d)" % [str(ch_opt["country_id"]), str(ch_opt["unit_id"]), int(ch_opt["hp"]), int(ch_opt["max_hp"])]
-				opt_btn.custom_minimum_size = Vector2(96.0, 24.0)
-				opt_btn.add_theme_font_size_override("font_size", 10)
+				var opt_cid: String = str(ch_opt["country_id"])
+				var opt_name: String = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(opt_cid, opt_cid))
+				opt_btn.text = "%s (%d/%d)" % [opt_name, int(ch_opt["hp"]), int(ch_opt["max_hp"])]
+				opt_btn.custom_minimum_size = Vector2(88.0, 24.0)
+				opt_btn.add_theme_font_size_override("font_size", 11)
 				opt_btn.pressed.connect(func() -> void:
 					_pending_target_choices.clear()
 					_commit_hit_on_target(st_dict, ch_opt)
@@ -1051,6 +1058,28 @@ func _refresh_all() -> void:
 	# Sync slot controls
 	_refresh_repair_bar(stage, my_side)
 	var all_toks: Array = _placements_by_tile.get(_current_tile_id, [])
+	var hit_target_side: String = ""
+	var hit_target_color: String = ""
+	var escort_only_highlight: bool = false
+	if not _repair_mode and stage in ["air", "bombing", "surface"] and bool(st_dict.get("rolled", false)):
+		var pet_v: Variant = st_dict.get("pending_escort_target", null)
+		var pet_side: String = str((pet_v as Dictionary).get("side", "")) if (stage == "surface" and pet_v is Dictionary) else ""
+		if pet_side == my_side:
+			hit_target_side = my_side
+			hit_target_color = str((pet_v as Dictionary).get("color", ""))
+			escort_only_highlight = true
+		elif pet_side == enemy_side:
+			if solo_hotseat:
+				hit_target_side = enemy_side
+				hit_target_color = str((pet_v as Dictionary).get("color", ""))
+				escort_only_highlight = true
+		elif _total_hits(attack_hits) > 0:
+			hit_target_side = enemy_side
+			hit_target_color = active_color if int(attack_hits.get(active_color, 0)) > 0 else _first_hit_color(attack_hits)
+		elif _total_hits(my_hits) > 0 and solo_hotseat:
+			hit_target_side = my_side
+			hit_target_color = active_color if int(my_hits.get(active_color, 0)) > 0 else _first_hit_color(my_hits)
+
 	for slot in _slot_controls:
 		slot.my_country_id = _my_country_id
 		slot.locked = locked or not is_participant
@@ -1064,21 +1093,24 @@ func _refresh_all() -> void:
 			and slot.side == my_side
 			and COMBAT.pick_repairable_token_index(typed, _my_country_id) >= 0
 		)
-		slot.hit_target_valid = (
-			not _repair_mode
-			and stage in ["air", "bombing", "surface"]
-			and bool(st_dict.get("rolled", false))
-			and slot.side == my_side
-			and not active_color.is_empty()
-			and COMBAT.pick_lowest_hp_token_index(typed, active_color, stage) >= 0
-		)
+		var slot_can_hit: bool = false
+		if not hit_target_side.is_empty() and slot.side == hit_target_side and not hit_target_color.is_empty():
+			if escort_only_highlight:
+				slot_can_hit = (
+					slot.troop == "CR"
+					and slot.stance == "护航"
+					and COMBAT.pick_lowest_hp_token_index(typed, hit_target_color, stage, true) >= 0
+				)
+			else:
+				slot_can_hit = COMBAT.pick_lowest_hp_token_index(typed, hit_target_color, stage, false) >= 0
+		slot.hit_target_valid = slot_can_hit
 		slot.queue_redraw()
 
 	var should_highlight := false
 	if stage == "setup":
 		should_highlight = not locked
 	elif stage in ["air", "bombing", "surface"]:
-		should_highlight = _total_hits(my_hits) > 0
+		should_highlight = not hit_target_side.is_empty()
 	if not _current_tile_id.is_empty():
 		conflict_confirmation_changed.emit(_current_tile_id, not should_highlight)
 
@@ -1617,16 +1649,16 @@ func _on_click_slot(side: String, troop: String, stance: String) -> void:
 			if COMBAT.can_hit_token(active_color, t, stage, false):
 				min_hp = mini(min_hp, int(t.get("hp", 0)))
 		var distinct_opts: Array[Dictionary] = []
-		var seen_keys := {}
+		var seen_countries: Dictionary = {}
 		for t in slot_tokens:
 			if int(t.get("hp", 0)) == min_hp and COMBAT.can_hit_token(active_color, t, stage, false):
-				var dk := "%s:%s" % [str(t.get("country_id", "")), str(t.get("unit_id", ""))]
-				if not seen_keys.has(dk):
-					seen_keys[dk] = true
+				var t_cid: String = str(t.get("country_id", ""))
+				if not seen_countries.has(t_cid):
+					seen_countries[t_cid] = true
 					distinct_opts.append({
 						"side": side,
-						"country_id": str(t.get("country_id", "")),
-						"unit_id": str(t.get("unit_id", "")),
+						"country_id": t_cid,
+						"unit_id": "",
 						"troop": troop,
 						"stance": stance,
 						"color": active_color,
@@ -2136,5 +2168,30 @@ func _has_alive_tokens(side_tokens: Array) -> bool:
 func _has_alive_navy_tokens(side_tokens: Array) -> bool:
 	for tok in side_tokens:
 		if int(tok.get("hp", 0)) > 0 and not bool(tok.get("escaped", false)) and str(tok.get("troop", "")) in ["BB", "CV", "CR", "SS"]:
+			return true
+	return false
+
+
+func _count_distinct_sides(country_ids: Array) -> int:
+	var has_axis := false
+	var has_allies := false
+	for cid_v in country_ids:
+		var cid := str(cid_v)
+		if cid.is_empty():
+			continue
+		if AXIS_COUNTRIES.has(cid):
+			has_axis = true
+		else:
+			has_allies = true
+	return (1 if has_axis else 0) + (1 if has_allies else 0)
+
+
+func _side_confirmed_in(confirmed_ids: Array, side: String) -> bool:
+	for cid_v in confirmed_ids:
+		var cid := str(cid_v)
+		if cid.is_empty():
+			continue
+		var c_side := "axis" if AXIS_COUNTRIES.has(cid) else "allies"
+		if c_side == side:
 			return true
 	return false

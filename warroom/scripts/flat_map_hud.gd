@@ -85,7 +85,7 @@ var _tile_id_label: Label
 var _tile_name_label: Label
 var _tile_meta_label: Label
 var _tile_neighbors_label: Label
-var _tile_units_label: Label
+var _tile_units_box: VBoxContainer
 var _coordinate_label: Label
 var _player_flag_slot: CenterContainer
 var _player_stockpile: HBoxContainer
@@ -111,7 +111,7 @@ var _confirm_planning_button: Button
 var _orders_highlight_phase := 0.0
 var _orders_highlight_was_active := false
 var _orders_highlight_redraw_accum := 0.0
-var _switch_country_button: MenuButton
+var _switch_country_bar: HBoxContainer
 var _turn_order_slots: Array[PanelContainer] = []
 
 var _edit_button: Button
@@ -129,6 +129,14 @@ var _status_stress_label: Label
 var _battle_report_btn: Button
 var _battle_report_panel: PanelContainer
 var _battle_report_list: VBoxContainer
+var _battle_report_tab_current: Button
+var _battle_report_tab_history: Button
+var _battle_report_tab := "current"
+var _all_resources_panel: PanelContainer
+var _all_resources_title: Label
+var _all_resources_list: VBoxContainer
+var _all_resources_toggle_btn: Button
+var _all_resources_collapsed := false
 var _split_dialog: PanelContainer
 var _prod_draft_by_country: Dictionary = {}
 var _morale_discard_draft: Dictionary = {}
@@ -213,6 +221,7 @@ func _ready() -> void:
 	var margins := MarginContainer.new()
 	margins.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	margins.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	margins.add_theme_constant_override("margin_top", 12)
 	for side in ["left", "right", "bottom"]:
 		margins.add_theme_constant_override("margin_" + side, 22)
 	screen.add_child(margins)
@@ -220,6 +229,15 @@ func _ready() -> void:
 	var layout := VBoxContainer.new()
 	layout.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	margins.add_child(layout)
+
+	var top_left_row := HBoxContainer.new()
+	top_left_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	layout.add_child(top_left_row)
+	_add_all_resources_panel(top_left_row)
+	var top_left_spacer := Control.new()
+	top_left_spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	top_left_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	top_left_row.add_child(top_left_spacer)
 
 	var spacer := Control.new()
 	spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -308,9 +326,12 @@ func _ready() -> void:
 	if _map != null:
 		_battle_board.multiplayer_mode = true
 		_battle_board.solo_hotseat = _map.is_solo_mode
-	if _map != null and _map.is_multiplayer_match:
-		_on_country_selected(str(_map.selected_country_id))
-		_on_match_state_updated({"round_number": _map.current_round, "phase": _map.current_phase})
+	var tree := get_tree()
+	var is_mp: bool = (_map != null and bool(_map.is_multiplayer_match)) or (tree != null and tree.has_meta("multiplayer_client"))
+	if is_mp:
+		if _map != null and not str(_map.selected_country_id).is_empty():
+			_on_country_selected(str(_map.selected_country_id))
+			_on_match_state_updated({"round_number": _map.current_round, "phase": _map.current_phase})
 	else:
 		_show_country_picker(screen.theme)
 
@@ -411,6 +432,10 @@ func _make_country_flag(country_id: String, flag_size: Vector2) -> Control:
 
 
 func _on_country_selected(country_id: String) -> void:
+	var existing_picker := get_node_or_null("CountryPicker")
+	if existing_picker != null:
+		existing_picker.hide()
+		existing_picker.queue_free()
 	for child in _player_flag_slot.get_children():
 		_player_flag_slot.remove_child(child)
 		child.queue_free()
@@ -427,6 +452,7 @@ func _on_country_selected(country_id: String) -> void:
 	flag.add_child(frame)
 	frame.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_refresh_stockpile(country_id)
+	_refresh_all_country_resources()
 	_refresh_status_bar(country_id)
 	_refresh_turn_order_slots()
 	_player_stockpile.show()
@@ -435,25 +461,82 @@ func _on_country_selected(country_id: String) -> void:
 	_refresh_orders_list()
 	if _battle_board != null and _battle_board.has_method("set_my_country"):
 		_battle_board.set_my_country(country_id)
-	if _switch_country_button != null and _map != null:
-		if _map.is_multiplayer_match:
-			var popup := _switch_country_button.get_popup()
-			popup.clear()
-			for owned_cid: String in _map.owned_country_ids:
-				var idx := popup.item_count
-				popup.add_radio_check_item(str(UNIT_SYMBOLS.COUNTRY_NAMES.get(owned_cid, owned_cid)), idx)
-				popup.set_item_metadata(idx, owned_cid)
-				popup.set_item_checked(idx, owned_cid == country_id)
-			_switch_country_button.visible = _map.owned_country_ids.size() > 1
-		elif _map.is_solo_mode:
-			var popup := _switch_country_button.get_popup()
-			for idx in range(popup.item_count):
-				popup.set_item_checked(idx, str(popup.get_item_metadata(idx)) == country_id)
-			_switch_country_button.show()
+	if _switch_country_bar != null and _map != null:
+		_refresh_switch_country_bar(country_id)
 	if _edit_button != null and _map != null:
 		_edit_button.visible = not _map.is_multiplayer_match
 	if _turn_order_title != null and _map != null and _map.current_phase == "":
 		_turn_order_title.text = "第 1 轮 · 经济结算中..."
+
+
+func _refresh_switch_country_bar(active_country_id: String) -> void:
+	if _switch_country_bar == null or _map == null:
+		return
+	for ch in _switch_country_bar.get_children():
+		_switch_country_bar.remove_child(ch)
+		ch.queue_free()
+
+	var available: Array[String] = []
+	if bool(_map.is_multiplayer_match):
+		for owned_v in _map.owned_country_ids:
+			available.append(str(owned_v))
+		if available.size() <= 1:
+			_switch_country_bar.hide()
+			return
+	elif bool(_map.is_solo_mode):
+		var sc_id_sw: String = str(_map.get_selected_scenario_id()) if _map.has_method("get_selected_scenario_id") else "eastern_front"
+		if sc_id_sw == "global_war":
+			available = ["GER", "ITA", "JPN", "SOV", "UK", "USA", "CHN"]
+		elif sc_id_sw == "war_in_europe":
+			available = ["GER", "ITA", "SOV", "UK", "USA"]
+		elif sc_id_sw == "war_in_the_pacific":
+			available = ["JPN", "CHN", "UK", "USA"]
+		else:
+			available = ["GER", "SOV"]
+	else:
+		_switch_country_bar.hide()
+		return
+
+	_switch_country_bar.show()
+	for cid in available:
+		var is_cur: bool = (cid == active_country_id)
+		var btn := Button.new()
+		btn.text = ""
+		btn.clip_contents = true
+		btn.custom_minimum_size = Vector2(34.0, 22.0)
+		btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		btn.tooltip_text = "切换至 %s" % str(UNIT_SYMBOLS.COUNTRY_NAMES.get(cid, cid))
+
+		var sb := StyleBoxFlat.new()
+		sb.bg_color = Color("0e1e2e")
+		sb.border_color = Color("ffd43b") if is_cur else Color("4a6b7f")
+		sb.set_border_width_all(2 if is_cur else 1)
+		sb.set_corner_radius_all(3)
+		sb.set_content_margin_all(0)
+		btn.add_theme_stylebox_override("normal", sb)
+		var hover_sb: StyleBoxFlat = sb.duplicate() as StyleBoxFlat
+		hover_sb.border_color = Color("ffd43b")
+		btn.add_theme_stylebox_override("hover", hover_sb)
+		btn.add_theme_stylebox_override("pressed", hover_sb)
+
+		var flag := _make_country_flag(cid, Vector2(30.0, 18.0))
+		flag.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		flag.modulate = Color.WHITE if is_cur else Color(0.76, 0.78, 0.82, 0.82)
+		btn.add_child(flag)
+		flag.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		var inset_px: float = 2.0 if is_cur else 1.0
+		flag.offset_left = inset_px
+		flag.offset_top = inset_px
+		flag.offset_right = -inset_px
+		flag.offset_bottom = -inset_px
+
+		var target_cid: String = cid
+		btn.pressed.connect(func() -> void:
+			if _map != null and target_cid != str(_map.selected_country_id):
+				_map.switch_solo_country(target_cid)
+		)
+		_switch_country_bar.add_child(btn)
 
 
 func _on_match_state_updated(state: Dictionary) -> void:
@@ -471,6 +554,7 @@ func _on_match_state_updated(state: Dictionary) -> void:
 	if _map != null and not _map.selected_country_id.is_empty():
 		_refresh_stockpile(_map.selected_country_id)
 		_refresh_status_bar(_map.selected_country_id)
+	_refresh_all_country_resources()
 	_refresh_battle_reports()
 	if _edit_button != null and _map != null:
 		_edit_button.visible = not _map.is_multiplayer_match
@@ -658,6 +742,7 @@ func _add_orders_panel(parent: HBoxContainer) -> void:
 			var bid := int(_bid_input.text) if not _bid_input.text.is_empty() else 0
 			_map.confirm_planning(bid)
 		_refresh_orders_list()
+		_refresh_all_country_resources()
 	)
 	orders_header.add_child(_confirm_planning_button)
 
@@ -887,17 +972,17 @@ func _refresh_orders_list() -> void:
 
 		var sel_tile: Dictionary = _map.get_selected_tile()
 		var sel_tid := str(sel_tile.get("id", ""))
-		var reorg_lbl := _label("3. 重整部队（上限8 · 左键/框选合并 · 右键兵牌拆分）%s" % ("" if sel_tid.is_empty() else " · " + sel_tid), 11, TITLE_COLOR)
+		var reorg_lbl := _label("3. 重整部队（上限8 · Ctrl+左键/框选合并 · 右键兵牌拆分）%s" % ("" if sel_tid.is_empty() else " · " + sel_tid), 11, TITLE_COLOR)
 		reorg_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		_orders_list.add_child(reorg_lbl)
 
-		_render_merge_selection_controls("提示：左键/Ctrl+点或框选部队合并；右键点击己方兵牌拆分")
+		_render_merge_selection_controls("提示：按住Ctrl+左键多选或Ctrl+框选部队合并；右键点击己方兵牌拆分")
 		return
 
 	if is_carrier:
 		var pending: Array = _map.carrier_pending_fleets
-		var my_cid := str(_map.selected_country_id)
-		var my_fleets := []
+		var my_cid: String = str(_map.selected_country_id)
+		var my_fleets: Array[String] = []
 		for entry in pending:
 			if entry is Dictionary and str(entry.get("country_id", "")) == my_cid:
 				my_fleets.append(str(entry.get("unit_id", "")))
@@ -908,13 +993,35 @@ func _refresh_orders_list() -> void:
 		if _confirm_planning_button != null:
 			_confirm_planning_button.disabled = false
 			_apply_phase_confirm_button("完成", "所有玩家确认后结束舰载机阶段并放置冲突标记")
-		var tip := _label("点击含 CV 的己方舰队，再点击相邻一格地块生成舰载机", 12, MUTED_COLOR)
+		var tip := _label("点击下方可用舰队快速定位，再点击相邻一格地块生成舰载机", 12, MUTED_COLOR)
 		tip.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		_orders_list.add_child(tip)
 		if not my_fleets.is_empty():
-			var fleet_lbl := _label("可用舰队: %s" % ", ".join(my_fleets), 12, TEXT_COLOR)
-			fleet_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-			_orders_list.add_child(fleet_lbl)
+			var cname: String = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(my_cid, my_cid))
+			for uid in my_fleets:
+				var u_info: Dictionary = _map.find_unit(my_cid, uid) if _map.has_method("find_unit") else {}
+				var tid: String = str(u_info.get("tile_id", ""))
+				var strength_v: Variant = u_info.get("strength", {})
+				var cv_cnt: int = int((strength_v as Dictionary).get("CV", 0)) if strength_v is Dictionary else 0
+				var btn_text: String = "%s TF-%s 舰队" % [cname, uid]
+				if not tid.is_empty():
+					btn_text += " · %s" % tid
+				if cv_cnt > 0:
+					btn_text += " (%d航母)" % cv_cnt
+				var fleet_btn := Button.new()
+				fleet_btn.text = btn_text
+				fleet_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+				fleet_btn.custom_minimum_size = Vector2(0.0, 28.0)
+				fleet_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				fleet_btn.add_theme_font_size_override("font_size", 12)
+				fleet_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+				fleet_btn.tooltip_text = "点击跳转镜头并选中该舰队"
+				var target_uid: String = uid
+				fleet_btn.pressed.connect(func() -> void:
+					if _map != null and _map.has_method("focus_and_select_unit"):
+						_map.focus_and_select_unit(my_cid, target_uid)
+				)
+				_orders_list.add_child(fleet_btn)
 		return
 
 	var orders: Array = _map.get_orders_for_display()
@@ -968,6 +1075,10 @@ func _refresh_orders_list() -> void:
 		]
 		var summary := "%s -> %s" % [unit_name, order.get("to_tile_id", "")]
 		var status := str(states[index]) if (is_movement and index < states.size()) else "pending"
+		var precheck_warn := ""
+		if not is_movement and _map != null and _map.has_method("precheck_planning_order"):
+			precheck_warn = str(_map.precheck_planning_order(order, index, orders))
+		var has_warn := not precheck_warn.is_empty()
 
 		var row := OrderRow.new()
 		row.order_index = index
@@ -977,11 +1088,12 @@ func _refresh_orders_list() -> void:
 			_map.reorder_planning_order(from_idx, to_idx)
 		row.mouse_filter = Control.MOUSE_FILTER_STOP
 		row.mouse_default_cursor_shape = Control.CURSOR_DRAG if row.drag_enabled else Control.CURSOR_ARROW
-		var border_col := Color("e9d5a8") if (is_movement and index == next_pending) else Color("416073")
-		row.add_theme_stylebox_override("panel", _box(Color("142838"), border_col, 8.0, 4.0))
+		var border_col := Color("ff6b6b") if has_warn else (Color("e9d5a8") if (is_movement and index == next_pending) else Color("416073"))
+		var bg_col := Color("2b151c") if has_warn else Color("142838")
+		row.add_theme_stylebox_override("panel", _box(bg_col, border_col, 8.0, 4.0))
 		if not is_movement and not confirmed:
 			row.mouse_filter = Control.MOUSE_FILTER_STOP
-			row.tooltip_text = "右键点击取消该命令"
+			row.tooltip_text = ("预检警告：%s\n右键点击取消该命令" % precheck_warn) if has_warn else "右键点击取消该命令"
 			var rm_idx := index
 			row.gui_input.connect(func(ev: InputEvent) -> void:
 				if ev is InputEventMouseButton:
@@ -990,14 +1102,21 @@ func _refresh_orders_list() -> void:
 						_map.remove_planning_order(rm_idx)
 						get_viewport().set_input_as_handled()
 			)
+		elif has_warn:
+			row.tooltip_text = "预检警告：%s" % precheck_warn
 		_orders_list.add_child(row)
+
+		var row_vbox := VBoxContainer.new()
+		row_vbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		row_vbox.add_theme_constant_override("separation", 2)
+		row.add_child(row_vbox)
 
 		var hbox := HBoxContainer.new()
 		hbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		hbox.add_theme_constant_override("separation", 6)
-		row.add_child(hbox)
+		row_vbox.add_child(hbox)
 
-		var index_label := _label("%d." % (index + 1), 12, MUTED_COLOR)
+		var index_label := _label("%d." % (index + 1), 12, Color("ff8787") if has_warn else MUTED_COLOR)
 		hbox.add_child(index_label)
 
 		if is_movement and status in ["invalid", "skipped"]:
@@ -1013,8 +1132,8 @@ func _refresh_orders_list() -> void:
 			strike.text = "[s]%s[/s]" % summary
 			hbox.add_child(strike)
 		else:
-			var text_col := Color("8ce99a") if (is_movement and status == "moved") else TEXT_COLOR
-			var prefix := "✓ " if (is_movement and status == "moved") else ""
+			var text_col := Color("ff8787") if has_warn else (Color("8ce99a") if (is_movement and status == "moved") else TEXT_COLOR)
+			var prefix := "⚠ " if has_warn else ("✓ " if (is_movement and status == "moved") else "")
 			var text_label := _label(prefix + summary, 13, text_col)
 			text_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			hbox.add_child(text_label)
@@ -1056,6 +1175,10 @@ func _refresh_orders_list() -> void:
 				_map.remove_planning_order(index)
 		)
 		hbox.add_child(remove_btn)
+		if has_warn:
+			var warn_lbl := _label(precheck_warn, 11, Color("ff8787"))
+			warn_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+			row_vbox.add_child(warn_lbl)
 
 
 func _on_match_error(message: String) -> void:
@@ -1077,6 +1200,217 @@ func _on_conflict_tile_selected(tile_id: String) -> void:
 	_battle_board.solo_hotseat = _map.is_solo_mode
 	_map.combat_open_session(tile_id)
 	_battle_board.open_battle(info["tile"], bool(info["is_sea"]), info["units"], str(_map.selected_country_id))
+
+
+func _add_all_resources_panel(parent: HBoxContainer) -> void:
+	_all_resources_panel = PanelContainer.new()
+	_all_resources_panel.name = "AllCountriesResourcesPanel"
+	_all_resources_panel.mouse_filter = Control.MOUSE_FILTER_STOP
+	_all_resources_panel.custom_minimum_size = Vector2(268.0, 0.0)
+	_all_resources_panel.add_theme_stylebox_override("panel", _box(PANEL_BACKGROUND, PANEL_BORDER, 10.0, 8.0))
+	_all_resources_panel.visible = false
+	parent.add_child(_all_resources_panel)
+
+	var vbox := VBoxContainer.new()
+	vbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vbox.add_theme_constant_override("separation", 4)
+	_all_resources_panel.add_child(vbox)
+
+	var hdr := HBoxContainer.new()
+	hdr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hdr.add_theme_constant_override("separation", 6)
+	vbox.add_child(hdr)
+
+	_all_resources_title = _label("各国资源", 12, TITLE_COLOR)
+	_all_resources_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	hdr.add_child(_all_resources_title)
+
+	_all_resources_toggle_btn = Button.new()
+	_all_resources_toggle_btn.text = "收起"
+	_all_resources_toggle_btn.custom_minimum_size = Vector2(44.0, 20.0)
+	_all_resources_toggle_btn.add_theme_font_size_override("font_size", 11)
+	_all_resources_toggle_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_all_resources_toggle_btn.pressed.connect(func() -> void:
+		_all_resources_collapsed = not _all_resources_collapsed
+		if _all_resources_list != null:
+			_all_resources_list.visible = not _all_resources_collapsed
+		_all_resources_toggle_btn.text = "展开" if _all_resources_collapsed else "收起"
+	)
+	hdr.add_child(_all_resources_toggle_btn)
+
+	_all_resources_list = VBoxContainer.new()
+	_all_resources_list.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_all_resources_list.add_theme_constant_override("separation", 3)
+	vbox.add_child(_all_resources_list)
+
+
+func _get_country_phase_status(cid: String) -> Dictionary:
+	if _map == null:
+		return {"show": false, "done": false, "active": false, "badge": "", "tip": ""}
+	var phase: String = str(_map.current_phase)
+	match phase:
+		"PLANNING":
+			var pending_pick: String = str(_map.pending_turn_order_country)
+			if pending_pick.is_empty():
+				var done: bool = _map.has_method("is_country_planning_confirmed") and bool(_map.is_country_planning_confirmed(cid))
+				return {
+					"show": true,
+					"done": done,
+					"active": false,
+					"badge": "✓" if done else "待",
+					"tip": "已完成战略规划" if done else "未完成战略规划",
+				}
+			var picked: bool = (_map.turn_order as Array).has(cid)
+			var is_picking: bool = (cid == pending_pick)
+			return {
+				"show": true,
+				"done": picked,
+				"active": is_picking,
+				"badge": "✓" if picked else ("选" if is_picking else "待"),
+				"tip": "已选定行动顺位" if picked else ("正在选择顺位" if is_picking else "等待选择顺位"),
+			}
+		"MOVEMENT":
+			var states_v: Variant = (_map.movement_order_states as Dictionary).get(cid, [])
+			var states_arr: Array = states_v if states_v is Array else []
+			var has_pending: bool = false
+			for s in states_arr:
+				if str(s) == "pending":
+					has_pending = true
+					break
+			var is_acting: bool = (str(_map.active_movement_country) == cid) and has_pending
+			var done_mv: bool = not has_pending
+			return {
+				"show": true,
+				"done": done_mv,
+				"active": is_acting,
+				"badge": "✓" if done_mv else ("动" if is_acting else "待"),
+				"tip": "本轮移动指令已全部完成" if done_mv else ("当前正在执行移动" if is_acting else "尚有待执行移动指令"),
+			}
+		"CARRIER_AIRCRAFT", "COMBAT", "REFIT_DEPLOY", "MORALE", "PRODUCTION":
+			var phase_name: String = str(PHASE_LABELS.get(phase, phase))
+			var confs: Array = _map.phase_confirmations
+			var done_p: bool = confs.has(cid)
+			return {
+				"show": true,
+				"done": done_p,
+				"active": false,
+				"badge": "✓" if done_p else "待",
+				"tip": "已完成%s阶段" % phase_name if done_p else "未完成%s阶段" % phase_name,
+			}
+		_:
+			return {"show": false, "done": false, "active": false, "badge": "", "tip": ""}
+
+
+func _refresh_all_country_resources() -> void:
+	if _map == null or _all_resources_panel == null or _all_resources_list == null:
+		return
+	if not _map.has_method("get_all_country_stockpiles"):
+		return
+	var all_sp: Dictionary = _map.get_all_country_stockpiles()
+	if all_sp.is_empty():
+		_all_resources_panel.visible = false
+		return
+	_all_resources_panel.visible = true
+
+	for ch in _all_resources_list.get_children():
+		_all_resources_list.remove_child(ch)
+		ch.queue_free()
+
+	var preferred_order: Array[String] = ["GER", "ITA", "JPN", "SOV", "UK", "USA", "CHN"]
+	var ordered_cids: Array[String] = []
+	for cid in preferred_order:
+		if all_sp.has(cid):
+			ordered_cids.append(cid)
+	for k in all_sp.keys():
+		var ks: String = str(k)
+		if not ordered_cids.has(ks):
+			ordered_cids.append(ks)
+
+	var status_by_cid: Dictionary = {}
+	var show_status: bool = false
+	var done_count: int = 0
+	for cid in ordered_cids:
+		var st_info: Dictionary = _get_country_phase_status(cid)
+		status_by_cid[cid] = st_info
+		if bool(st_info.get("show", false)):
+			show_status = true
+			if bool(st_info.get("done", false)):
+				done_count += 1
+
+	if _all_resources_title != null:
+		var phase_key: String = str(_map.current_phase)
+		var phase_lbl: String = str(PHASE_LABELS.get(phase_key, phase_key))
+		_all_resources_title.text = ("各国资源 · %s %d/%d" % [phase_lbl, done_count, ordered_cids.size()]) if show_status else "各国资源"
+
+	var sel_cid: String = str(_map.selected_country_id)
+	for cid in ordered_cids:
+		var sp_v: Variant = all_sp.get(cid, {})
+		var sp: Dictionary = sp_v if sp_v is Dictionary else {}
+		var morale: Dictionary = _map.get_country_morale(cid)
+		var oil_v: int = int(sp.get("oil", 0))
+		var iron_v: int = int(sp.get("iron", 0))
+		var osr_v: int = int(sp.get("osr", 0))
+		var medal_v: int = int(morale.get("medals", 0))
+		var st_info: Dictionary = status_by_cid.get(cid, {})
+		var st_done: bool = bool(st_info.get("done", false))
+		var st_active: bool = bool(st_info.get("active", false))
+
+		var is_sel: bool = (cid == sel_cid)
+		var row_panel := PanelContainer.new()
+		row_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var bg_c: Color = Color("1b354b") if is_sel else Color("0f2030b8")
+		var bd_c: Color = Color("e9d5a8") if is_sel else (Color("74c0fc") if st_active else (Color("51cf66") if st_done else Color("2c4557")))
+		row_panel.add_theme_stylebox_override("panel", _box(bg_c, bd_c, 6.0, 3.0))
+		_all_resources_list.add_child(row_panel)
+
+		var row := HBoxContainer.new()
+		row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		row.add_theme_constant_override("separation", 6)
+		row_panel.add_child(row)
+
+		var flag := _make_country_flag(cid, Vector2(20.0, 12.0))
+		flag.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		row.add_child(flag)
+
+		var cname: String = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(cid, cid))
+		var name_lbl := _label(cname, 11, TITLE_COLOR if is_sel else TEXT_COLOR)
+		name_lbl.custom_minimum_size = Vector2(40.0, 0.0)
+		row.add_child(name_lbl)
+
+		var stat_items: Array = [
+			[STOCKPILE_ICONS[0][2], oil_v, Color("ff8787")],
+			[STOCKPILE_ICONS[1][2], iron_v, Color("74c0fc")],
+			[STOCKPILE_ICONS[2][2], osr_v, Color("ffd43b")],
+			[STOCKPILE_ICONS[3][2], medal_v, Color("e9d5a8")],
+		]
+		for item in stat_items:
+			var pair := HBoxContainer.new()
+			pair.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			pair.add_theme_constant_override("separation", 2)
+			pair.custom_minimum_size = Vector2(36.0, 0.0)
+			row.add_child(pair)
+
+			var icon := TextureRect.new()
+			icon.texture = item[0] as Texture2D
+			icon.custom_minimum_size = Vector2(13.0, 13.0)
+			icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+			icon.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+			icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+			icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			pair.add_child(icon)
+
+			var val_lbl := _label(str(int(item[1])), 11, item[2] as Color)
+			pair.add_child(val_lbl)
+
+		if show_status:
+			var badge_txt: String = str(st_info.get("badge", ""))
+			var badge_col: Color = Color("8ce99a") if st_done else (Color("74c0fc") if st_active else Color("ffd43b"))
+			var st_lbl := _label(badge_txt, 11, badge_col)
+			st_lbl.custom_minimum_size = Vector2(18.0, 0.0)
+			st_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+			st_lbl.mouse_filter = Control.MOUSE_FILTER_PASS
+			st_lbl.tooltip_text = "%s：%s" % [cname, str(st_info.get("tip", ""))]
+			row.add_child(st_lbl)
 
 
 func _refresh_stockpile(country_id: String) -> void:
@@ -1305,15 +1639,84 @@ func _refresh_tile_info() -> void:
 	var neighbors := PackedStringArray(active.get("neighbors", []))
 	_tile_neighbors_label.visible = not neighbors.is_empty()
 	_tile_neighbors_label.text = "相邻地块  " + ", ".join(neighbors)
-	var unit_lines := PackedStringArray()
-	for unit in active.get("units", []):
-		var counts := PackedStringArray()
-		for troop in unit["strength"]:
-			counts.append("%s×%d" % [troop, unit["strength"][troop]])
-		var unit_name := "%s%s" % [unit["id"], UNIT_TYPE_SUFFIXES.get(unit.get("unit_type", ""), "")]
-		unit_lines.append("%s %s  %s" % [unit["country_id"], unit_name, "  ".join(counts)])
-	_tile_units_label.visible = not unit_lines.is_empty()
-	_tile_units_label.text = "\n".join(unit_lines)
+	var by_country: Dictionary = {}
+	var country_order: Array[String] = []
+	for unit_v in active.get("units", []):
+		if not (unit_v is Dictionary):
+			continue
+		var unit: Dictionary = unit_v
+		if bool(unit.get("is_pending_production", false)):
+			continue
+		var cid: String = str(unit.get("country_id", ""))
+		if cid.is_empty():
+			continue
+		var st_v: Variant = unit.get("strength", {})
+		if not (st_v is Dictionary):
+			continue
+		var st_dict: Dictionary = st_v
+		if not by_country.has(cid):
+			by_country[cid] = {}
+			country_order.append(cid)
+		var agg: Dictionary = by_country[cid]
+		for troop_k in st_dict.keys():
+			var tr: String = str(troop_k)
+			var cnt: int = int(st_dict.get(troop_k, 0))
+			if cnt > 0:
+				agg[tr] = int(agg.get(tr, 0)) + cnt
+
+	if _tile_units_box != null:
+		for ch in _tile_units_box.get_children():
+			_tile_units_box.remove_child(ch)
+			ch.queue_free()
+		var troop_order: Array[String] = ["inf", "art", "arm", "ftr", "bmr", "BB", "CV", "CR", "SS"]
+		var has_units_rows: bool = false
+		for cid in country_order:
+			var agg: Dictionary = by_country[cid]
+			var ordered_troops: Array[String] = []
+			for tr in troop_order:
+				if int(agg.get(tr, 0)) > 0:
+					ordered_troops.append(tr)
+			for k in agg.keys():
+				var ks: String = str(k)
+				if not ordered_troops.has(ks) and int(agg.get(ks, 0)) > 0:
+					ordered_troops.append(ks)
+			if ordered_troops.is_empty():
+				continue
+			has_units_rows = true
+			var row := HFlowContainer.new()
+			row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			row.add_theme_constant_override("h_separation", 6)
+			row.add_theme_constant_override("v_separation", 3)
+			_tile_units_box.add_child(row)
+
+			var flag := _make_country_flag(cid, Vector2(20.0, 12.0))
+			flag.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+			flag.tooltip_text = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(cid, cid))
+			row.add_child(flag)
+
+			for tr in ordered_troops:
+				var cnt: int = int(agg.get(tr, 0))
+				var chip := HBoxContainer.new()
+				chip.mouse_filter = Control.MOUSE_FILTER_IGNORE
+				chip.add_theme_constant_override("separation", 2)
+				row.add_child(chip)
+
+				var badge := TroopBadgeIcon.new()
+				badge.country_id = cid
+				badge.troop = tr
+				badge.custom_minimum_size = Vector2(20.0, 16.0)
+				badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+				badge.tooltip_text = "%s %s ×%d" % [
+					str(UNIT_SYMBOLS.COUNTRY_NAMES.get(cid, cid)),
+					str(UNIT_SYMBOLS.TROOP_NAMES.get(tr, tr)),
+					cnt,
+				]
+				chip.add_child(badge)
+
+				var cnt_lbl := _label("×%d" % cnt, 11, TEXT_COLOR)
+				cnt_lbl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+				chip.add_child(cnt_lbl)
+		_tile_units_box.visible = has_units_rows
 	if active.is_empty():
 		_tile_id_label.text = "WARROOM 地图"
 		_tile_name_label.text = "点击或悬停地块查看"
@@ -1387,34 +1790,24 @@ func _add_top_strip(parent: VBoxContainer) -> void:
 	settings_area.add_theme_constant_override("separation", 8)
 	order_row.add_child(settings_area)
 
-	_switch_country_button = MenuButton.new()
-	_switch_country_button.name = "SwitchCountryButton"
-	_switch_country_button.text = "切换"
-	_switch_country_button.tooltip_text = "切换主控国家"
-	_switch_country_button.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
-	_switch_country_button.custom_minimum_size.x = _player_flag_slot.custom_minimum_size.x
-	_switch_country_button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	_switch_country_button.hide()
-	var country_popup := _switch_country_button.get_popup()
-	var sc_id_sw: String = str(_map.get_selected_scenario_id()) if _map != null and _map.has_method("get_selected_scenario_id") else "eastern_front"
-	var sw_choices: Array = [["德国", "GER"], ["苏联", "SOV"]]
-	if sc_id_sw == "global_war":
-		sw_choices = [["德国", "GER"], ["意大利", "ITA"], ["日本", "JPN"], ["苏联", "SOV"], ["英国", "UK"], ["美国", "USA"], ["中国", "CHN"]]
-	elif sc_id_sw == "war_in_europe":
-		sw_choices = [["德国", "GER"], ["意大利", "ITA"], ["苏联", "SOV"], ["英国", "UK"], ["美国", "USA"]]
-	elif sc_id_sw == "war_in_the_pacific":
-		sw_choices = [["日本", "JPN"], ["中国", "CHN"], ["英国", "UK"], ["美国", "USA"]]
-	for entry in sw_choices:
-		var idx := country_popup.item_count
-		country_popup.add_radio_check_item(entry[0], idx)
-		country_popup.set_item_metadata(idx, entry[1])
-	country_popup.id_pressed.connect(func(id: int) -> void:
-		if _map == null:
-			return
-		var target_country := str(country_popup.get_item_metadata(id))
-		_map.switch_solo_country(target_country)
-	)
-	settings_area.add_child(_switch_country_button)
+	_switch_country_bar = HBoxContainer.new()
+	_switch_country_bar.name = "SwitchCountryBar"
+	_switch_country_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_switch_country_bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_switch_country_bar.add_theme_constant_override("separation", 4)
+	_switch_country_bar.hide()
+	settings_area.add_child(_switch_country_bar)
+
+	var silhouette_btn := Button.new()
+	silhouette_btn.name = "SilhouetteModeButton"
+	silhouette_btn.text = "剪影" if UNIT_SYMBOLS.use_silhouette_mode else "符号"
+	silhouette_btn.tooltip_text = "切换兵牌显示模式：剪影 / 北约符号"
+	silhouette_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	silhouette_btn.custom_minimum_size = Vector2(52.0, 28.0)
+	silhouette_btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	silhouette_btn.add_theme_font_size_override("font_size", 13)
+	silhouette_btn.pressed.connect(func() -> void: _toggle_silhouette_mode(silhouette_btn))
+	settings_area.add_child(silhouette_btn)
 
 	var settings := MenuButton.new()
 	settings.name = "UnitDisplaySettings"
@@ -1447,7 +1840,7 @@ func _add_top_strip(parent: VBoxContainer) -> void:
 	main_menu_btn.tooltip_text = "返回主界面"
 	main_menu_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	main_menu_btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	main_menu_btn.pressed.connect(_on_return_to_main_menu)
+	main_menu_btn.pressed.connect(_show_return_menu_confirm)
 	settings_area.add_child(main_menu_btn)
 
 	var slots := HBoxContainer.new()
@@ -1623,26 +2016,52 @@ func _build_battle_report_panel(panel_theme: Theme) -> void:
 	_battle_report_panel.theme = panel_theme
 	_battle_report_panel.mouse_filter = Control.MOUSE_FILTER_STOP
 	_battle_report_panel.set_anchors_preset(Control.PRESET_CENTER_TOP)
-	_battle_report_panel.offset_left = -310.0
-	_battle_report_panel.offset_right = 310.0
+	_battle_report_panel.offset_left = -330.0
+	_battle_report_panel.offset_right = 330.0
 	_battle_report_panel.offset_top = 86.0
-	_battle_report_panel.offset_bottom = 360.0
-	_battle_report_panel.custom_minimum_size = Vector2(620.0, 274.0)
+	_battle_report_panel.offset_bottom = 440.0
+	_battle_report_panel.custom_minimum_size = Vector2(660.0, 354.0)
 	_battle_report_panel.add_theme_stylebox_override("panel", _box(PANEL_BACKGROUND, PANEL_BORDER, 12.0, 10.0))
 	add_child(_battle_report_panel)
 
 	var vbox := VBoxContainer.new()
-	vbox.add_theme_constant_override("separation", 6)
+	vbox.add_theme_constant_override("separation", 8)
 	_battle_report_panel.add_child(vbox)
 
 	var hdr := HBoxContainer.new()
+	hdr.add_theme_constant_override("separation", 8)
 	vbox.add_child(hdr)
 	var ttl := _label("全图冲突战报", 14, TITLE_COLOR)
 	ttl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	hdr.add_child(ttl)
+
+	_battle_report_tab_current = Button.new()
+	_battle_report_tab_current.text = "当前战报 (0)"
+	_battle_report_tab_current.custom_minimum_size = Vector2(108.0, 26.0)
+	_battle_report_tab_current.add_theme_font_size_override("font_size", 12)
+	_battle_report_tab_current.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_battle_report_tab_current.pressed.connect(func() -> void:
+		_battle_report_tab = "current"
+		_refresh_battle_reports()
+	)
+	hdr.add_child(_battle_report_tab_current)
+
+	_battle_report_tab_history = Button.new()
+	_battle_report_tab_history.text = "历史战报 (0)"
+	_battle_report_tab_history.custom_minimum_size = Vector2(108.0, 26.0)
+	_battle_report_tab_history.add_theme_font_size_override("font_size", 12)
+	_battle_report_tab_history.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_battle_report_tab_history.pressed.connect(func() -> void:
+		_battle_report_tab = "history"
+		_refresh_battle_reports()
+	)
+	hdr.add_child(_battle_report_tab_history)
+
 	var cls := Button.new()
 	cls.text = "关闭"
-	cls.custom_minimum_size = Vector2(54.0, 24.0)
+	cls.custom_minimum_size = Vector2(54.0, 26.0)
+	cls.add_theme_font_size_override("font_size", 12)
+	cls.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	cls.pressed.connect(func() -> void: _battle_report_panel.visible = false)
 	hdr.add_child(cls)
 
@@ -1653,39 +2072,220 @@ func _build_battle_report_panel(panel_theme: Theme) -> void:
 
 	_battle_report_list = VBoxContainer.new()
 	_battle_report_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_battle_report_list.add_theme_constant_override("separation", 4)
+	_battle_report_list.add_theme_constant_override("separation", 6)
 	scroll.add_child(_battle_report_list)
+
+
+func _format_report_troop_map(troop_map: Dictionary) -> String:
+	var order := ["inf", "art", "arm", "ftr", "bmr", "BB", "CV", "CR", "SS"]
+	var parts: Array[String] = []
+	var seen: Dictionary = {}
+	for tr in order:
+		var cnt := int(troop_map.get(tr, 0))
+		if cnt > 0:
+			parts.append("%s×%d" % [str(UNIT_SYMBOLS.TROOP_NAMES.get(tr, tr)), cnt])
+			seen[tr] = true
+	for k in troop_map:
+		var ks := str(k)
+		if seen.has(ks):
+			continue
+		var cnt := int(troop_map[k])
+		if cnt > 0:
+			parts.append("%s×%d" % [str(UNIT_SYMBOLS.TROOP_NAMES.get(ks, ks)), cnt])
+	return " ".join(parts)
+
+
+func _add_report_troop_icons_row(
+		parent: VBoxContainer,
+		row_title: String,
+		participants: Array,
+		by_country: Dictionary,
+		count_color: Color,
+		empty_text: String,
+		empty_color: Color
+) -> void:
+	var row := HFlowContainer.new()
+	row.add_theme_constant_override("h_separation", 8)
+	row.add_theme_constant_override("v_separation", 4)
+	parent.add_child(row)
+
+	var lbl := _label(row_title, 12, MUTED_COLOR)
+	lbl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(lbl)
+
+	var order: Array[String] = ["inf", "art", "arm", "ftr", "bmr", "BB", "CV", "CR", "SS"]
+	var any_added: bool = false
+	for cid_v in participants:
+		var cid: String = str(cid_v)
+		var umap_v: Variant = by_country.get(cid, {})
+		if not (umap_v is Dictionary):
+			continue
+		var umap: Dictionary = umap_v
+		var ordered_troops: Array[String] = []
+		for tr in order:
+			if int(umap.get(tr, 0)) > 0:
+				ordered_troops.append(tr)
+		for k in umap.keys():
+			var ks: String = str(k)
+			if not ordered_troops.has(ks) and int(umap.get(ks, 0)) > 0:
+				ordered_troops.append(ks)
+		if ordered_troops.is_empty():
+			continue
+
+		any_added = true
+		var group := HBoxContainer.new()
+		group.add_theme_constant_override("separation", 4)
+		row.add_child(group)
+
+		var flag := _make_country_flag(cid, Vector2(20.0, 12.0))
+		flag.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		flag.tooltip_text = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(cid, cid))
+		group.add_child(flag)
+
+		for tr in ordered_troops:
+			var cnt: int = int(umap.get(tr, 0))
+			var chip := HBoxContainer.new()
+			chip.add_theme_constant_override("separation", 2)
+			group.add_child(chip)
+
+			var badge := TroopBadgeIcon.new()
+			badge.country_id = cid
+			badge.troop = tr
+			badge.custom_minimum_size = Vector2(20.0, 16.0)
+			badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+			badge.tooltip_text = "%s %s ×%d" % [
+				str(UNIT_SYMBOLS.COUNTRY_NAMES.get(cid, cid)),
+				str(UNIT_SYMBOLS.TROOP_NAMES.get(tr, tr)),
+				cnt,
+			]
+			chip.add_child(badge)
+
+			var cnt_lbl := _label("×%d" % cnt, 11, count_color)
+			cnt_lbl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+			chip.add_child(cnt_lbl)
+
+	if not any_added:
+		var empty_lbl := _label(empty_text, 12, empty_color)
+		empty_lbl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		row.add_child(empty_lbl)
+
+
+func _make_battle_report_card(rep: Dictionary) -> PanelContainer:
+	var card := PanelContainer.new()
+	card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	card.add_theme_stylebox_override("panel", _box(Color("112334"), Color("385465"), 10.0, 7.0))
+
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 5)
+	card.add_child(box)
+
+	var tid := str(rep.get("tile_id", ""))
+	var tile_label := tid
+	if _map != null and not tid.is_empty():
+		var tinfo: Dictionary = _map.get_tile(tid)
+		var zh := str(tinfo.get("name_zh", ""))
+		if not zh.is_empty():
+			tile_label = "%s %s" % [tid, zh]
+
+	var stage := str(rep.get("stage", "结算"))
+	var participants: Array = rep.get("participants", [])
+
+	var top_row := HBoxContainer.new()
+	top_row.add_theme_constant_override("separation", 8)
+	box.add_child(top_row)
+
+	var title_lbl := _label("地块：%s" % tile_label, 12, TITLE_COLOR)
+	title_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	top_row.add_child(title_lbl)
+
+	if not participants.is_empty():
+		var flags_box := HBoxContainer.new()
+		flags_box.add_theme_constant_override("separation", 4)
+		top_row.add_child(flags_box)
+		for cid_v in participants:
+			var cid: String = str(cid_v)
+			var f := _make_country_flag(cid, Vector2(22.0, 13.0))
+			f.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+			f.tooltip_text = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(cid, cid))
+			flags_box.add_child(f)
+
+	var stage_lbl := _label("[%s]" % stage, 11, MUTED_COLOR)
+	top_row.add_child(stage_lbl)
+
+	var part_units: Variant = rep.get("participating_units", null)
+	var cas_units: Variant = rep.get("casualties", null)
+	if part_units is Dictionary and not part_units.is_empty():
+		_add_report_troop_icons_row(box, "参战：", participants, part_units as Dictionary, TEXT_COLOR, "无", MUTED_COLOR)
+		var cas_dict: Dictionary = cas_units if cas_units is Dictionary else {}
+		_add_report_troop_icons_row(box, "伤亡：", participants, cas_dict, Color("ff8787"), "无伤亡", Color("8ce99a"))
+	else:
+		var sum_lbl := _label(str(rep.get("summary", "")), 12, TEXT_COLOR)
+		sum_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		box.add_child(sum_lbl)
+
+	return card
 
 
 func _refresh_battle_reports() -> void:
 	if _map == null:
 		return
 	var reports: Array = _map.battle_reports
-	var resolved_count := 0
-	for rep in reports:
-		if rep is Dictionary and str(rep.get("stage", "")) == "结算":
-			resolved_count += 1
+	var cur_round: int = maxi(1, int(_map.current_round))
+	var current_reports: Array[Dictionary] = []
+	var history_by_round: Dictionary = {}
+	var history_total := 0
+
+	for rep_v in reports:
+		if not (rep_v is Dictionary):
+			continue
+		var rep: Dictionary = rep_v
+		var rep_round := int(rep.get("round", cur_round))
+		if rep_round >= cur_round:
+			current_reports.append(rep)
+		else:
+			if not history_by_round.has(rep_round):
+				history_by_round[rep_round] = []
+			history_by_round[rep_round].append(rep)
+			history_total += 1
+
 	if _battle_report_btn != null:
-		_battle_report_btn.text = "战报 (%d)" % resolved_count
+		_battle_report_btn.text = "战报 (%d)" % current_reports.size()
+		_battle_report_btn.tooltip_text = "当前第 %d 轮：%d 条 ｜ 历史归档：%d 条" % [cur_round, current_reports.size(), history_total]
+	if _battle_report_tab_current != null:
+		_battle_report_tab_current.text = "当前战报 (%d)" % current_reports.size()
+		_battle_report_tab_current.modulate = Color(1.0, 1.0, 1.0) if _battle_report_tab == "current" else Color(0.72, 0.78, 0.82)
+	if _battle_report_tab_history != null:
+		_battle_report_tab_history.text = "历史战报 (%d)" % history_total
+		_battle_report_tab_history.modulate = Color(1.0, 1.0, 1.0) if _battle_report_tab == "history" else Color(0.72, 0.78, 0.82)
+
 	if _battle_report_list == null:
 		return
 	for ch in _battle_report_list.get_children():
 		_battle_report_list.remove_child(ch)
 		ch.queue_free()
-	if reports.is_empty():
-		_battle_report_list.add_child(_label("暂无冲突战报", 12, MUTED_COLOR))
-		return
-	for idx in range(reports.size() - 1, -1, -1):
-		var rep: Variant = reports[idx]
-		if not (rep is Dictionary):
-			continue
-		var line := _label("[%s · %s] %s" % [
-			str(rep.get("tile_id", "")),
-			str(rep.get("stage", "")),
-			str(rep.get("summary", "")),
-		], 12, TEXT_COLOR)
-		line.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		_battle_report_list.add_child(line)
+
+	if _battle_report_tab == "current":
+		var round_hdr := _label("第 %d 轮 · 当前战报" % cur_round, 12, MUTED_COLOR)
+		_battle_report_list.add_child(round_hdr)
+		if current_reports.is_empty():
+			_battle_report_list.add_child(_label("本轮暂无冲突战报", 12, MUTED_COLOR))
+			return
+		for idx in range(current_reports.size() - 1, -1, -1):
+			_battle_report_list.add_child(_make_battle_report_card(current_reports[idx]))
+	else:
+		if history_total == 0:
+			_battle_report_list.add_child(_label("暂无历史归档战报（每进入新一大轮自动归档）", 12, MUTED_COLOR))
+			return
+		var rounds: Array = history_by_round.keys()
+		rounds.sort()
+		rounds.reverse()
+		for r_val in rounds:
+			var r_num := int(r_val)
+			var r_list: Array = history_by_round[r_val]
+			var arch_hdr := _label("── 第 %d 轮归档 (%d 条) ──" % [r_num, r_list.size()], 12, TITLE_COLOR)
+			_battle_report_list.add_child(arch_hdr)
+			for idx in range(r_list.size() - 1, -1, -1):
+				_battle_report_list.add_child(_make_battle_report_card(r_list[idx]))
 
 
 func _show_split_unit_dialog(unit: Dictionary) -> void:
@@ -1857,14 +2457,16 @@ func _add_tile_info(parent: HBoxContainer) -> void:
 	_tile_meta_label = _label("", 12, MUTED_COLOR)
 	_tile_neighbors_label = _label("", 12, MUTED_COLOR)
 	_tile_neighbors_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_tile_units_label = _label("", 12, TEXT_COLOR)
-	_tile_units_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_tile_units_box = VBoxContainer.new()
+	_tile_units_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_tile_units_box.add_theme_constant_override("separation", 4)
+	_tile_units_box.visible = false
 	_coordinate_label = _label(COORDINATE_PLACEHOLDER, 13, TEXT_COLOR)
 	lines.add_child(_tile_id_label)
 	lines.add_child(_tile_name_label)
 	lines.add_child(_tile_meta_label)
 	lines.add_child(_tile_neighbors_label)
-	lines.add_child(_tile_units_label)
+	lines.add_child(_tile_units_box)
 	outer.add_child(_coordinate_label)
 
 
@@ -1893,7 +2495,6 @@ func _add_controls(parent: HBoxContainer) -> void:
 	_add_button(buttons, "−", "缩小", Callable(self, &"_on_zoom_out"), 36.0, 21)
 	_add_button(buttons, "重置", "重置视角", Callable(self, &"_on_reset"), 54.0, 14)
 	_basemap_button = _add_button(buttons, "地形图", "切换底图：地形图 / 省界图", Callable(self, &"_on_cycle_basemap"), 76.0, 14)
-	_add_toggle_button(buttons, "区划", "显示/隐藏地块划分", _toggle_overlays, 54.0)
 	_labels_button = _add_toggle_button(buttons, "编号", "显示/隐藏地块编号", _toggle_labels, 54.0)
 	_edit_button = _add_toggle_button(buttons, "编辑", "开启/关闭地块边界拖拽编辑（临时功能）", _toggle_edit_mode, 54.0)
 	if _map != null and _map.is_multiplayer_match:
@@ -1952,6 +2553,74 @@ func _on_reset() -> void:
 		_sfx.play("ui_click")
 	if _map != null:
 		_map.reset_view()
+
+
+func _show_return_menu_confirm() -> void:
+	var existing := get_node_or_null("ReturnMainMenuConfirm")
+	if existing != null:
+		existing.queue_free()
+		return
+	if _sfx != null:
+		_sfx.play("ui_open")
+
+	var overlay := ColorRect.new()
+	overlay.name = "ReturnMainMenuConfirm"
+	overlay.color = Color("06101aa8")
+	overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+	add_child(overlay)
+	overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+	var center := CenterContainer.new()
+	overlay.add_child(center)
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size = Vector2(360.0, 0.0)
+	panel.add_theme_stylebox_override("panel", _box(Color("0b1926f5"), Color("e9d5a8"), 22.0, 18.0))
+	center.add_child(panel)
+
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 14)
+	panel.add_child(vbox)
+
+	var title := _label("返回主界面", 18, TITLE_COLOR)
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vbox.add_child(title)
+
+	var is_mp: bool = _map != null and bool(_map.is_multiplayer_match)
+	var body_text: String = "确定要离开当前对局并返回主界面吗？\n（多人联机连接将会断开）" if is_mp else "确定要退出当前对局并返回主界面吗？"
+	var desc := _label(body_text, 13, TEXT_COLOR)
+	desc.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	desc.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	vbox.add_child(desc)
+
+	var btn_row := HBoxContainer.new()
+	btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	btn_row.add_theme_constant_override("separation", 14)
+	vbox.add_child(btn_row)
+
+	var cancel_btn := Button.new()
+	cancel_btn.text = "取消"
+	cancel_btn.custom_minimum_size = Vector2(110.0, 34.0)
+	cancel_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	cancel_btn.pressed.connect(func() -> void:
+		if _sfx != null:
+			_sfx.play("ui_close")
+		overlay.queue_free()
+	)
+	btn_row.add_child(cancel_btn)
+
+	var confirm_btn := Button.new()
+	confirm_btn.text = "确认返回"
+	confirm_btn.custom_minimum_size = Vector2(110.0, 34.0)
+	confirm_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	confirm_btn.add_theme_color_override("font_color", Color("ff8787"))
+	confirm_btn.pressed.connect(func() -> void:
+		overlay.queue_free()
+		_on_return_to_main_menu()
+	)
+	btn_row.add_child(confirm_btn)
+	_animate_popup_in(panel)
 
 
 func _on_return_to_main_menu() -> void:
@@ -2044,6 +2713,20 @@ func _toggle_labels(button: Button) -> void:
 	button.text = "编号" if _labels_visible else "编号✕"
 	if _map != null:
 		_map.set_labels_visible(_labels_visible)
+
+
+func _toggle_silhouette_mode(button: Button) -> void:
+	UNIT_SYMBOLS.use_silhouette_mode = not UNIT_SYMBOLS.use_silhouette_mode
+	button.text = "剪影" if UNIT_SYMBOLS.use_silhouette_mode else "符号"
+	if _sfx != null:
+		_sfx.play("ui_click")
+	if _map != null and _map.has_method("redraw_screen_labels"):
+		_map.redraw_screen_labels()
+	_refresh_battle_reports()
+	_refresh_orders_list()
+	_refresh_tile_info()
+	if _battle_board != null and _battle_board.visible and _battle_board.has_method("_refresh_all"):
+		_battle_board._refresh_all()
 
 
 func _add_edit_panel(parent: HBoxContainer) -> void:
@@ -2289,15 +2972,24 @@ func _render_refit_deployments(my_cid: String, deps_c: Dictionary) -> void:
 		for u in tile.get("units", []):
 			if u is Dictionary and str(u.get("country_id", "")) == my_cid:
 				existing_units.append(u)
+		var port_seas: Array[String] = _map.get_port_sea_tiles(tid) if _map.has_method("get_port_sea_tiles") else []
+		var existing_sea_units: Array[Dictionary] = []
+		for sid in port_seas:
+			var sea_tile: Dictionary = _map.get_tile(sid)
+			for u in sea_tile.get("units", []):
+				if u is Dictionary and str(u.get("country_id", "")) == my_cid and str(u.get("unit_type", "")) == "navy":
+					existing_sea_units.append(u)
 		for troop_k in t_deps:
 			var tk: String = str(troop_k)
 			var cnt := int(t_deps[troop_k])
 			if cnt <= 0:
 				continue
+			var req_utype := "army" if tk in ["inf", "art", "arm"] else ("navy" if tk in ["BB", "CV", "CR", "SS"] else "air_force")
 			var row := HBoxContainer.new()
 			row.add_theme_constant_override("separation", 4)
 			_orders_list.add_child(row)
-			var lbl := _label("%s · %s ×%d" % [tid, str(troop_names.get(tk, tk)), cnt], 11, TEXT_COLOR)
+			var loc_suffix: String = ("→%s" % port_seas[0]) if (req_utype == "navy" and not port_seas.is_empty()) else ""
+			var lbl := _label("%s%s · %s ×%d" % [tid, loc_suffix, str(troop_names.get(tk, tk)), cnt], 11, TEXT_COLOR)
 			lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			row.add_child(lbl)
 
@@ -2306,13 +2998,15 @@ func _render_refit_deployments(my_cid: String, deps_c: Dictionary) -> void:
 			new_btn.text = "建新(%d)" % batch
 			new_btn.custom_minimum_size = Vector2(56.0, 20.0)
 			new_btn.add_theme_font_size_override("font_size", 10)
+			if req_utype == "navy" and not port_seas.is_empty():
+				new_btn.tooltip_text = "在港口相邻海域 %s 新建海军编队" % port_seas[0]
 			new_btn.pressed.connect(func() -> void:
 				_map.deploy_create_unit(tid, {tk: batch})
 			)
 			row.add_child(new_btn)
 
-			var req_utype := "army" if tk in ["inf", "art", "arm"] else ("navy" if tk in ["BB", "CV", "CR", "SS"] else "air_force")
-			for eu in existing_units:
+			var candidate_units: Array[Dictionary] = existing_sea_units if req_utype == "navy" else existing_units
+			for eu in candidate_units:
 				if str(eu.get("unit_type", "")) != req_utype:
 					continue
 				var eu_total := 0
@@ -2324,6 +3018,8 @@ func _render_refit_deployments(my_cid: String, deps_c: Dictionary) -> void:
 					add_btn.text = "入#%s" % euid
 					add_btn.custom_minimum_size = Vector2(48.0, 20.0)
 					add_btn.add_theme_font_size_override("font_size", 10)
+					if req_utype == "navy":
+						add_btn.tooltip_text = "并入相邻海域 %s 的 TF-%s 舰队" % [str(eu.get("tile_id", "")), euid]
 					add_btn.pressed.connect(func() -> void:
 						_map.deploy_add_to_unit(tid, euid, {tk: 1})
 					)
@@ -2623,6 +3319,7 @@ func _render_production_assignment_panel(cid: String) -> void:
 		var limit := int(econ.get("production_unit_limit", econ.get("victory_points", 0)))
 		var is_industrial := bool(econ.get("can_produce_units", false))
 		var can_place_here := is_industrial or (cid == "CHN" and sel_troop == "inf" and int(econ.get("victory_points", 0)) > 0)
+		var port_ok: bool = _map.has_production_port(tid, sel_troop)
 		var t_deps: Dictionary = deps_c.get(tid, {})
 		var cur := 0
 		var parts := []
@@ -2644,7 +3341,9 @@ func _render_production_assignment_panel(cid: String) -> void:
 		var add_btn := Button.new()
 		add_btn.text = "+"
 		add_btn.custom_minimum_size = Vector2(22.0, 20.0)
-		add_btn.disabled = (remaining <= 0 or cur >= limit or sel_troop.is_empty() or not can_place_here)
+		add_btn.disabled = (remaining <= 0 or cur >= limit or sel_troop.is_empty() or not can_place_here or not port_ok)
+		if not port_ok:
+			add_btn.tooltip_text = "没有通往当前剧本开放海域的港口"
 		add_btn.pressed.connect(func() -> void:
 			_map.assign_production_unit(tid, str(_map.selected_production_troop), 1)
 		)

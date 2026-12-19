@@ -6,8 +6,9 @@ extends RefCounted
 ## - Strict Land / Naval / Air visual isolation + colorblind-friendly luminance redundancy.
 
 const FORMATION_CARD_SIZE := Vector2(74.8, 74.8)
-const CHIP_SIZE := Vector2(37.4, 37.4)
-const CHIP_STEP := Vector2(2.55, -2.55)
+const CHIP_SIZE := Vector2(38.0, 30.0)
+const CHIP_STEP := Vector2(2.0, -5.0)
+const CHIP_THICKNESS := 4.0
 const SAFE_INSET_RATIO := 0.10
 
 const TROOP_ORDER := {
@@ -45,6 +46,32 @@ const TROOP_NAMES := {
 }
 
 const MAX_COMMAND_UNITS := 8
+
+const SILHOUETTE_TEXTURES := {
+	"inf": preload("res://assets/silhouettes/inf.png"),
+	"art": preload("res://assets/silhouettes/art.png"),
+	"arm": preload("res://assets/silhouettes/arm.png"),
+	"ftr": preload("res://assets/silhouettes/ftr.png"),
+	"bmr": preload("res://assets/silhouettes/bmr.png"),
+	"BB": preload("res://assets/silhouettes/bb.png"),
+	"CV": preload("res://assets/silhouettes/cv.png"),
+	"CR": preload("res://assets/silhouettes/cr.png"),
+	"SS": preload("res://assets/silhouettes/ss.png"),
+}
+
+const TROOP_COLORS := {
+	"inf": Color("f1c615"),
+	"SS": Color("f1c615"),
+	"art": Color("4c74ed"),
+	"CR": Color("4c74ed"),
+	"arm": Color("3fa750"),
+	"CV": Color("3fa750"),
+	"ftr": Color("3fa750"),
+	"BB": Color("d72c32"),
+	"bmr": Color("d72c32"),
+}
+
+static var use_silhouette_mode: bool = true
 
 # Axis: dark matte backgrounds + pure white ink (#ffffff).
 # Allies: light matte backgrounds + pure dark ink (#111418).
@@ -95,13 +122,13 @@ const FACTION_STYLES := {
 		"edge": Color("92825d"),
 	},
 	"USA": {
-		"body": Color("b5cdb0"),
-		"header": Color("96b38f"),
+		"body": Color("9fc2e6"),
+		"header": Color("7ca6d4"),
 		"ink": Color("111418"),
 		"water": Color("86a8be"),
 		"water_wave": Color("9cbcd0"),
 		"speed": Color(1.0, 1.0, 1.0, 0.36),
-		"edge": Color("6b8466"),
+		"edge": Color("4f749c"),
 	},
 	"CHN": {
 		"body": Color("e2ca8c"),
@@ -364,8 +391,8 @@ static func _draw_formation_header(
 	match kind:
 		"army":
 			# Top line: "XX" echelon; bottom line: bold formation ID (matching army.jpeg).
-			_draw_centered_text(canvas, bold_font, "XX", Vector2(center.x, rect.position.y + rect.size.y * 0.28), 9, ink)
-			_draw_centered_text(canvas, bold_font, uid, Vector2(center.x, rect.position.y + rect.size.y * 0.72), 16, ink)
+			_draw_centered_text(canvas, bold_font, "XX", Vector2(center.x, rect.position.y + rect.size.y * 0.30), 8, ink)
+			_draw_centered_text(canvas, bold_font, uid, Vector2(center.x, rect.position.y + rect.size.y * 0.72), 15, ink)
 		"navy":
 			# Left: anchor icon; center-right: bold "TF-<id>"; top-right: small "TF" (matching navy.jpeg).
 			var anchor_rect := Rect2(rect.position.x + 1.0, center.y - 7.0, 13.0, 14.0)
@@ -464,21 +491,75 @@ static func draw_stacked_unit_chips(
 	if slots.is_empty():
 		slots.append({"troop": _default_troop_for_kind(kind), "lost": false})
 
-	# Draw bottom-to-top: unit chips first, then the formation command cap chip on top.
+	# Draw bottom-to-top: height-scaled ground shadow, unit chips, then formation command cap.
 	var chip_count := slots.size()
 	var rects := _stack_layer_rects(chip_count + 1)
+
+	var base_origin := origin.round()
 
 	var bounds := Rect2()
 	for idx in range(chip_count):
 		var slot: Dictionary = slots[chip_count - 1 - idx]
-		var chip_rect := Rect2(origin + rects[idx].position, rects[idx].size)
+		var chip_rect := Rect2(base_origin + rects[idx].position, rects[idx].size)
 		_draw_single_unit_chip(canvas, str(slot["troop"]), kind, style, chip_rect)
-		bounds = chip_rect if idx == 0 else bounds.merge(chip_rect)
+		var extruded := Rect2(chip_rect.position, chip_rect.size + Vector2(0.0, CHIP_THICKNESS))
+		bounds = extruded if idx == 0 else bounds.merge(extruded)
 
 	var cap_local: Rect2 = rects[chip_count]
-	var cap_rect := Rect2(origin + cap_local.position, cap_local.size)
+	var cap_rect := Rect2(base_origin + cap_local.position, cap_local.size)
 	_draw_stack_command_cap(canvas, bold_font, unit, kind, style, cap_rect)
-	return bounds.merge(cap_rect)
+	return bounds.merge(Rect2(cap_rect.position, cap_rect.size + Vector2(0.0, CHIP_THICKNESS)))
+
+
+static func _draw_chip_extrusion(
+		canvas: CanvasItem, rect: Rect2, radius: float, side_col: Color, bottom_edge_col: Color
+) -> void:
+	# Inter-layer ambient occlusion / contact shadow.
+	_draw_rounded_rect_filled(
+		canvas,
+		Rect2(rect.position + Vector2(1.0, CHIP_THICKNESS + 1.0), rect.size),
+		radius,
+		Color(0.0, 0.0, 0.0, 0.28)
+	)
+	# 3D extruded vertical side wall + crisp dark bottom rim (exact integer offsets).
+	_draw_rounded_rect_filled(
+		canvas,
+		Rect2(rect.position + Vector2(0.0, CHIP_THICKNESS), rect.size),
+		radius,
+		bottom_edge_col
+	)
+	_draw_rounded_rect_filled(
+		canvas,
+		Rect2(rect.position + Vector2(0.0, CHIP_THICKNESS - 1.0), rect.size),
+		radius,
+		side_col
+	)
+	_draw_rounded_rect_filled(
+		canvas,
+		Rect2(rect.position + Vector2(0.0, CHIP_THICKNESS - 2.0), rect.size),
+		radius,
+		side_col.lightened(0.08)
+	)
+
+
+static func _draw_chip_top_bevel(canvas: CanvasItem, rect: Rect2, radius: float) -> void:
+	# Top-left specular highlight & bottom-right subtle shade for hard plastic/wood bevel feel.
+	var r := minf(radius, minf(rect.size.x, rect.size.y) * 0.35)
+	canvas.draw_line(
+		Vector2(rect.position.x + r, rect.position.y + 1.0),
+		Vector2(rect.end.x - r, rect.position.y + 1.0),
+		Color(1.0, 1.0, 1.0, 0.38), 1.2, true
+	)
+	canvas.draw_line(
+		Vector2(rect.position.x + 1.0, rect.position.y + r),
+		Vector2(rect.position.x + 1.0, rect.end.y - r),
+		Color(1.0, 1.0, 1.0, 0.24), 1.1, true
+	)
+	canvas.draw_line(
+		Vector2(rect.position.x + r, rect.end.y - 0.8),
+		Vector2(rect.end.x - r, rect.end.y - 0.8),
+		Color(0.0, 0.0, 0.0, 0.26), 1.1, true
+	)
 
 
 static func _draw_stack_command_cap(
@@ -489,9 +570,9 @@ static func _draw_stack_command_cap(
 	var radius := 4.0
 	var uid := str(unit.get("id", ""))
 
-	# Thin cardboard edge + subtle drop shadow.
-	_draw_rounded_rect_filled(canvas, Rect2(rect.position + Vector2(1.5, 2.0), rect.size), radius, Color(0.0, 0.0, 0.0, 0.30))
-	_draw_rounded_rect_filled(canvas, Rect2(rect.position + Vector2(0.5, 0.7), rect.size), radius, Color(style["edge"], 0.90))
+	var hdr_col: Color = style["header"] as Color
+	var edge_col: Color = style["edge"] as Color
+	_draw_chip_extrusion(canvas, rect, radius, hdr_col.darkened(0.32), edge_col.darkened(0.28))
 
 	# Command cap uses the deeper header tone while keeping branch background accents.
 	var cap_style := style.duplicate()
@@ -499,61 +580,77 @@ static func _draw_stack_command_cap(
 	_draw_branch_background(canvas, rect, kind, cap_style, radius)
 
 	# 10% safe area branch border.
-	var inset := roundf(rect.size.x * SAFE_INSET_RATIO)
-	var safe_rect := Rect2(
-		rect.position + Vector2(inset, inset),
-		rect.size - Vector2(inset * 2.0, inset * 2.0)
-	)
-	_draw_branch_border(canvas, safe_rect, kind, ink, 1.6, 2.0 if kind == "army" else 0.0, 0.0)
-	_draw_rounded_rect_stroke(canvas, rect, radius, Color(style["edge"], 0.85), 1.0)
-
-	# Branch emblem / echelon on upper half + bold formation ID on lower half.
-	var center_x := safe_rect.get_center().x
-	if bool(unit.get("is_pending_production", false)):
-		_draw_centered_text(canvas, bold_font, "待部署", Vector2(center_x, safe_rect.get_center().y), 10, Color("ffd43b"))
-		canvas.draw_rect(rect, Color("ffd43b"), false, 1.8)
-		return
-	match kind:
-		"army":
-			_draw_centered_text(canvas, bold_font, "XX", Vector2(center_x, safe_rect.position.y + safe_rect.size.y * 0.28), 9, ink)
-			_draw_centered_text(canvas, bold_font, uid, Vector2(center_x, safe_rect.position.y + safe_rect.size.y * 0.68), 15, ink)
-		"navy":
-			var anchor_rect := Rect2(center_x - 5.5, safe_rect.position.y + 1.0, 11.0, 12.0)
-			_draw_anchor_emblem(canvas, anchor_rect, ink)
-			_draw_centered_text(canvas, bold_font, "TF-%s" % uid, Vector2(center_x, safe_rect.position.y + safe_rect.size.y * 0.63), 10, ink)
-		"air_force":
-			var is_carrier := bool(unit.get("is_carrier_air", false))
-			var wing_rect := Rect2(center_x - 8.5, safe_rect.position.y + 3.0, 17.0, 9.0)
-			_draw_wings_emblem(canvas, wing_rect, Color("38bdf8") if is_carrier else ink)
-			var cap_label := ("%s CV" if is_carrier else "%s AF") % uid
-			_draw_centered_text(canvas, bold_font, cap_label, Vector2(center_x, safe_rect.position.y + safe_rect.size.y * 0.68), 10, ink)
-			if is_carrier:
-				canvas.draw_rect(Rect2(rect.position.x + 2.0, rect.end.y - 4.0, rect.size.x - 4.0, 2.5), Color("38bdf8"))
-
-
-static func _draw_single_unit_chip(
-		canvas: CanvasItem, troop: String, kind: String, style: Dictionary, rect: Rect2
-) -> void:
-	var ink: Color = style["ink"]
-	var radius := 4.0
-
-	# Thin cardboard edge + subtle drop shadow.
-	_draw_rounded_rect_filled(canvas, Rect2(rect.position + Vector2(1.5, 2.0), rect.size), radius, Color(0.0, 0.0, 0.0, 0.28))
-	_draw_rounded_rect_filled(canvas, Rect2(rect.position + Vector2(0.5, 0.7), rect.size), radius, Color(style["edge"], 0.88))
-
-	# Full-bleed branch background.
-	_draw_branch_background(canvas, rect, kind, style, radius)
-
-	# 10% safe area inner border.
-	var inset := roundf(rect.size.x * SAFE_INSET_RATIO)
+	var inset := roundf(minf(rect.size.x, rect.size.y) * SAFE_INSET_RATIO)
 	var safe_rect := Rect2(
 		rect.position + Vector2(inset, inset),
 		rect.size - Vector2(inset * 2.0, inset * 2.0)
 	)
 	_draw_branch_border(canvas, safe_rect, kind, ink, 1.5, 2.0 if kind == "army" else 0.0, 0.0)
+	_draw_chip_top_bevel(canvas, rect, radius)
+	_draw_rounded_rect_stroke(canvas, rect, radius, Color(edge_col, 0.90), 1.0)
 
-	# Crisp outer bevel line.
-	_draw_rounded_rect_stroke(canvas, rect, radius, Color(style["edge"], 0.75), 1.0)
+	# Branch emblem / echelon on upper half + bold formation ID on lower half.
+	var center_x := safe_rect.get_center().x
+	if bool(unit.get("is_pending_production", false)):
+		_draw_centered_text(canvas, bold_font, "待部署", Vector2(center_x, safe_rect.get_center().y), 9, Color("ffd43b"))
+		canvas.draw_rect(rect, Color("ffd43b"), false, 1.8)
+		return
+	match kind:
+		"army":
+			_draw_centered_text(canvas, bold_font, "XX", Vector2(center_x, safe_rect.position.y + safe_rect.size.y * 0.30), 7, ink)
+			_draw_centered_text(canvas, bold_font, uid, Vector2(center_x, safe_rect.position.y + safe_rect.size.y * 0.72), 11, ink)
+		"navy":
+			var anchor_rect := Rect2(center_x - 5.0, safe_rect.position.y + 0.5, 10.0, 9.0)
+			_draw_anchor_emblem(canvas, anchor_rect, ink)
+			_draw_centered_text(canvas, bold_font, "TF-%s" % uid, Vector2(center_x, safe_rect.position.y + safe_rect.size.y * 0.62), 9, ink)
+		"air_force":
+			var is_carrier := bool(unit.get("is_carrier_air", false))
+			var wing_rect := Rect2(center_x - 8.0, safe_rect.position.y + 1.5, 16.0, 8.0)
+			_draw_wings_emblem(canvas, wing_rect, Color("38bdf8") if is_carrier else ink)
+			var cap_label := ("%s CV" if is_carrier else "%s AF") % uid
+			_draw_centered_text(canvas, bold_font, cap_label, Vector2(center_x, safe_rect.position.y + safe_rect.size.y * 0.70), 9, ink)
+			if is_carrier:
+				canvas.draw_rect(Rect2(rect.position.x + 2.0, rect.end.y - 3.5, rect.size.x - 4.0, 2.2), Color("38bdf8"))
+
+
+static func _draw_single_unit_chip(
+		canvas: CanvasItem, troop: String, kind: String, style: Dictionary, rect: Rect2
+) -> void:
+	var radius := 4.0
+	if use_silhouette_mode and TROOP_COLORS.has(troop):
+		var chip_col: Color = TROOP_COLORS[troop] as Color
+		var side_col: Color = chip_col.darkened(0.36)
+		var edge_col: Color = chip_col.darkened(0.56)
+		var sil_ink := Color("111418")
+		_draw_chip_extrusion(canvas, rect, radius, side_col, edge_col)
+		_draw_rounded_rect_filled(canvas, rect, radius, chip_col)
+		_draw_chip_top_bevel(canvas, rect, radius)
+		_draw_rounded_rect_stroke(canvas, rect, radius, edge_col, 1.1)
+		var inset_c := roundf(minf(rect.size.x, rect.size.y) * SAFE_INSET_RATIO)
+		var inner_rect := Rect2(
+			rect.position + Vector2(inset_c, inset_c),
+			rect.size - Vector2(inset_c * 2.0, inset_c * 2.0)
+		)
+		draw_troop_symbol(canvas, troop, inner_rect, sil_ink, 1.7, false)
+		return
+
+	var ink: Color = style["ink"]
+	var body_col: Color = style["body"] as Color
+	var edge_std: Color = style["edge"] as Color
+	_draw_chip_extrusion(canvas, rect, radius, body_col.darkened(0.30), edge_std.darkened(0.24))
+
+	# Full-bleed branch background.
+	_draw_branch_background(canvas, rect, kind, style, radius)
+
+	# 10% safe area inner border.
+	var inset := roundf(minf(rect.size.x, rect.size.y) * SAFE_INSET_RATIO)
+	var safe_rect := Rect2(
+		rect.position + Vector2(inset, inset),
+		rect.size - Vector2(inset * 2.0, inset * 2.0)
+	)
+	_draw_branch_border(canvas, safe_rect, kind, ink, 1.4, 2.0 if kind == "army" else 0.0, 0.0)
+	_draw_chip_top_bevel(canvas, rect, radius)
+	_draw_rounded_rect_stroke(canvas, rect, radius, Color(edge_std, 0.82), 1.0)
 
 	# Strictly centered symbol — zero numbers, zero text.
 	var symbol_rect := safe_rect.grow(-3.0)
@@ -600,10 +697,26 @@ static func draw_compact_badge(
 # ---------------------------------------------------------------------------
 
 static func draw_troop_symbol(
-		canvas: CanvasItem, troop: String, rect: Rect2, ink: Color, stroke_width: float = 1.5
+		canvas: CanvasItem, troop: String, rect: Rect2, ink: Color, stroke_width: float = 1.5, use_troop_color: bool = true
 ) -> void:
 	if rect.size.x <= 2.0 or rect.size.y <= 2.0:
 		return
+
+	if use_silhouette_mode and SILHOUETTE_TEXTURES.has(troop):
+		var tex: Texture2D = SILHOUETTE_TEXTURES[troop] as Texture2D
+		if tex != null:
+			var tsz: Vector2 = tex.get_size()
+			if tsz.x > 0.0 and tsz.y > 0.0:
+				var scale_f: float = minf(rect.size.x / tsz.x, rect.size.y / tsz.y)
+				var dst_sz: Vector2 = tsz * scale_f
+				var dst_rect := Rect2(rect.get_center() - dst_sz * 0.5, dst_sz)
+				var draw_col: Color = ink
+				if use_troop_color and TROOP_COLORS.has(troop):
+					var base_col: Color = TROOP_COLORS[troop] as Color
+					draw_col = Color(base_col.r, base_col.g, base_col.b, ink.a)
+					canvas.draw_texture_rect(tex, Rect2(dst_rect.position + Vector2(1.0, 1.0), dst_rect.size), false, Color(0.0, 0.0, 0.0, 0.42 * ink.a))
+				canvas.draw_texture_rect(tex, dst_rect, false, draw_col)
+				return
 
 	match troop:
 		"inf", "art", "arm":
@@ -689,8 +802,10 @@ static func _draw_branch_background(
 		canvas.draw_rect(rect, style["body"])
 
 	if kind == "navy":
-		# Lower 30% wavy waterline band (full bleed to edges).
-		var water_top := roundf(rect.position.y + rect.size.y * 0.70)
+		# Wavy waterline band: slimmer on compact/stacked chips so the bottom rim stays crisp.
+		var is_small_chip: bool = rect.size.y <= 36.0
+		var water_ratio: float = 0.84 if is_small_chip else 0.70
+		var water_top := roundf(rect.position.y + rect.size.y * water_ratio)
 		var water_h := rect.end.y - water_top
 		var water_rect := Rect2(rect.position.x, water_top, rect.size.x, water_h)
 		if radius > 0.0:
@@ -699,18 +814,19 @@ static func _draw_branch_background(
 			canvas.draw_rect(water_rect, style["water"])
 		var wave_color: Color = style["water_wave"]
 		var wave_count := 4 if rect.size.x >= 60.0 else 3
-		for row_idx in range(2):
-			var wy := water_top + water_h * (0.38 if row_idx == 0 else 0.76)
+		var wave_rows: int = 1 if is_small_chip else 2
+		for row_idx in range(wave_rows):
+			var wy := water_top + water_h * (0.52 if is_small_chip else (0.38 if row_idx == 0 else 0.76))
 			var wave_pts := PackedVector2Array()
 			var steps := wave_count * 6
-			var margin := radius * 0.5 if (radius > 0.0 and row_idx == 1) else 0.0
+			var margin := radius * 0.5 if (radius > 0.0 and (row_idx == 1 or is_small_chip)) else 0.0
 			for s in range(steps + 1):
 				var t := float(s) / float(steps)
 				var wx := lerpf(rect.position.x + margin, rect.end.x - margin, t)
 				var phase := t * float(wave_count) * TAU + float(row_idx) * PI
-				var dy := sin(phase) * maxf(1.2, water_h * 0.11)
-				wave_pts.append(Vector2(wx, clampf(wy + dy, water_top + 1.0, rect.end.y - 1.0)))
-			canvas.draw_polyline(wave_pts, wave_color, 1.3, true)
+				var dy := sin(phase) * maxf(0.9 if is_small_chip else 1.2, water_h * 0.11)
+				wave_pts.append(Vector2(wx, clampf(wy + dy, water_top + 0.8, rect.end.y - 0.8)))
+			canvas.draw_polyline(wave_pts, wave_color, 1.0 if is_small_chip else 1.3, true)
 
 	elif kind == "air_force":
 		# 45-degree diagonal speed lines (bottom-left to top-right), clipped to rect.
@@ -1026,6 +1142,125 @@ static func draw_unit_tooltip(
 	cursor_y += divider_gap
 
 	# Footer summary
+	var footer_center_y := cursor_y + footer_h * 0.5
+	if not footer_left.is_empty():
+		_draw_aligned_text(canvas, font, footer_left, content_left, footer_center_y, 11, Color("a4bbc1"))
+	_draw_aligned_text(canvas, font, footer_right, content_right, footer_center_y, 11, Color("a4bbc1"), true)
+
+
+static func draw_compact_group_tooltip(
+		canvas: CanvasItem, font: Font, bold_font: Font,
+		units: Array, anchor_rect: Rect2, viewport_size: Vector2
+) -> void:
+	if units.is_empty():
+		return
+	if units.size() == 1 and units[0] is Dictionary:
+		draw_unit_tooltip(canvas, font, bold_font, units[0], anchor_rect, viewport_size)
+		return
+
+	var first: Dictionary = units[0]
+	var kind := str(first.get("unit_type", "army"))
+	var country_id := str(first.get("country_id", ""))
+	var tile_id := str(first.get("tile_id", ""))
+	var style := get_faction_style(country_id)
+
+	var country_zh := str(COUNTRY_NAMES.get(country_id, country_id))
+	var type_zh := "待部署" if bool(first.get("is_pending_production", false)) else ("舰载机" if (kind == "air_force" and bool(first.get("is_carrier_air", false))) else str(UNIT_TYPE_TITLES.get(kind, "")))
+	var title_text := "%s · %s × %d" % [country_zh, type_zh, units.size()]
+	if not tile_id.is_empty():
+		title_text += " (%s)" % tile_id
+
+	var order: Array = TROOP_ORDER.get(kind, [])
+	var rows: Array[Dictionary] = []
+	var grand_total := 0
+	for item in units:
+		if not (item is Dictionary):
+			continue
+		var u: Dictionary = item
+		var uid := str(u.get("id", ""))
+		var u_label := "待部署" if bool(u.get("is_pending_production", false)) else "%s%s" % [uid, type_zh]
+		var strength: Dictionary = u.get("strength", {})
+		var parts: Array[String] = []
+		var seen: Dictionary = {}
+		for troop in order:
+			var t := str(troop)
+			var cnt := maxi(0, int(strength.get(t, 0)))
+			if cnt > 0:
+				parts.append("%s×%d" % [str(TROOP_NAMES.get(t, t)), cnt])
+				grand_total += cnt
+				seen[t] = true
+		for troop in strength:
+			var t := str(troop)
+			if seen.has(t):
+				continue
+			var cnt := maxi(0, int(strength.get(t, 0)))
+			if cnt > 0:
+				parts.append("%s×%d" % [str(TROOP_NAMES.get(t, t)), cnt])
+				grand_total += cnt
+		rows.append({
+			"left": u_label,
+			"right": " ".join(parts) if not parts.is_empty() else "无兵力",
+		})
+
+	var footer_left := "位置 %s" % tile_id if not tile_id.is_empty() else ""
+	var footer_right := "合计 %d 单位" % grand_total
+
+	var pad_x := 12.0
+	var pad_y := 9.0
+	var accent_w := 4.0
+	var row_h := 22.0
+	var header_h := 22.0
+	var footer_h := 18.0
+	var divider_gap := 10.0
+
+	var max_row_w := bold_font.get_string_size(title_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x
+	for row in rows:
+		var lw := bold_font.get_string_size(str(row["left"]), HORIZONTAL_ALIGNMENT_LEFT, -1, 12).x
+		var rw := font.get_string_size(str(row["right"]), HORIZONTAL_ALIGNMENT_LEFT, -1, 12).x
+		max_row_w = maxf(max_row_w, lw + 18.0 + rw)
+	var footer_w := font.get_string_size(footer_left, HORIZONTAL_ALIGNMENT_LEFT, -1, 11).x \
+		+ font.get_string_size(footer_right, HORIZONTAL_ALIGNMENT_LEFT, -1, 11).x + 16.0
+	max_row_w = maxf(max_row_w, footer_w)
+
+	var width := ceilf(maxf(204.0, max_row_w + pad_x * 2.0 + accent_w))
+	var body_h := float(maxi(1, rows.size())) * row_h
+	var height := ceilf(pad_y * 2.0 + header_h + divider_gap + body_h + divider_gap + footer_h)
+
+	var margin := 14.0
+	var top_safe := 76.0
+	var pos_x := anchor_rect.end.x + 10.0
+	if pos_x + width > viewport_size.x - margin:
+		pos_x = anchor_rect.position.x - width - 10.0
+	pos_x = clampf(pos_x, margin, maxf(margin, viewport_size.x - width - margin))
+	var pos_y := clampf(anchor_rect.position.y, top_safe, maxf(top_safe, viewport_size.y - height - margin))
+	var rect := Rect2(roundf(pos_x), roundf(pos_y), width, height)
+
+	_draw_rounded_rect_filled(canvas, Rect2(rect.position + Vector2(3.0, 4.0), rect.size), 5.0, Color(0.0, 0.0, 0.0, 0.45))
+	_draw_rounded_rect_filled(canvas, rect, 5.0, Color("091725f2"))
+	canvas.draw_rect(Rect2(rect.position.x + 1.0, rect.position.y + 4.0, accent_w, rect.size.y - 8.0), style["body"])
+	_draw_rounded_rect_stroke(canvas, rect, 5.0, Color("4a6b7f"), 1.2)
+
+	var content_left := rect.position.x + accent_w + pad_x
+	var content_right := rect.end.x - pad_x
+	var cursor_y := rect.position.y + pad_y
+
+	_draw_aligned_text(canvas, bold_font, title_text, content_left, cursor_y + header_h * 0.5, 13, Color("e9d5a8"))
+	cursor_y += header_h
+
+	var div1_y := roundf(cursor_y + divider_gap * 0.5)
+	canvas.draw_line(Vector2(content_left, div1_y), Vector2(content_right, div1_y), Color("385465"), 1.0)
+	cursor_y += divider_gap
+
+	for row in rows:
+		var row_center_y := cursor_y + row_h * 0.5
+		_draw_aligned_text(canvas, bold_font, str(row["left"]), content_left, row_center_y, 12, Color("dce9e9"))
+		_draw_aligned_text(canvas, font, str(row["right"]), content_right, row_center_y, 12, Color("f3e7ad"), true)
+		cursor_y += row_h
+
+	var div2_y := roundf(cursor_y + divider_gap * 0.5)
+	canvas.draw_line(Vector2(content_left, div2_y), Vector2(content_right, div2_y), Color("385465"), 1.0)
+	cursor_y += divider_gap
+
 	var footer_center_y := cursor_y + footer_h * 0.5
 	if not footer_left.is_empty():
 		_draw_aligned_text(canvas, font, footer_left, content_left, footer_center_y, 11, Color("a4bbc1"))

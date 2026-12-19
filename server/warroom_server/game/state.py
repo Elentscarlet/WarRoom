@@ -118,7 +118,7 @@ class MatchState:
                         "unit_id": uid,
                         "tile_id": u.tile_id,
                         "valid_tiles": valid_air_landing_tiles(
-                            u, cid, self.countries, self.tiles, self.units
+                            u, cid, self.countries, self.tiles, self.units, pact_active=self.pact_active
                         ),
                     }
                     for (cid, uid), u in self.units.items()
@@ -317,6 +317,8 @@ def compute_pending_sea_raids(
 
         # Enemy convoy fleets in this sea tile (independent of port tiles)
         for conv in sea_tile.convoys:
+            if conv.resources.oil + conv.resources.iron + conv.resources.osr <= 0:
+                continue
             if f"{sea_tid}:{conv.country_id}" in raided_tgt_set:
                 continue
             if are_enemies(raider_cid, conv.country_id, pact_active=pact_active):

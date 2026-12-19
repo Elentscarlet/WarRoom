@@ -288,6 +288,51 @@
         "iron": 1,
         "osr": 0
       }
+    },
+    {
+      "land_tile": "R3",
+      "sea_tile": "A-4",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 0
+      }
+    },
+    {
+      "land_tile": "R2",
+      "sea_tile": "A-4",
+      "resources": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 1
+      }
+    },
+    {
+      "land_tile": "R4",
+      "sea_tile": "A-5",
+      "resources": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      }
+    },
+    {
+      "land_tile": "N10",
+      "sea_tile": "A-5",
+      "resources": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      }
+    },
+    {
+      "land_tile": "G10",
+      "sea_tile": "A-6",
+      "resources": {
+        "oil": 0,
+        "iron": 1,
+        "osr": 0
+      }
     }
   ]
 }

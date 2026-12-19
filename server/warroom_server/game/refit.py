@@ -3,10 +3,21 @@ from collections.abc import Mapping
 from dataclasses import replace
 
 from .models import Country, Tile, Unit, UnitType
-from .movement import are_enemies, _has_enemy_units_on_tile, _next_unit_id, _unit_total_strength
+from .movement import (
+    are_enemies,
+    update_conflict_markers,
+    _has_enemy_units_on_tile,
+    _next_unit_id,
+    _unit_total_strength,
+)
 from .phases import Phase, RoundState
 
 MAX_UNIT_SIZE = 8
+_AXIS_COUNTRIES = frozenset({"GER", "ITA", "JPN"})
+
+
+def _is_ally_or_self(country_a: str, country_b: str) -> bool:
+    return (country_a in _AXIS_COUNTRIES) == (country_b in _AXIS_COUNTRIES)
 
 
 def _tile_owner(tile_id: str, countries: Mapping[str, Country]) -> str | None:
@@ -22,6 +33,8 @@ def valid_air_landing_tiles(
     countries: Mapping[str, Country],
     tiles: Mapping[str, Tile],
     units: Mapping[tuple[str, str], Unit],
+    *,
+    pact_active: bool = False,
 ) -> list[str]:
     if unit.unit_type != UnitType.AIR_FORCE or _unit_total_strength(unit) <= 0:
         return []
@@ -45,16 +58,21 @@ def valid_air_landing_tiles(
     valid: list[str] = []
     for tid in reachable:
         tile = tiles[tid]
-        if tile.in_conflict or tile.is_impassable or _has_enemy_units_on_tile(tid, country_id, units):
+        if tile.in_conflict or tile.is_impassable or _has_enemy_units_on_tile(
+            tid, country_id, units, pact_active=pact_active
+        ):
             continue
         if not tile.is_sea:
             owner = _tile_owner(tid, countries)
-            if owner is not None and not are_enemies(country_id, owner):
+            if owner is not None:
+                if _is_ally_or_self(country_id, owner):
+                    valid.append(tid)
+            elif tile.pro_allied and country_id not in _AXIS_COUNTRIES:
                 valid.append(tid)
         elif unit.is_carrier_air:
             has_friendly_cv = any(
                 u.tile_id == tid
-                and not are_enemies(country_id, uc)
+                and _is_ally_or_self(country_id, uc)
                 and u.unit_type == UnitType.NAVY
                 and int(u.strength.get("CV", 0)) > 0
                 for (uc, _), u in units.items()
@@ -68,16 +86,27 @@ def eliminate_stranded_air_units(
     countries: Mapping[str, Country],
     tiles: Mapping[str, Tile],
     units: Mapping[tuple[str, str], Unit],
+    *,
+    pact_active: bool = False,
 ) -> tuple[dict[str, Country], dict[tuple[str, str], Unit]]:
     next_units = dict(units)
     removed_by_country: dict[str, set[str]] = {}
+    # Pass 1: return all temporary carrier air tokens first so they don't block landing checks.
     for (cid, uid), unit in list(next_units.items()):
         if unit.is_carrier_air:
             next_units.pop((cid, uid), None)
             removed_by_country.setdefault(cid, set()).add(uid)
-            continue
+
+    refreshed_tiles = update_conflict_markers(
+        tiles, next_units, countries, pact_active=pact_active
+    )
+
+    # Pass 2: eliminate land-based air units that have no valid landing tile within 2 steps.
+    for (cid, uid), unit in list(next_units.items()):
         if unit.unit_type == UnitType.AIR_FORCE and unit.used and _unit_total_strength(unit) > 0:
-            if not valid_air_landing_tiles(unit, cid, countries, tiles, next_units):
+            if not valid_air_landing_tiles(
+                unit, cid, countries, refreshed_tiles, next_units, pact_active=pact_active
+            ):
                 next_units.pop((cid, uid), None)
                 removed_by_country.setdefault(cid, set()).add(uid)
 
@@ -100,6 +129,8 @@ def land_air_unit(
     country_id: str,
     unit_id: str,
     to_tile_id: str,
+    *,
+    pact_active: bool = False,
 ) -> dict[tuple[str, str], Unit]:
     if round_state.phase != Phase.REFIT_DEPLOY:
         raise ValueError("Air landing is only allowed during REFIT_DEPLOY.")
@@ -109,7 +140,9 @@ def land_air_unit(
         raise ValueError("Target unit is not an air force unit.")
     if not unit.used:
         raise ValueError("This air unit does not require landing.")
-    allowed = valid_air_landing_tiles(unit, country_id, countries, tiles, units)
+    allowed = valid_air_landing_tiles(
+        unit, country_id, countries, tiles, units, pact_active=pact_active
+    )
     if to_tile_id not in allowed:
         raise ValueError(f"Tile {to_tile_id!r} is not a valid landing zone.")
 
@@ -251,6 +284,21 @@ def _unit_type_for_troop(troop: str) -> UnitType:
     raise ValueError(f"Unknown troop type {troop!r}.")
 
 
+def naval_deploy_sea_tiles(tile_id: str, tiles: Mapping[str, Tile]) -> list[str]:
+    """Return port destinations enabled in this scenario, in configured order."""
+    tile = tiles.get(tile_id)
+    if tile is None:
+        return []
+    if tile.is_sea:
+        return [tile_id]
+    sea_ids: list[str] = []
+    for port in tile.ports:
+        sea = tiles.get(port.sea_tile)
+        if sea is not None and sea.is_sea and port.sea_tile not in sea_ids:
+            sea_ids.append(port.sea_tile)
+    return sea_ids
+
+
 def deploy_create_unit(
     round_state: RoundState,
     countries: Mapping[str, Country],
@@ -259,6 +307,8 @@ def deploy_create_unit(
     country_id: str,
     tile_id: str,
     deploy_strength: Mapping[str, int],
+    *,
+    tiles: Mapping[str, Tile] | None = None,
 ) -> tuple[dict[str, Country], dict[tuple[str, str], Unit], dict[str, dict[str, dict[str, int]]]]:
     if round_state.phase != Phase.REFIT_DEPLOY:
         raise ValueError("Deployment is only allowed during REFIT_DEPLOY phase.")
@@ -298,10 +348,17 @@ def deploy_create_unit(
     else:
         deps_c.pop(tile_id, None)
 
+    spawn_tile_id = tile_id
+    if inferred_type == UnitType.NAVY and tiles is not None:
+        sea_tiles = naval_deploy_sea_tiles(tile_id, tiles)
+        if not sea_tiles:
+            raise ValueError(f"Naval deployment on {tile_id!r} requires an adjacent port sea region.")
+        spawn_tile_id = sea_tiles[0]
+
     new_id = _next_unit_id(country)
     new_unit = Unit(
         id=new_id,
-        tile_id=tile_id,
+        tile_id=spawn_tile_id,
         unit_type=inferred_type,
         strength=cleaned,
         used=False,
@@ -326,11 +383,19 @@ def deploy_add_to_unit(
     tile_id: str,
     target_unit_id: str,
     deploy_strength: Mapping[str, int],
+    *,
+    tiles: Mapping[str, Tile] | None = None,
 ) -> tuple[dict[tuple[str, str], Unit], dict[str, dict[str, dict[str, int]]]]:
     if round_state.phase != Phase.REFIT_DEPLOY:
         raise ValueError("Deployment is only allowed during REFIT_DEPLOY phase.")
     dst = units.get((country_id, target_unit_id))
-    if dst is None or dst.tile_id != tile_id:
+    if dst is None:
+        raise ValueError("Target unit not found on deployment tile.")
+    if dst.unit_type == UnitType.NAVY and tiles is not None:
+        allowed_tiles = set(naval_deploy_sea_tiles(tile_id, tiles))
+        if dst.tile_id not in allowed_tiles:
+            raise ValueError("Target naval unit must be in the port's adjacent sea region.")
+    elif dst.tile_id != tile_id:
         raise ValueError("Target unit not found on deployment tile.")
 
     deps_c = {tid: dict(u_d) for tid, u_d in pending_deployments.get(country_id, {}).items()}

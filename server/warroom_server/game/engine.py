@@ -96,10 +96,19 @@ class GameEngine:
         return cls(state)
 
     def settle_economy(self, player_id: str, *, expected_round: int) -> MatchState:
+        refreshed_tiles = {
+            tid: replace(t, conflict_flipped=False) if t.conflict_flipped else t
+            for tid, t in _update_conflict_markers(
+                self._state.tiles,
+                self._state.units,
+                self._state.countries,
+                pact_active=self._state.pact_active,
+            ).items()
+        }
         result = _settle_economy(
             self._state.round_state,
             self._state.countries,
-            self._state.tiles,
+            refreshed_tiles,
             player_id,
             expected_round=expected_round,
         )
@@ -108,6 +117,7 @@ class GameEngine:
             version=self._state.version + 1,
             round_state=result.round_state,
             countries=result.countries,
+            tiles=refreshed_tiles,
             planning_bids={},
             planning_orders={},
             turn_order_picker_queue=(),
@@ -396,6 +406,9 @@ class GameEngine:
         neutral_def_set = set(self._state.round_neutral_defense_units)
         next_units = {}
         removed_by_country: dict[str, set[str]] = {}
+        battle_participants: list[str] = []
+        battle_participating_units: dict[str, dict[str, int]] = {}
+        battle_casualties: dict[str, dict[str, int]] = {}
         next_casualties = {
             cid: dict(c_map) for cid, c_map in self._state.round_casualties.items()
         }
@@ -404,11 +417,20 @@ class GameEngine:
             if unit.tile_id != tile_id or (tile.is_sea and unit.unit_type == UnitType.ARMY):
                 next_units[key] = unit
                 continue
-            new_strength = surviving_map.get(key, {})
-            if key not in neutral_def_set:
+            if sum(unit.strength.values()) > 0:
+                if cid not in battle_participants:
+                    battle_participants.append(cid)
+                p_map = battle_participating_units.setdefault(cid, {})
                 for troop, old_cnt in unit.strength.items():
-                    lost = max(0, int(old_cnt) - int(new_strength.get(troop, 0)))
-                    if lost > 0:
+                    if int(old_cnt) > 0:
+                        p_map[troop] = p_map.get(troop, 0) + int(old_cnt)
+            new_strength = surviving_map.get(key, {})
+            for troop, old_cnt in unit.strength.items():
+                lost = max(0, int(old_cnt) - int(new_strength.get(troop, 0)))
+                if lost > 0:
+                    b_cas = battle_casualties.setdefault(cid, {})
+                    b_cas[troop] = b_cas.get(troop, 0) + lost
+                    if key not in neutral_def_set:
                         c_cas = next_casualties.setdefault(cid, {})
                         c_cas[troop] = c_cas.get(troop, 0) + lost
             if sum(new_strength.values()) > 0:
@@ -530,6 +552,23 @@ class GameEngine:
         winner, win_reason = _check_victory(
             self._state.scenario_id, next_countries, next_units
         )
+        next_reports = self._state.battle_reports
+        if battle_participants:
+            cas_summary_parts = [
+                f"{cid}:" + " ".join(f"{t}×{c}" for t, c in c_map.items())
+                for cid, c_map in battle_casualties.items()
+                if c_map
+            ]
+            battle_report = {
+                "round": self._state.round_state.round_number,
+                "tile_id": tile_id,
+                "stage": "结算",
+                "participants": battle_participants,
+                "participating_units": battle_participating_units,
+                "casualties": battle_casualties,
+                "summary": ("伤亡 " + "；".join(cas_summary_parts)) if cas_summary_parts else "双方无伤亡",
+            }
+            next_reports = (*next_reports, battle_report)
         self._state = replace(
             self._state,
             version=self._state.version + 1,
@@ -540,16 +579,19 @@ class GameEngine:
             round_casualties=next_casualties,
             round_lost_tile_vp=next_lost_vp,
             pact_active=next_pact_active,
+            battle_reports=next_reports,
             game_winner=winner or self._state.game_winner,
             game_over_reason=win_reason or self._state.game_over_reason,
         )
         return self._state
 
     def append_battle_report(self, report: dict) -> MatchState:
+        entry = dict(report)
+        entry.setdefault("round", self._state.round_state.round_number)
         self._state = replace(
             self._state,
             version=self._state.version + 1,
-            battle_reports=(*self._state.battle_reports, dict(report)),
+            battle_reports=(*self._state.battle_reports, entry),
         )
         return self._state
 
@@ -641,7 +683,17 @@ class GameEngine:
             for cid, d in losses_by_owner.items()
         ]
         summary = f"投 {raid['dice_count']} 骰 [{roll_str}] → " + ("，".join(loss_parts) if loss_parts else "无资源损失")
-        report = {"tile_id": sea_tile_id, "stage": "袭击", "summary": summary}
+        raid_participants: list[str] = []
+        for cid in (*raid.get("raider_countries", []), *raid.get("target_countries", [])):
+            if cid not in raid_participants:
+                raid_participants.append(cid)
+        report = {
+            "round": self._state.round_state.round_number,
+            "tile_id": sea_tile_id,
+            "stage": "袭击",
+            "participants": raid_participants,
+            "summary": summary,
+        }
         total_losses = {
             "oil": sum(d["oil"] for d in losses_by_owner.values()),
             "iron": sum(d["iron"] for d in losses_by_owner.values()),
@@ -702,6 +754,7 @@ class GameEngine:
             self._state.countries,
             self._state.tiles,
             self._state.units,
+            pact_active=self._state.pact_active,
         )
         neutral_def_set = set(self._state.round_neutral_defense_units)
         next_casualties = {
@@ -718,11 +771,18 @@ class GameEngine:
                 self._sweep_unguarded_transports(
                     tid, next_units, next_countries, next_casualties
                 )
+        next_tiles = _update_conflict_markers(
+            self._state.tiles,
+            next_units,
+            next_countries,
+            pact_active=self._state.pact_active,
+        )
         self._state = replace(
             self._state,
             version=self._state.version + 1,
             round_state=next_round,
             countries=next_countries,
+            tiles=next_tiles,
             units=next_units,
             round_casualties=next_casualties,
             raided_sea_tiles=(),
@@ -744,10 +804,18 @@ class GameEngine:
             country_id,
             unit_id,
             to_tile_id,
+            pact_active=self._state.pact_active,
+        )
+        next_tiles = _update_conflict_markers(
+            self._state.tiles,
+            next_units,
+            self._state.countries,
+            pact_active=self._state.pact_active,
         )
         self._state = replace(
             self._state,
             version=self._state.version + 1,
+            tiles=next_tiles,
             units=next_units,
         )
         return self._state
@@ -822,11 +890,19 @@ class GameEngine:
             country_id,
             tile_id,
             deploy_strength,
+            tiles=self._state.tiles,
+        )
+        next_tiles = _update_conflict_markers(
+            self._state.tiles,
+            next_units,
+            next_countries,
+            pact_active=self._state.pact_active,
         )
         self._state = replace(
             self._state,
             version=self._state.version + 1,
             countries=next_countries,
+            tiles=next_tiles,
             units=next_units,
             pending_deployments=next_deps,
         )
@@ -847,6 +923,7 @@ class GameEngine:
             tile_id,
             target_unit_id,
             deploy_strength,
+            tiles=self._state.tiles,
         )
         self._state = replace(
             self._state,
@@ -1212,11 +1289,21 @@ class GameEngine:
         winner, win_reason = _check_victory(
             self._state.scenario_id, collapsed_countries, self._state.units
         )
+        # Refresh conflict markers and flip any still-active conflicts back to front side for the new round.
+        refreshed_tiles = {
+            tid: replace(t, conflict_flipped=False) if t.conflict_flipped else t
+            for tid, t in _update_conflict_markers(
+                self._state.tiles,
+                self._state.units,
+                collapsed_countries,
+                pact_active=self._state.pact_active,
+            ).items()
+        }
         # Automatically settle economy for the newly started round so it advances to PLANNING.
         econ_res = _settle_economy(
             next_round,
             collapsed_countries,
-            self._state.tiles,
+            refreshed_tiles,
             player_id,
             expected_round=next_round.round_number,
         )
@@ -1225,6 +1312,7 @@ class GameEngine:
             version=self._state.version + 1,
             round_state=econ_res.round_state,
             countries=econ_res.countries,
+            tiles=refreshed_tiles,
             production_orders={},
             production_assigning=False,
             production_pool={},

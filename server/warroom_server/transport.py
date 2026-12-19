@@ -9,16 +9,23 @@ from pathlib import Path
 
 from .game.engine import GameEngine
 from .game.phases import OfficerAssignments
-from .scenarios import DEFAULT_SCENARIO, _PROJECT_ROOT, _read_config
+from .scenarios import DEFAULT_SCENARIO, _read_config, get_data_dir
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024
-_SCENARIOS: dict[str, Path] = {
-    "eastern_front": DEFAULT_SCENARIO,
-    "war_in_europe": _PROJECT_ROOT / "warroom/data/war_in_europe.json",
-    "war_in_the_pacific": _PROJECT_ROOT / "warroom/data/war_in_the_pacific.json",
-    "global_war": _PROJECT_ROOT / "warroom/data/global_war.json",
+_SCENARIO_FILES: dict[str, str] = {
+    "eastern_front": "eastern_front.json",
+    "war_in_europe": "war_in_europe.json",
+    "war_in_the_pacific": "war_in_the_pacific.json",
+    "global_war": "global_war.json",
 }
+
+
+def _scenario_path(scenario_id: str) -> Path:
+    filename = _SCENARIO_FILES.get(scenario_id)
+    if filename is None:
+        return get_data_dir() / "eastern_front.json"
+    return get_data_dir() / filename
 
 
 @dataclass
@@ -32,7 +39,7 @@ class Room:
     clients: dict[asyncio.StreamWriter, str] = field(default_factory=dict)
 
     def reset_country_assignments(self) -> None:
-        sc_path = _SCENARIOS.get(self.scenario_id, DEFAULT_SCENARIO)
+        sc_path = _scenario_path(self.scenario_id)
         sc_data = _read_config(sc_path)
         self.country_assignments = {cid: None for cid in sc_data["countries"]}
 
@@ -55,7 +62,7 @@ class RoomManager:
     def create_room(
         self, host_player_id: str, player_name: str, scenario_id: str = "eastern_front"
     ) -> Room:
-        if scenario_id not in _SCENARIOS:
+        if scenario_id not in _SCENARIO_FILES:
             raise ValueError(f"Unknown scenario {scenario_id!r}.")
         for _ in range(32):
             code = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(4))
@@ -355,7 +362,7 @@ class ClientSession:
         if self.room.engine is not None:
             raise ValueError("Match has already started.")
         scenario_id = str(payload.get("scenario_id", ""))
-        if scenario_id not in _SCENARIOS:
+        if scenario_id not in _SCENARIO_FILES:
             raise ValueError(f"Unknown scenario {scenario_id!r}.")
         self.room.scenario_id = scenario_id
         self.room.reset_country_assignments()
@@ -389,7 +396,7 @@ class ClientSession:
             return self._snapshot_reply()
         if not any(pid is not None for pid in self.room.country_assignments.values()):
             raise ValueError("At least one country must be claimed by a player.")
-        scenario_path = _SCENARIOS[self.room.scenario_id]
+        scenario_path = _scenario_path(self.room.scenario_id)
         players = {
             cid: (pid if pid is not None else f"ai_{cid}")
             for cid, pid in self.room.country_assignments.items()
@@ -403,9 +410,9 @@ class ClientSession:
 
     def _handle_start_solo(self, payload: dict) -> dict:
         scenario_id = payload.get("scenario_id", "eastern_front")
-        scenario_path = _SCENARIOS.get(scenario_id)
-        if scenario_path is None:
+        if scenario_id not in _SCENARIO_FILES:
             raise ValueError(f"Unknown scenario {scenario_id!r}.")
+        scenario_path = _scenario_path(scenario_id)
 
         country_id = payload.get("country_id")
         scenario_data = _read_config(scenario_path)
