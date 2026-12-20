@@ -22,6 +22,9 @@ const COMBAT_ICON_PATHS := {
 	"sea": "res://assets/resources/combat_sea.png",
 	"land": "res://assets/resources/combat_land.png",
 	"bomb": "res://assets/resources/combat_bomb.png",
+	"oil": "res://assets/resources/oil.png",
+	"iron": "res://assets/resources/iron.png",
+	"osr": "res://assets/resources/osr.png",
 }
 var _combat_icon_cache: Dictionary = {}
 
@@ -125,6 +128,18 @@ class BattleDiceGem extends Control:
 		var font := get_theme_default_font()
 		var ty := c.y + float(font_size) * 0.36 + r * 0.04
 		draw_string(font, Vector2(c.x - s * 0.5, ty), text, HORIZONTAL_ALIGNMENT_CENTER, s, font_size, Color(fg, alpha))
+
+class BombTroopIcon extends Control:
+	var country_id := ""
+	var troop := ""
+
+	func _draw() -> void:
+		var style := UNIT_SYMBOLS.get_faction_style(country_id)
+		var rect := Rect2(Vector2.ZERO, size)
+		draw_rect(rect, style["body"])
+		draw_rect(rect, style["edge"], false, 1.2)
+		UNIT_SYMBOLS.draw_troop_symbol(self, troop, rect.grow(-3.0), style["ink"], 1.3)
+
 
 class BattleStatIcon extends Control:
 	var kind := "air"
@@ -928,6 +943,101 @@ func _adv_kind_count(tokens: Array, kinds: Array) -> int:
 	return seen.size()
 
 
+func _render_bomb_progress(st_dict: Dictionary, pending: Dictionary) -> void:
+	var batch := maxi(1, int(st_dict.get("batch_index", 1)))
+	var raw: Dictionary = st_dict.get("raw_rolls", {})
+	var total := _dice_total(raw.get(pending["side"], {}))
+	if total == 0:
+		total = 4
+	var remaining: Array = pending.get("dice", [])
+	var current := clampi(total - remaining.size() + 1, 1, total)
+	var title := Label.new()
+	title.text = "第%d批轰炸　 第%d/%d骰" % [batch, current, total]
+	title.add_theme_font_size_override("font_size", 14)
+	title.add_theme_color_override("font_color", Color("ffd166"))
+	title.tooltip_text = str(st_dict.get("note", ""))
+	_hits_box.add_child(title)
+	var color := str(pending["color"])
+	var gem := _make_hit_gem(color, str(COMBAT.COLOR_LABELS[color]))
+	gem.highlighted = true
+	gem.tooltip_text = "当前为%s骰" % str(COMBAT.COLOR_LABELS[color])
+	_hits_box.add_child(gem)
+
+
+func _bomb_target_button(kind: String, key: String, side: String) -> Button:
+	var button := Button.new()
+	button.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_style_action_button(button, Color("19354a"), Color("50748a"))
+	if kind == "miss":
+		button.text = "确认未命中"
+		button.tooltip_text = "当前骰子没有合法目标"
+		return button
+
+	# Keep all 13 possible black-die targets within the battle board.
+	button.custom_minimum_size = Vector2(60, 54)
+	var label := Label.new()
+	var icon: Control
+	if kind == "deployment":
+		var badge := BombTroopIcon.new()
+		badge.troop = key
+		for cid in _pending_deployments:
+			if AXIS_COUNTRIES.has(cid) == (side == "axis"):
+				continue
+			if int(_pending_deployments[cid].get(_current_tile_id, {}).get(key, 0)) > 0:
+				badge.country_id = str(cid)
+				break
+		badge.size = Vector2(32, 24)
+		icon = badge
+		label.text = str(TROOP_LABELS.get(key, key))
+		button.tooltip_text = "摧毁%s在建%s ×1" % [UNIT_SYMBOLS.COUNTRY_NAMES.get(badge.country_id, ""), label.text]
+	else:
+		var texture := TextureRect.new()
+		texture.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		texture.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		texture.texture = _get_combat_icon("bomb" if kind == "infrastructure" else key)
+		texture.size = Vector2(28, 28)
+		icon = texture
+		if kind == "infrastructure":
+			label.text = "设施"
+			button.tooltip_text = "破坏基础设施，铁路中断、失去港口优势，工业产能减 1"
+		else:
+			var resources := {"oil": "石油", "iron": "钢铁", "osr": "民用物资"}
+			label.text = str(resources[key])
+			button.tooltip_text = "扣除敌方%s ×1" % label.text
+	icon.position = Vector2((60 - icon.size.x) / 2, (34 - icon.size.y) / 2)
+	icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	button.add_child(icon)
+	label.add_theme_font_size_override("font_size", 11)
+	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	label.position = Vector2(0, 32)
+	label.size = Vector2(60, 18)
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	button.add_child(label)
+	return button
+
+
+func _render_bomb_targets(pending: Dictionary, actor: String) -> void:
+	var prompt := Label.new()
+	prompt.text = "待分配"
+	prompt.add_theme_font_size_override("font_size", 14)
+	prompt.add_theme_color_override("font_color", MUTED_COLOR)
+	_hits_box.add_child(prompt)
+	var buttons: Array[Button] = []
+	for option in pending["options"]:
+		var target := _bomb_target_button(str(option[0]), str(option[1]), str(pending["side"]))
+		buttons.append(target)
+		target.pressed.connect(func() -> void:
+			for other in buttons:
+				other.disabled = true
+			server_combat_action.emit("assign_bombing_die", {
+				"tile_id": _current_tile_id, "country_id": actor, "color": pending["color"],
+				"die_id": pending.get("die_id", ""),
+				"target_kind": option[0], "target_key": option[1],
+			})
+		)
+		_hits_box.add_child(target)
+
+
 func _refresh_all() -> void:
 	_update_owner_hint()
 	var locked := _is_my_locked()
@@ -986,10 +1096,11 @@ func _refresh_all() -> void:
 	var pending_hits: Dictionary = st_dict.get("pending_hits", {"axis": {}, "allies": {}})
 	var attack_hits: Dictionary = pending_hits.get(enemy_side, {})
 	var my_hits: Dictionary = pending_hits.get(my_side, {})
+	var pending_bomb: Dictionary = st_dict.get("pending_bombing", {})
 	var black_bmb: Dictionary = st_dict.get("pending_black_bombing", {"axis": 0, "allies": 0})
 	var my_black_bmb := int(black_bmb.get(my_side, 0))
 	var any_black_bmb := int(black_bmb.get("axis", 0)) + int(black_bmb.get("allies", 0)) > 0
-	var any_pending := _total_hits(pending_hits.get("axis", {})) + _total_hits(pending_hits.get("allies", {})) > 0 or any_black_bmb
+	var any_pending := _total_hits(pending_hits.get("axis", {})) + _total_hits(pending_hits.get("allies", {})) > 0 or any_black_bmb or not pending_bomb.is_empty()
 
 	if _roll_btn != null:
 		if stage == "setup":
@@ -998,10 +1109,11 @@ func _refresh_all() -> void:
 			_roll_btn.visible = true
 			_roll_btn.disabled = true
 			_roll_btn.text = "观战中（非参战方）"
-		elif stage == "done" and not st_dict.get("controller_candidates", []).is_empty():
+		elif stage == "done" and not str(st_dict.get("allocation_actor", "")).is_empty():
 			_roll_btn.visible = true
 			_roll_btn.disabled = true
-			_roll_btn.text = "等待胜方选择地块归属"
+			var actor := str(st_dict["allocation_actor"])
+			_roll_btn.text = "等待%s分配战果" % UNIT_SYMBOLS.COUNTRY_NAMES.get(actor, actor)
 		elif stage == "done":
 			_roll_btn.visible = true
 			var rep_confs: Array = st_dict.get("repair_confirmations", [])
@@ -1040,7 +1152,7 @@ func _refresh_all() -> void:
 		else:
 			_roll_btn.visible = true
 			_roll_btn.disabled = true
-			_roll_btn.text = "分配伤亡中"
+			_roll_btn.text = "等待确认轰炸骰" if stage == "bombing" else "分配伤亡中"
 
 	# Refresh colored dice badges
 	_refresh_dice_bar(st_dict)
@@ -1054,7 +1166,9 @@ func _refresh_all() -> void:
 	if stage in ["air", "bombing", "surface"] and bool(st_dict.get("rolled", false)):
 		var note := str(st_dict.get("note", ""))
 		var batch_row := _build_batch_done_row(st_dict) if stage != "bombing" else null
-		if batch_row != null:
+		if not pending_bomb.is_empty():
+			_render_bomb_progress(st_dict, pending_bomb)
+		elif batch_row != null:
 			_hits_box.add_child(batch_row)
 		else:
 			var info_lbl := Label.new()
@@ -1158,6 +1272,14 @@ func _refresh_all() -> void:
 					_commit_hit_on_target(st_dict, ch_opt)
 				)
 				_hits_box.add_child(opt_btn)
+		elif not pending_bomb.is_empty():
+			var side := str(pending_bomb["side"])
+			if solo_hotseat or (is_participant and side == my_side):
+				_render_bomb_targets(pending_bomb, _first_participant_on_side(side) if solo_hotseat else _my_country_id)
+			else:
+				var waiting := Label.new()
+				waiting.text = "等待轰炸方选择目标"
+				_hits_box.add_child(waiting)
 		elif any_pending:
 			var bmb_side := my_side if my_black_bmb > 0 else (enemy_side if (solo_hotseat and int(black_bmb.get(enemy_side, 0)) > 0) else "")
 			var bmb_cnt := int(black_bmb.get(bmb_side, 0)) if not bmb_side.is_empty() else 0
@@ -1176,7 +1298,7 @@ func _refresh_all() -> void:
 					infra_btn.add_theme_font_size_override("font_size", 11)
 					infra_btn.pressed.connect(func() -> void:
 						if multiplayer_mode:
-							server_combat_action.emit("assign_bombing_black", {
+							server_combat_action.emit("assign_bombing_die", {"color": "black",
 								"tile_id": _current_tile_id,
 								"country_id": bmb_cid,
 								"target_kind": "infrastructure",
@@ -1184,7 +1306,7 @@ func _refresh_all() -> void:
 							})
 							return
 						infrastructure_destroyed.emit(_current_tile_id)
-						_emit_report("轰炸黑骰", "破坏 %s 基础设施（铁路与港口不可用）" % _current_tile_id)
+						_emit_report("轰炸黑骰", "破坏 %s 基础设施（铁路中断、失去港口优势）" % _current_tile_id)
 						black_bmb[bmb_side] = maxi(0, bmb_cnt - 1)
 						_refresh_all()
 					)
@@ -1199,7 +1321,7 @@ func _refresh_all() -> void:
 					rbtn.add_theme_font_size_override("font_size", 10)
 					rbtn.pressed.connect(func() -> void:
 						if multiplayer_mode:
-							server_combat_action.emit("assign_bombing_black", {
+							server_combat_action.emit("assign_bombing_die", {"color": "black",
 								"tile_id": _current_tile_id,
 								"country_id": bmb_cid,
 								"target_kind": "resource",
@@ -1240,7 +1362,7 @@ func _refresh_all() -> void:
 						dep_btn.custom_minimum_size = Vector2(96.0, 24.0)
 						dep_btn.add_theme_font_size_override("font_size", 10)
 						dep_btn.pressed.connect(func() -> void:
-							server_combat_action.emit("assign_bombing_black", {
+							server_combat_action.emit("assign_bombing_die", {"color": "black",
 								"tile_id": _current_tile_id,
 								"country_id": bmb_cid,
 								"target_kind": "deployment",
@@ -1310,7 +1432,7 @@ func _refresh_all() -> void:
 	if stage == "setup":
 		should_highlight = not locked
 	elif stage in ["air", "bombing", "surface"]:
-		should_highlight = not hit_target_side.is_empty()
+		should_highlight = not hit_target_side.is_empty() or not pending_bomb.is_empty()
 	if not _current_tile_id.is_empty():
 		conflict_confirmation_changed.emit(_current_tile_id, not should_highlight)
 
@@ -1589,6 +1711,12 @@ func _first_participant_on_side(target_side: String) -> String:
 	return ""
 
 
+func _make_hit_gem(color: String, caption: String) -> BattleDiceGem:
+	var fill: Color = COMBAT.COLOR_HEX[color]
+	var lum := 0.299 * fill.r + 0.587 * fill.g + 0.114 * fill.b
+	return _make_gem(caption, fill, Color("1b1e22") if lum > 0.55 else Color.WHITE, 38.0, 17)
+
+
 func _render_hit_color_buttons(st_dict: Dictionary, hits_dict: Dictionary, active_color: String) -> void:
 	var first_color := _first_hit_color(hits_dict)
 	if active_color != first_color:
@@ -1601,9 +1729,7 @@ func _render_hit_color_buttons(st_dict: Dictionary, hits_dict: Dictionary, activ
 			continue
 		var batch_cnt := mini(cnt, COMBAT.MAX_CASUALTY_BATCH - shown_batch)
 		shown_batch += batch_cnt
-		var hex_col: Color = COMBAT.COLOR_HEX[c]
-		var lum := 0.299 * hex_col.r + 0.587 * hex_col.g + 0.114 * hex_col.b
-		var gem := _make_gem(str(batch_cnt), hex_col, Color("1b1e22") if lum > 0.55 else Color("ffffff"), 38.0, 17)
+		var gem := _make_hit_gem(c, str(batch_cnt))
 		gem.clickable = true
 		gem.enabled = (c == first_color)
 		gem.highlighted = (c == first_color)
@@ -2120,6 +2246,58 @@ func _refresh_repair_bar(stage: String, _my_side: String) -> void:
 	_repair_box.add_child(mode_btn)
 
 
+func _apply_single_server_session(tid: String, s: Dictionary) -> void:
+	var was_full := is_tile_fully_confirmed(tid) if _confirmed_by_tile.has(tid) else false
+	var toks_out: Array = []
+	for raw_t in s.get("tokens", []):
+		if raw_t is Dictionary:
+			var td := (raw_t as Dictionary).duplicate(true)
+			td["side"] = "axis" if AXIS_COUNTRIES.has(str(td.get("country_id", ""))) else "allies"
+			toks_out.append(td)
+	_placements_by_tile[tid] = toks_out
+	var parts: Array = []
+	for p in s.get("participants", []):
+		parts.append(str(p))
+	_participants_by_tile[tid] = parts
+	var conf_map := {}
+	for cid in s.get("confirmed_countries", []):
+		conf_map[str(cid)] = true
+	_confirmed_by_tile[tid] = conf_map
+	_combat_by_tile[tid] = {
+		"roll_confirmations": s.get("roll_confirmations", []),
+		"stage": str(s.get("stage", "setup")),
+		"rolled": bool(s.get("rolled", false)),
+		"raw_rolls": s.get("raw_rolls", {}),
+		"roll_batches": s.get("roll_batches", []),
+		"pending_hits": s.get("pending_hits", {"axis": {}, "allies": {}}),
+		"pending_bombing": s.get("pending_bombing", {}),
+		"pending_black_bombing": s.get("pending_bombing_black", {"axis": 0, "allies": 0}),
+		"pending_escort_target": s.get("pending_escort_target", null),
+		"repair_confirmations": s.get("repair_confirmations", []),
+		"allocation_actor": s.get("allocation_actor", ""),
+		"remaining_dice": s.get("remaining_dice", {"axis": 0, "allies": 0}),
+		"stage_total_dice": s.get("stage_total_dice", null),
+		"batch_index": int(s.get("batch_index", 0)),
+		"active_batch_side": str(s.get("active_batch_side", "")),
+		"surface_advantage": s.get("surface_advantage", null),
+		"active_color": "",
+		"note": str(s.get("note", "")),
+	}
+	var prev_tid := _current_tile_id
+	_current_tile_id = tid
+	_auto_pick_active_color()
+	_current_tile_id = prev_tid
+	var is_full := is_tile_fully_confirmed(tid)
+	if is_full != was_full:
+		conflict_confirmation_changed.emit(tid, is_full)
+
+
+func sync_single_server_session(tid: String, s: Dictionary) -> void:
+	_apply_single_server_session(tid, s)
+	if visible and tid == _current_tile_id:
+		_refresh_all()
+
+
 func sync_server_sessions(sessions: Dictionary) -> void:
 	for stale_dict in [_placements_by_tile, _combat_by_tile, _confirmed_by_tile, _participants_by_tile]:
 		for old_k in stale_dict.keys():
@@ -2130,44 +2308,7 @@ func sync_server_sessions(sessions: Dictionary) -> void:
 		var s: Variant = sessions[tid_k]
 		if not (s is Dictionary):
 			continue
-		var toks_out: Array = []
-		for raw_t in s.get("tokens", []):
-			if raw_t is Dictionary:
-				var td := (raw_t as Dictionary).duplicate(true)
-				td["side"] = "axis" if AXIS_COUNTRIES.has(str(td.get("country_id", ""))) else "allies"
-				toks_out.append(td)
-		_placements_by_tile[tid] = toks_out
-		var parts: Array = []
-		for p in s.get("participants", []):
-			parts.append(str(p))
-		_participants_by_tile[tid] = parts
-		var conf_map := {}
-		for cid in s.get("confirmed_countries", []):
-			conf_map[str(cid)] = true
-		_confirmed_by_tile[tid] = conf_map
-		_combat_by_tile[tid] = {
-			"roll_confirmations": s.get("roll_confirmations", []),
-			"stage": str(s.get("stage", "setup")),
-			"rolled": bool(s.get("rolled", false)),
-			"raw_rolls": s.get("raw_rolls", {}),
-			"roll_batches": s.get("roll_batches", []),
-			"pending_hits": s.get("pending_hits", {"axis": {}, "allies": {}}),
-			"pending_black_bombing": s.get("pending_bombing_black", {"axis": 0, "allies": 0}),
-			"pending_escort_target": s.get("pending_escort_target", null),
-			"repair_confirmations": s.get("repair_confirmations", []),
-			"controller_candidates": s.get("controller_candidates", []),
-			"remaining_dice": s.get("remaining_dice", {"axis": 0, "allies": 0}),
-			"stage_total_dice": s.get("stage_total_dice", null),
-			"batch_index": int(s.get("batch_index", 0)),
-			"active_batch_side": str(s.get("active_batch_side", "")),
-			"surface_advantage": s.get("surface_advantage", null),
-			"active_color": "",
-			"note": str(s.get("note", "")),
-		}
-		var prev_tid := _current_tile_id
-		_current_tile_id = tid
-		_auto_pick_active_color()
-		_current_tile_id = prev_tid
+		_apply_single_server_session(tid, s)
 		conflict_confirmation_changed.emit(tid, is_tile_fully_confirmed(tid))
 	if visible and not _current_tile_id.is_empty():
 		if not sessions.has(_current_tile_id):

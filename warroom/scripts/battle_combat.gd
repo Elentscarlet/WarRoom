@@ -119,7 +119,7 @@ static func compute_stage_power(
 			"surface":
 				if str(st.get("surface_label", "")) != "轰炸":
 					total += int(st.get("surface", 0))
-	return mini(MAX_DICE_PER_STAGE, total)
+	return total if stage == "bombing" else mini(MAX_DICE_PER_STAGE, total)
 
 
 static func has_escortable_capital(side_tokens: Array, color: String, stage: String = "surface") -> bool:

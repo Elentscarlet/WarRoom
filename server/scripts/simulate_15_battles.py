@@ -128,24 +128,12 @@ def _auto_resolve_battle(
                 )
                 continue
 
-            # Resolve bombing black dice if any
-            bmb_black = sess.get("pending_bombing_black", {})
-            if stage == "bombing" and any(int(v) > 0 for v in bmb_black.values()):
-                for bside, cnt in bmb_black.items():
-                    if int(cnt) > 0:
-                        actor = next(p for p in sess["participants"] if cs._side_of(p) == bside)
-                        t_obj = eng.state.tiles[tile_id]
-                        if not sess["is_sea"] and (t_obj.railway_usable or t_obj.port_usable):
-                            eng.combat_assign_bombing_black(actor, tile_id, "infrastructure", "")
-                            lines.append(f"  - [轰炸黑骰] `{actor}` 破坏 `{tile_id}` 设施")
-                        else:
-                            for rkey in ("oil", "iron", "osr"):
-                                try:
-                                    eng.combat_assign_bombing_black(actor, tile_id, "resource", rkey)
-                                    lines.append(f"  - [轰炸黑骰] `{actor}` 扣减敌方 `{rkey}` 1点")
-                                    break
-                                except ValueError:
-                                    continue
+            pending = sess.get("pending_bombing")
+            if pending:
+                actor = next(p for p in sess["participants"] if cs._side_of(p) == pending["side"])
+                kind, key = pending["options"][0]
+                eng.combat_assign_bombing_die(actor, tile_id, pending["color"], kind, key)
+                lines.append(f"  - [轰炸] {actor} {kind} {key}")
                 continue
 
             # Resolve escort decision if pending

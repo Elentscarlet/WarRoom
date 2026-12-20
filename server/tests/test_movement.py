@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 
 from server.warroom_server.game.engine import GameEngine
 from server.warroom_server.game.models import Country, CountryStatus, Resources, Tile, Unit, UnitType
@@ -162,7 +163,7 @@ class MovementPhaseTests(unittest.TestCase):
             "S2": _make_tile("S2", ["S1", "L2"], is_sea=True),
             "L2": _make_tile("L2", ["S2"]),
         }
-        # Land -> Sea (2 steps): enemy navy of 2 at S1 pins 2 army troops at S1, 3 continue to S2
+        # Land -> Sea (2 steps): unmatched enemy navy at S1 pins the entire transport at S1
         units = {
             ("GER", "01"): Unit("01", "L1", UnitType.ARMY, {"inf": 5}, False),
             ("SOV", "01"): Unit("01", "S1", UnitType.NAVY, {"CR": 2}, False),
@@ -170,10 +171,11 @@ class MovementPhaseTests(unittest.TestCase):
         orders = {"GER": [{"unit_id": "01", "to_tile_id": "S2"}]}
         engine = _make_engine(tiles, units, {}, ("GER", "SOV"), orders)
         state = engine.resolve_movement("p1", expected_round=1)
-        self.assertEqual(state.units[("GER", "01")].tile_id, "S2")
-        self.assertEqual(state.units[("GER", "01")].strength, {"inf": 3})
-        self.assertEqual(state.units[("GER", "02")].tile_id, "S1")
-        self.assertEqual(state.units[("GER", "02")].strength, {"inf": 2})
+        self.assertEqual(state.units[("GER", "01")].tile_id, "S1")
+        self.assertEqual(state.units[("GER", "01")].strength, {"inf": 5})
+        self.assertEqual(state.movement_log[0]["status"], "pinned_stopped")
+        self.assertTrue(state.units[("GER", "01")].used)
+        self.assertNotIn(("GER", "02"), state.units)
 
         # Sea -> Land: 2 steps (S1 -> S2 -> L2) is invalid; 1 step (S2 -> L2) is valid
         units2 = {("GER", "01"): Unit("01", "S1", UnitType.ARMY, {"inf": 3}, False)}
@@ -380,6 +382,124 @@ class MovementPhaseTests(unittest.TestCase):
         self.assertIn("A", landing)
         self.assertIn("B", landing)
         self.assertNotIn("IMP", landing)
+
+    def test_sea_pin_counts_ships_only_and_allows_direct_allied_landing(self):
+        tiles = {
+            "S": _make_tile("S", ["T", "L", "N"], is_sea=True),
+            "T": _make_tile("T", ["S"], is_sea=True),
+            "L": replace(_make_tile("L", ["S"]), in_conflict=True),
+            "N": _make_tile("N", ["S"]),
+        }
+        for enemy_ships, target, expected in [
+            (3, "T", "S"), (2, "T", "T"), (1, "T", "T"),
+            (3, "L", "L"), (3, "N", "S"),
+        ]:
+            with self.subTest(enemy_ships=enemy_ships, target=target):
+                units = {
+                    ("GER", "01"): Unit("01", "S", UnitType.ARMY, {"inf": 3, "art": 2}, False),
+                    ("ITA", "01"): Unit("01", "S", UnitType.NAVY, {"SS": 1, "BB": 1}, False),
+                    ("SOV", "01"): Unit("01", "S", UnitType.NAVY, {"CR": enemy_ships}, False),
+                    ("SOV", "02"): Unit("02", "L", UnitType.ARMY, {"inf": 1}, False),
+                }
+                # Only the side that would change the expected outcome gets extra non-ships.
+                extra = "GER" if enemy_ships > 2 else "SOV"
+                units[extra, "03"] = Unit("03", "S", UnitType.AIR_FORCE, {"ftr": 5}, False)
+                units[extra, "04"] = Unit("04", "S", UnitType.ARMY, {"arm": 6}, False)
+                orders = {"GER": [{"unit_id": "01", "to_tile_id": target}]}
+                engine = _make_engine(tiles, units, {}, ("GER", "ITA", "SOV"), orders, {"ITA": ["L"]})
+                self.assertFalse(engine.state.to_snapshot()["movement_pin_info"])
+                result = engine.execute_movement_order("p1", "GER", 0)
+                self.assertEqual(result.units["GER", "01"].tile_id, expected)
+                self.assertEqual(result.units["GER", "01"].strength, {"inf": 3, "art": 2})
+                self.assertFalse(result.movement_log[0]["splits"])
+
+    def test_sea_pinning_transports_and_navies_follow_rulebook(self) -> None:
+        tiles = {
+            "S1": _make_tile("S1", ["S2", "L_FRIEND", "L_ENEMY"], is_sea=True),
+            "S2": _make_tile("S2", ["S1"], is_sea=True),
+            "L_FRIEND": _make_tile("L_FRIEND", ["S1"]),
+            "L_ENEMY": _make_tile("L_ENEMY", ["S1"]),
+        }
+
+        # 1. Enemy navy > friendly navy (1 > 0): entire transport (3 inf) is pinned,
+        #    and another friendly transport (5 inf) does NOT offset pinning.
+        units1 = {
+            ("GER", "01"): Unit("01", "S1", UnitType.ARMY, {"inf": 3}, False),
+            ("GER", "02"): Unit("02", "S1", UnitType.ARMY, {"inf": 5}, False),
+            ("SOV", "01"): Unit("01", "S1", UnitType.NAVY, {"SS": 1}, False),
+        }
+        eng1 = _make_engine(
+            tiles, units1, {}, ("GER", "SOV"),
+            {"GER": [{"unit_id": "01", "to_tile_id": "S2"}]},
+            tile_owners={"GER": ["L_FRIEND"], "SOV": ["L_ENEMY"]},
+        )
+        s1 = eng1.resolve_movement("p1", expected_round=1)
+        self.assertEqual(s1.units[("GER", "01")].tile_id, "S1")
+        self.assertEqual(s1.units[("GER", "01")].strength, {"inf": 3})
+        self.assertEqual(s1.movement_log[0]["status"], "pinned_stopped")
+
+        # 2. Exception: landing on adjacent friendly-controlled land ignores sea pinning.
+        eng2 = _make_engine(
+            tiles, dict(units1), {}, ("GER", "SOV"),
+            {"GER": [{"unit_id": "01", "to_tile_id": "L_FRIEND"}]},
+            tile_owners={"GER": ["L_FRIEND"], "SOV": ["L_ENEMY"]},
+        )
+        s2 = eng2.resolve_movement("p1", expected_round=1)
+        self.assertEqual(s2.units[("GER", "01")].tile_id, "L_FRIEND")
+        self.assertEqual(s2.movement_log[0]["status"], "moved")
+
+        # 3. Landing on adjacent enemy-controlled land is still pinned.
+        eng3 = _make_engine(
+            tiles, dict(units1), {}, ("GER", "SOV"),
+            {"GER": [{"unit_id": "01", "to_tile_id": "L_ENEMY"}]},
+            tile_owners={"GER": ["L_FRIEND"], "SOV": ["L_ENEMY"]},
+        )
+        s3 = eng3.resolve_movement("p1", expected_round=1)
+        self.assertEqual(s3.units[("GER", "01")].tile_id, "S1")
+        self.assertEqual(s3.movement_log[0]["status"], "pinned_stopped")
+
+        # 4. Friendly navy >= enemy navy (1 >= 1): transport is NOT pinned.
+        units4 = {
+            ("GER", "01"): Unit("01", "S1", UnitType.ARMY, {"inf": 3}, False),
+            ("GER", "02"): Unit("02", "S1", UnitType.NAVY, {"CR": 1}, False),
+            ("SOV", "01"): Unit("01", "S1", UnitType.NAVY, {"SS": 1}, False),
+        }
+        eng4 = _make_engine(
+            tiles, units4, {}, ("GER", "SOV"),
+            {"GER": [{"unit_id": "01", "to_tile_id": "S2"}]},
+            tile_owners={"GER": ["L_FRIEND"], "SOV": ["L_ENEMY"]},
+        )
+        s4 = eng4.resolve_movement("p1", expected_round=1)
+        self.assertEqual(s4.units[("GER", "01")].tile_id, "S2")
+        self.assertEqual(s4.movement_log[0]["status"], "moved")
+
+        # Aircraft and embarked armies neither pin ships nor offset enemy ships.
+        units5 = {
+            ("GER", "01"): Unit("01", "S1", UnitType.NAVY, {"CR": 2}, False),
+            ("SOV", "01"): Unit("01", "S1", UnitType.ARMY, {"inf": 5}, False),
+            ("SOV", "02"): Unit("02", "S1", UnitType.AIR_FORCE, {"ftr": 5}, False),
+        }
+        eng5 = _make_engine(
+            tiles, units5, {}, ("GER", "SOV"),
+            {"GER": [{"unit_id": "01", "to_tile_id": "S2"}]},
+        )
+        s5 = eng5.resolve_movement("p1", expected_round=1)
+        self.assertEqual(s5.units[("GER", "01")].tile_id, "S2")
+        self.assertEqual(s5.movement_log[0]["status"], "moved")
+
+        units6 = {
+            ("GER", "01"): Unit("01", "S1", UnitType.NAVY, {"CR": 2}, False),
+            ("GER", "02"): Unit("02", "S1", UnitType.ARMY, {"inf": 5}, False),
+            ("GER", "03"): Unit("03", "S1", UnitType.AIR_FORCE, {"ftr": 5}, False),
+            ("SOV", "01"): Unit("01", "S1", UnitType.NAVY, {"CR": 2}, False),
+        }
+        eng6 = _make_engine(
+            tiles, units6, {}, ("GER", "SOV"),
+            {"GER": [{"unit_id": "01", "to_tile_id": "S2"}]},
+        )
+        s6 = eng6.resolve_movement("p1", expected_round=1)
+        self.assertEqual(s6.units[("GER", "01")].tile_id, "S1")
+        self.assertEqual(s6.movement_log[0]["status"], "pinned_stopped")
 
 
 if __name__ == "__main__":

@@ -482,7 +482,7 @@
         "iron": 0,
         "osr": 1
       },
-      "can_produce_units": true
+      "can_produce_units": false
     },
     "B12": {
       "victory_points": 0,

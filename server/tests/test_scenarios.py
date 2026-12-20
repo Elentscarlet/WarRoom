@@ -10,6 +10,18 @@ from server.warroom_server.game.refit import deploy_create_unit
 from server.warroom_server.scenarios import DATA_DIR, load_setup
 
 
+class PacificAdjacencyTests(unittest.TestCase):
+    def test_land_and_sea_links_are_bidirectional(self):
+        for scenario in ("war_in_the_pacific", "global_war"):
+            path = DATA_DIR / f"{scenario}.json"
+            players = dict.fromkeys(json.loads(path.read_text(encoding="utf-8-sig"))["countries"], "p1")
+            tiles = load_setup(players, OfficerAssignments("p1"), scenario_path=path).tiles
+            for a, b in (("J5", "J6"), ("P-13", "P-17")):
+                with self.subTest(scenario=scenario, edge=(a, b)):
+                    self.assertEqual(tiles[a].neighbor_ids.count(b), 1)
+                    self.assertEqual(tiles[b].neighbor_ids.count(a), 1)
+
+
 class NavalProductionTests(unittest.TestCase):
     def test_ports_outside_scenario_reject_ships_but_allow_infantry(self):
         for scenario, cid, tid in [

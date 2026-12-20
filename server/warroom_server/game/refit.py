@@ -58,6 +58,15 @@ def valid_air_landing_tiles(
     valid: list[str] = []
     for tid in reachable:
         tile = tiles[tid]
+        if tile.is_impassable:
+            continue
+        if not tile.is_sea:
+            owner = _tile_owner(tid, countries)
+            if owner is not None:
+                # Friendly control permits landing even while enemy forces contest the land.
+                if _is_ally_or_self(country_id, owner):
+                    valid.append(tid)
+                continue
         has_blocking_enemy = any(
             u.tile_id == tid
             and are_enemies(country_id, uc, pact_active=pact_active)
@@ -65,14 +74,10 @@ def valid_air_landing_tiles(
             and not (u.unit_type == UnitType.AIR_FORCE and u.used)
             for (uc, _), u in units.items()
         )
-        if tile.in_conflict or tile.is_impassable or has_blocking_enemy:
+        if tile.in_conflict or has_blocking_enemy:
             continue
         if not tile.is_sea:
-            owner = _tile_owner(tid, countries)
-            if owner is not None:
-                if _is_ally_or_self(country_id, owner):
-                    valid.append(tid)
-            elif tile.pro_allied and country_id not in _AXIS_COUNTRIES:
+            if tile.pro_allied and country_id not in _AXIS_COUNTRIES:
                 valid.append(tid)
         elif unit.is_carrier_air:
             has_friendly_cv = any(
@@ -289,6 +294,13 @@ def _unit_type_for_troop(troop: str) -> UnitType:
     raise ValueError(f"Unknown troop type {troop!r}.")
 
 
+def deployment_excess(tile: Tile | None, troops: Mapping[str, int]) -> int:
+    """Only bombed industry reduces deployment slots (rulebook p. 20)."""
+    if not tile or not tile.can_produce_units or not tile.bomb_tokens:
+        return 0
+    return max(0, sum(troops.values()) - tile.production_unit_limit)
+
+
 def naval_deploy_sea_tiles(tile_id: str, tiles: Mapping[str, Tile]) -> list[str]:
     """Return port destinations enabled in this scenario, in configured order."""
     tile = tiles.get(tile_id)
@@ -323,6 +335,8 @@ def deploy_create_unit(
 
     deps_c = {tid: dict(u_d) for tid, u_d in pending_deployments.get(country_id, {}).items()}
     tile_deps = dict(deps_c.get(tile_id, {}))
+    if tiles and deployment_excess(tiles.get(tile_id), tile_deps):
+        raise ValueError("请先选择因轰炸而超出产能的待部署单位并销毁。")
 
     cleaned: dict[str, int] = {}
     inferred_type: UnitType | None = None
@@ -405,6 +419,8 @@ def deploy_add_to_unit(
 
     deps_c = {tid: dict(u_d) for tid, u_d in pending_deployments.get(country_id, {}).items()}
     tile_deps = dict(deps_c.get(tile_id, {}))
+    if tiles and deployment_excess(tiles.get(tile_id), tile_deps):
+        raise ValueError("请先选择因轰炸而超出产能的待部署单位并销毁。")
 
     cleaned: dict[str, int] = {}
     for troop, raw_cnt in deploy_strength.items():

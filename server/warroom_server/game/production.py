@@ -290,7 +290,7 @@ def can_trade_with_neutral(
             return True
 
     # Trade access by sea
-    if neutral_tile.port_usable and neutral_tile.ports:
+    if neutral_tile.ports:  # Damaged ports lose their combat advantage only.
         is_axis = country_id in AXIS_COUNTRIES
         for port in neutral_tile.ports:
             sea_tid = port.sea_tile

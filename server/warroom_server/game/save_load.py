@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
+from .engine import GameEngine
 from .models import Convoy, Country, CountryStatus, Port, Resources, Tile, Unit, UnitType
 from .phases import OfficerAssignments, Phase, RoundState
 from .state import MatchState
@@ -322,6 +323,16 @@ def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]
             bomb_tokens=int(t_raw.get("bomb_tokens", 0)),
         )
 
+    # Older saves embed the board from before the Pacific adjacency corrections.
+    if raw["scenario_id"] in ("war_in_the_pacific", "global_war"):
+        for a, b in (("J5", "J6"), ("P-13", "P-17")):
+            if a in tiles and b in tiles:
+                for src, dst in ((a, b), (b, a)):
+                    neighbors = tiles[src].neighbor_ids
+                    if dst not in neighbors:
+                        neighbors.append(dst)
+                        neighbors.sort()
+
     units: dict[tuple[str, str], Unit] = {}
     for u_raw in raw.get("units") or []:
         cid = str(u_raw["country_id"])
@@ -441,6 +452,17 @@ def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]
     )
 
     _validate_state(state)
+    for tid, session in state.combat_sessions.items():
+        if session.get("controller_candidates") or session.get("allocation_participants"):
+            # Rebuild the choices from combat results, including for territory-only legacy saves.
+            # Do not ask players to confirm repairs again or commit a result while loading.
+            clean = dict(session)
+            for key in ("controller_candidates", "allocation_participants", "medal_candidates", "medal_count"):
+                clean.pop(key, None)
+            preview = GameEngine(replace(state, combat_sessions={tid: clean})).combat_finalize(tid)
+            if tid not in preview.combat_sessions:
+                raise ValueError("存档中的战后分配与战斗结果不符。")
+            state.combat_sessions[tid] = preview.combat_sessions[tid]
     meta = {
         "name": str(save_data.get("name", "")),
         "saved_at": str(save_data.get("saved_at", "")),

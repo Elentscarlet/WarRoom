@@ -11,8 +11,9 @@ from warroom_server.game import combat_session as cs
 from warroom_server.game.engine import GameEngine
 from warroom_server.game.models import CountryStatus, Resources, UnitType
 from warroom_server.game.phases import Phase
+from warroom_server.game.save_load import deserialize_match_state, serialize_match_state
 from warroom_server.scenarios import load_setup
-from warroom_server.transport import ClientSession, RoomManager
+from warroom_server.transport import ClientSession, Room, RoomManager
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -236,14 +237,195 @@ class CombatSessionP0Tests(unittest.TestCase):
             sess = cs.confirm_combat_session(sess, p, True, self.countries, self.tiles)
         self.assertEqual(sess["stage"], "bombing")
         with patch.object(cs, "roll_d12_batch", return_value={"blue": 4}) as mock_roll:
-            sess, c2, t2 = cs.roll_or_advance_combat(sess, self.countries, self.tiles)
-            self.assertEqual(mock_roll.call_args[0][0], 4)
-            self.assertEqual(c2["GER"].stockpile.iron, 8)  # G7 iron cap is 2
-            sess, c2, t2 = cs.roll_or_advance_combat(sess, c2, t2)  # 2nd bomber: 4 dice
-            self.assertEqual(mock_roll.call_args[0][0], 4)
-            self.assertEqual(c2["GER"].stockpile.iron, 8)  # Cumulative cap still 2!
+            c2, t2 = self.countries, self.tiles
+            for batch in (1, 2):
+                sess, c2, t2 = cs.roll_or_advance_combat(sess, c2, t2)
+                self.assertEqual(mock_roll.call_args[0][0], 4)
+                for index in range(1, 5):
+                    pending = sess["pending_bombing"]
+                    self.assertEqual(pending["die_id"], f"{batch}-{index}")
+                    target = ["resource", "iron"] if batch == 1 and index <= 2 else ["miss", ""]
+                    self.assertEqual(pending["options"], [target])
+                    sess, c2, t2, _ = cs.assign_bombing_die(sess, "SOV", *target, c2, t2, {}, "blue")
+                self.assertEqual(c2["GER"].stockpile.iron, 8)
             sess, c2, t2 = cs.roll_or_advance_combat(sess, c2, t2)
             self.assertEqual(sess["stage"], "done")
+
+    def _raid(self, troops, bombers=1):
+        eng = GameEngine.from_scenario(
+            {cid: "p1" for cid in self.countries}, self.setup.round_state.officers, scenario_path=self.sc
+        )
+        tile = replace(self.tiles["G7"], in_conflict=True, conflict_production=Resources(1, 1, 1),
+                       can_produce_units=True, production_unit_limit=3)
+        bomber = _unit_from(self.setup, "SOV", UnitType.AIR_FORCE, "91", "G7", {"bmr": bombers})
+        eng._state = replace(
+            eng.state, round_state=replace(eng.state.round_state, phase=Phase.COMBAT),
+            tiles={**self.tiles, "G7": tile}, turn_order=tuple(self.countries),
+            countries={cid: replace(c, unit_ids=["91"] if cid == "SOV" else [])
+                       for cid, c in self.countries.items()},
+            units={("SOV", "91"): bomber}, pending_deployments={"GER": {"G7": troops}},
+        )
+        eng.combat_open_session("G7")
+        eng.combat_confirm("SOV", "G7", True)
+        return eng
+
+    def test_raid_color_choices_save_and_casualties(self):
+        import json
+        eng = self._raid({"inf": 1, "CR": 1, "BB": 1})
+        with patch.object(cs, "roll_d12_batch", return_value={"yellow": 1, "blue": 1, "red": 1, "green": 1}):
+            eng.combat_auto_roll("G7")
+        pending = eng.state.combat_sessions["G7"]["pending_bombing"]
+        self.assertEqual(pending["options"], [["resource", "osr"], ["deployment", "inf"]])
+        with self.assertRaises(ValueError):
+            eng.combat_roll_or_advance("G7")
+        for color, troop in (("blue", "CR"), ("yellow", "BB")):
+            with self.assertRaises(ValueError):
+                eng.combat_assign_bombing_die("SOV", "G7", color, "deployment", troop)
+        eng.combat_assign_bombing_die("SOV", "G7", "yellow", "deployment", "inf")
+        data = json.loads(json.dumps(serialize_match_state(eng.state)))
+        restored, _ = deserialize_match_state(data)
+        client = ClientSession("p1")
+        client.engine = eng = GameEngine(restored)
+        for color, kind, key in (("blue", "resource", "iron"), ("green", "miss", ""), ("red", "deployment", "BB")):
+            client.handle_message({"type": "combat_assign_bombing_die", "country_id": "SOV",
+                                   "tile_id": "G7", "color": color, "target_kind": kind, "target_key": key})
+        self.assertEqual(eng.state.countries["GER"].stockpile, Resources(10, 9, 10))
+        self.assertEqual(eng.state.pending_deployments["GER"]["G7"], {"CR": 1})
+        eng.combat_roll_or_advance("G7")
+        eng.combat_finalize("G7", "SOV")
+        self.assertEqual(eng.state.round_casualties["GER"], {"inf": 1, "BB": 1})
+        report = eng.state.battle_reports[-1]
+        self.assertEqual(report["casualties"]["GER"], {"inf": 1, "BB": 1})
+        self.assertEqual(report["combat_casualties"], {})
+        self.assertEqual(report["bomb_casualties"], {"GER": {"inf": 1, "BB": 1}})
+        self.assertEqual(report["bomb_resource_losses"], {"GER": {"iron": 1}})
+        saved = json.loads(json.dumps(serialize_match_state(eng.state)))
+        restored, _ = deserialize_match_state(saved)
+        self.assertEqual(restored.battle_reports[-1], report)
+
+    def test_report_distinguishes_identical_field_and_factory_losses(self):
+        eng = self._raid({"inf": 1})
+        with patch.object(cs, "roll_d12_batch", return_value={"yellow": 1, "blue": 3}):
+            eng.combat_auto_roll("G7")
+        eng.combat_assign_bombing_die("SOV", "G7", "yellow", "deployment", "inf")
+        eng.combat_assign_bombing_die("SOV", "G7", "blue", "resource", "iron")
+        for _ in range(2):
+            eng.combat_assign_bombing_die("SOV", "G7", "blue", "miss", "")
+        army = _unit_from(self.setup, "GER", UnitType.ARMY, "12", "G7", {"inf": 3})
+        eng._state = replace(eng.state, units={**eng.state.units, ("GER", "12"): army})
+        eng.resolve_tile_battle("G7", [
+            {"country_id": "GER", "unit_id": "12", "strength": {"inf": 1}},
+            {"country_id": "SOV", "unit_id": "91", "strength": {"bmr": 1}},
+        ])
+        report = eng.state.battle_reports[-1]
+        self.assertEqual(report["combat_casualties"], {"GER": {"inf": 2}})
+        self.assertEqual(report["bomb_casualties"], {"GER": {"inf": 1}})
+        self.assertEqual(report["bomb_resource_losses"], {"GER": {"iron": 1}})
+        self.assertEqual(report["casualties"], {"GER": {"inf": 3}})
+        self.assertEqual(eng.state.casualty_totals()["axis"], 3)
+
+    def test_raid_green_choice_and_black_share_resource_cap(self):
+        eng = self._raid({"ftr": 1, "CV": 1, "arm": 1})
+        with patch.object(cs, "roll_d12_batch", return_value={"green": 1, "black": 1, "red": 2}):
+            eng.combat_auto_roll("G7")
+        options = eng.state.combat_sessions["G7"]["pending_bombing"]["options"]
+        self.assertEqual({key for kind, key in options}, {"ftr", "CV", "arm"})
+        eng.combat_assign_bombing_die("SOV", "G7", "green", "deployment", "CV")
+        eng.combat_assign_bombing_die("SOV", "G7", "red", "resource", "oil")
+        eng.combat_assign_bombing_die("SOV", "G7", "red", "miss", "")
+        with self.assertRaises(ValueError):
+            eng.combat_assign_bombing_black("SOV", "G7", "resource", "oil")
+        eng.combat_assign_bombing_black("SOV", "G7", "deployment", "ftr")
+        self.assertEqual(eng.state.round_casualties["GER"], {"CV": 1, "ftr": 1})
+        self.assertEqual(eng.state.countries["GER"].stockpile.oil, 9)
+
+    def test_each_bomb_die_requires_confirmation_even_for_forced_hits_and_misses(self):
+        eng = self._raid({"arm": 1})
+        client = ClientSession("p1")
+        client.engine = eng
+        with patch.object(cs, "roll_d12_batch", return_value={"white": 2, "green": 2}):
+            eng.combat_auto_roll("G7")
+        self.assertEqual(eng.state.tiles["G7"].bomb_tokens, 0)
+        msg = {"type": "combat_assign_bombing_die", "country_id": "SOV", "tile_id": "G7",
+               "color": "white", "target_kind": "infrastructure", "die_id": "1-1"}
+        client.handle_message(msg)
+        with self.assertRaises(ValueError):
+            client.handle_message(msg)
+        self.assertEqual(eng.state.tiles["G7"].bomb_tokens, 1)
+        client.handle_message({**msg, "die_id": "1-2"})
+        self.assertEqual(eng.state.pending_deployments["GER"]["G7"], {"arm": 1})
+        with self.assertRaises(ValueError):
+            eng.combat_assign_bombing_die("SOV", "G7", "green", "miss", "")
+        eng.combat_assign_bombing_die("SOV", "G7", "green", "deployment", "arm")
+        self.assertEqual(eng.state.round_casualties["GER"], {"arm": 1})
+        with self.assertRaises(ValueError):
+            eng.combat_roll_or_advance("G7")
+        eng.combat_assign_bombing_die("SOV", "G7", "green", "miss", "")
+        self.assertNotIn("pending_bombing", eng.state.combat_sessions["G7"])
+
+    def test_eight_bombers_get_eight_full_batches(self):
+        eng = self._raid({}, 8)
+        with patch.object(cs, "roll_d12_batch", return_value={"yellow": 4}) as roll:
+            for i in range(32):
+                eng.combat_auto_roll("G7")
+                self.assertEqual(roll.call_count, i // 4 + 1)
+                target = ("resource", "osr") if i == 0 else ("miss", "")
+                eng.combat_assign_bombing_die("SOV", "G7", "yellow", *target)
+        self.assertEqual([call.args[0] for call in roll.call_args_list], [4] * 8)
+        self.assertEqual(eng.state.countries["GER"].stockpile.osr, 9)
+
+    def test_bomb_excess_blocks_both_deployment_paths_until_owner_discards(self):
+        eng = self._raid({"inf": 2, "art": 1})
+        with patch.object(cs, "roll_d12_batch", return_value={"white": 2, "green": 2}):
+            eng.combat_auto_roll("G7")
+        for _ in range(2):
+            eng.combat_assign_bombing_die("SOV", "G7", "white", "infrastructure", "")
+        for _ in range(2):
+            eng.combat_assign_bombing_die("SOV", "G7", "green", "miss", "")
+        eng.combat_roll_or_advance("G7")
+        eng.combat_finalize("G7", "SOV")
+        army = _unit_from(self.setup, "GER", UnitType.ARMY, "12", "G7", {"inf": 1})
+        eng._state = replace(eng.state, round_state=replace(eng.state.round_state, phase=Phase.REFIT_DEPLOY),
+                             units={("GER", "12"): army})
+        self.assertEqual(eng.state.to_snapshot()["deployment_excess"]["GER"]["G7"], 2)
+        with self.assertRaises(ValueError):
+            eng.deploy_create_unit("GER", "G7", {"inf": 1})
+        with self.assertRaises(ValueError):
+            eng.deploy_add_to_unit("GER", "G7", "12", {"inf": 1})
+        with self.assertRaises(ValueError):
+            eng.destroy_pending_deployment("GER", "G7", "arm")
+        host, owner = ClientSession("host"), ClientSession("p1")
+        host.room = owner.room = Room("test", "host", engine=eng)
+        msg = {"type": "destroy_pending_deployment", "country_id": "GER", "tile_id": "G7", "troop": "art"}
+        with self.assertRaises(PermissionError):
+            host.handle_message(msg)
+        for troop in ("art", "inf"):
+            owner.handle_message({**msg, "troop": troop})
+        with self.assertRaises(ValueError):
+            eng.destroy_pending_deployment("GER", "G7", "inf")
+        eng.deploy_add_to_unit("GER", "G7", "12", {"inf": 1})
+        self.assertEqual(eng.state.round_casualties["GER"], {"art": 1, "inf": 1})
+        self.assertEqual(len(eng.state.battle_reports), 1)
+        report = eng.state.battle_reports[0]
+        self.assertEqual(report["bomb_excess_casualties"], {"GER": {"art": 1, "inf": 1}})
+        self.assertEqual(report["casualties"], report["bomb_excess_casualties"])
+        self.assertEqual(report["combat_casualties"], {})
+        self.assertEqual(eng.state.units["GER", "12"].strength["inf"], 2)
+
+    def test_bombed_port_allows_naval_deployment_but_not_port_advantage(self):
+        eng = self._raid({"SS": 1})
+        port = next(port for tile in self.tiles.values() for port in tile.ports
+                    if port.sea_tile in self.tiles)
+        tile = replace(eng.state.tiles["G7"], ports=(port,))
+        countries = {"GER": replace(self.countries["GER"], tile_ids=["G7"], status=CountryStatus.START)}
+        self.assertTrue(cs._has_port_support(port.sea_tile, "axis", countries, {"G7": tile}))
+        damaged = cs._apply_bomb_token(tile)
+        self.assertFalse(cs._has_port_support(port.sea_tile, "axis", countries, {"G7": damaged}))
+        eng._state = replace(eng.state, round_state=replace(eng.state.round_state, phase=Phase.REFIT_DEPLOY),
+                             tiles={**eng.state.tiles, "G7": damaged}, combat_sessions={})
+        eng.deploy_create_unit("GER", "G7", {"SS": 1})
+        ship = next(unit for (cid, _), unit in eng.state.units.items() if cid == "GER")
+        self.assertEqual(ship.tile_id, port.sea_tile)
 
     def test_p1_2_convoy_raid_unique_colors_and_a5_empty(self):
         officers = self.setup.round_state.officers
@@ -695,8 +877,11 @@ class CombatSessionP0Tests(unittest.TestCase):
         eng.combat_confirm("SOV", "G7", True)
         # Skip air -> bombing
         self.assertEqual(eng.state.combat_sessions["G7"]["stage"], "bombing")
-        with patch.object(cs, "roll_d12_batch", return_value={"blue": 3, "yellow": 1, "black": 1, "white": 1}):
+        with patch.object(cs, "roll_d12_batch", return_value={"blue": 2, "black": 1, "white": 1}):
             eng.combat_roll_or_advance("G7", country_id="SOV")
+        eng.combat_assign_bombing_die("SOV", "G7", "white", "infrastructure", "")
+        eng.combat_assign_bombing_die("SOV", "G7", "blue", "resource", "iron")
+        eng.combat_assign_bombing_die("SOV", "G7", "blue", "miss", "")
         # Flipped G7 only has iron=1, osr=0 -> only 1 iron deducted! Black die NOT auto-spent!
         self.assertEqual(eng.state.countries["GER"].stockpile.iron, 9)
         self.assertEqual(eng.state.countries["GER"].stockpile.osr, 10)
@@ -715,6 +900,10 @@ class CombatSessionP0Tests(unittest.TestCase):
         eng.combat_roll_or_advance("G7", country_id="SOV")
         self.assertEqual(eng.state.combat_sessions["G7"]["stage"], "done")
         eng.combat_finalize("G7", country_id="SOV")
+        report = eng.state.battle_reports[-1]
+        self.assertEqual(report["captured_by"], "SOV")
+        self.assertEqual(report["bomb_resource_losses"], {"GER": {"iron": 1}})
+        self.assertEqual(report["bomb_casualties"], {"GER": {"inf": 1}})
         # Permanent infrastructure damage persists after capture!
         self.assertFalse(eng.state.tiles["G7"].railway_usable)
         self.assertFalse(eng.state.tiles["G7"].port_usable)

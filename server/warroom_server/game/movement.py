@@ -260,6 +260,8 @@ def _required_pinned_troops(
     units: Mapping[tuple[str, str], Unit],
     *,
     pact_active: bool = False,
+    next_tile: Tile | None = None,
+    countries: Mapping[str, Country] | None = None,
 ) -> int:
     if unit.unit_type == UnitType.AIR_FORCE:
         return 0
@@ -268,33 +270,32 @@ def _required_pinned_troops(
     if unit_troops <= 0:
         return 0
 
+    transport = tile.is_sea and unit.unit_type == UnitType.ARMY
+    # Direct landing depends on control, even on an embattled coast.
+    if (transport and next_tile is not None and not next_tile.is_sea
+            and not next_tile.is_impassable and next_tile.id in tile.neighbor_ids
+            and countries is not None):
+        owner = _tile_owner(next_tile.id, countries)
+        if owner is not None and not are_enemies(country_id, owner, pact_active=False):
+            return 0
+
+    # On water only ships contribute to either side, regardless of what is moving.
+    pin_type = UnitType.NAVY if tile.is_sea else UnitType.ARMY
     enemy_count = 0
     friendly_count = 0
     for (uc, _), other in units.items():
-        if other.tile_id != tile.id:
+        if other.tile_id != tile.id or other.unit_type != pin_type:
             continue
         other_troops = _unit_total_strength(other)
         if other_troops <= 0:
             continue
-
-        if unit.unit_type == UnitType.ARMY and not tile.is_sea:
-            if other.unit_type != UnitType.ARMY:
-                continue
-        elif unit.unit_type == UnitType.ARMY and tile.is_sea:
-            if are_enemies(country_id, uc, pact_active=pact_active):
-                if other.unit_type != UnitType.NAVY:
-                    continue
-            elif other.unit_type not in (UnitType.ARMY, UnitType.NAVY):
-                continue
-        else:
-            # Navy on sea: pinned by enemy non-air forces (navies / embarked armies)
-            if other.unit_type == UnitType.AIR_FORCE:
-                continue
-
         if are_enemies(country_id, uc, pact_active=pact_active):
             enemy_count += other_troops
-        else:
+        elif not are_enemies(country_id, uc, pact_active=False):
             friendly_count += other_troops
+
+    if transport:
+        return unit_troops if enemy_count > friendly_count else 0
 
     other_friendly = friendly_count - unit_troops
     must_leave = max(0, enemy_count - other_friendly)
@@ -417,10 +418,19 @@ def _execute_step_by_step(
         next_id = path[idx + 1]
 
         must_leave = _required_pinned_troops(
-            unit, country_id, curr_tile, units, pact_active=pact_active
+            unit,
+            country_id,
+            curr_tile,
+            units,
+            pact_active=pact_active,
+            next_tile=tiles.get(next_id),
+            countries=countries,
         )
         total = _unit_total_strength(unit)
         if must_leave >= total:
+            if idx > 0:
+                # The command already moved before being stopped in transit.
+                units[unit_key] = replace(unit, used=True)
             return "pinned_stopped", splits
 
         if must_leave > 0:

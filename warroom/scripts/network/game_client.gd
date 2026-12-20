@@ -3,6 +3,8 @@ extends Node
 ## WebSocket client for communicating with the local/host Python Warroom server.
 
 signal state_received(state: Dictionary)
+signal combat_session_updated(tile_id: String, session: Dictionary, version: int)
+signal production_assignment_updated(payload: Dictionary)
 signal lobby_received(lobby: Dictionary)
 signal save_exported(save_data: Dictionary)
 signal movement_pin_choice(info: Dictionary)
@@ -230,11 +232,13 @@ func combat_decline_escort(country_id: String, tile_id: String) -> void:
 	})
 
 
-func combat_assign_bombing_black(
-	country_id: String, tile_id: String, target_kind: String, target_key: String
+func combat_assign_bombing_die(
+	country_id: String, tile_id: String, target_kind: String, target_key: String, color: String, die_id: String
 ) -> void:
 	_send_or_queue({
-		"type": "combat_assign_bombing_black",
+		"type": "combat_assign_bombing_die",
+		"die_id": die_id,
+		"color": color,
 		"country_id": country_id,
 		"tile_id": tile_id,
 		"target_kind": target_kind,
@@ -255,10 +259,11 @@ func combat_repair_unit(
 	})
 
 
-func combat_finalize(tile_id: String, country_id: String = "", controller: String = "") -> void:
+func combat_finalize(tile_id: String, country_id: String = "", controller: String = "", medals: Array = []) -> void:
 	var msg := {"type": "combat_finalize", "tile_id": tile_id, "country_id": country_id}
 	if not controller.is_empty():
 		msg["controller"] = controller
+		msg["medals"] = medals
 	_send_or_queue(msg)
 
 
@@ -494,6 +499,13 @@ func execute_trade(country_id: String, neutral_tile_id: String, give_resource: S
 		"country_id": country_id,
 		"neutral_tile_id": neutral_tile_id,
 		"give_resource": give_resource,
+	})
+
+
+func vote_surrender(country_id: String, vote_id: String, approve: bool) -> void:
+	_send_or_queue({
+		"type": "vote_surrender", "country_id": country_id,
+		"vote_id": vote_id, "approve": approve,
 	})
 
 
@@ -796,6 +808,14 @@ func _drain_packets() -> void:
 			if parsed.has("is_room_host"):
 				is_room_host = bool(parsed.get("is_room_host", true))
 			state_received.emit(parsed["state"])
+		elif msg_type == "combat_session_update":
+			var tid_u := str(parsed.get("tile_id", ""))
+			var sess_u: Variant = parsed.get("session", null)
+			var ver_u := int(parsed.get("version", 0))
+			if not tid_u.is_empty() and sess_u is Dictionary:
+				combat_session_updated.emit(tid_u, sess_u, ver_u)
+		elif msg_type == "production_assignment_update":
+			production_assignment_updated.emit(parsed)
 		elif msg_type == "lobby_state" and parsed.get("lobby") is Dictionary:
 			_joining_room = false
 			my_player_id = str(parsed["lobby"].get("my_player_id", my_player_id))

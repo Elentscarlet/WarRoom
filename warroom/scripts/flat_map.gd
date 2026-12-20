@@ -6,6 +6,8 @@ signal tile_selected(info: Dictionary)
 signal tile_hovered(info: Dictionary)
 signal country_selected(country_id: String)
 signal match_state_updated(state: Dictionary)
+signal combat_session_updated(tile_id: String, session: Dictionary)
+signal production_assignment_updated()
 signal match_error(message: String)
 signal unit_selected(unit: Dictionary)
 signal planning_orders_changed(orders: Array)
@@ -34,8 +36,10 @@ var _requested_country := ""
 var combat_sessions: Dictionary = {}
 var game_winner := ""
 var game_over_reason := ""
+var surrender_votes: Dictionary = {}
 var current_round := 1
 var current_phase := ""
+var pact_active := false
 var match_version := 0
 var player_count := 2
 var turn_order: Array = []
@@ -54,6 +58,7 @@ var battle_reports: Array = []
 var production_assigning := false
 var production_pool: Dictionary = {}
 var pending_deployments: Dictionary = {}
+var deployment_excess: Dictionary = {}
 var selected_production_troop := ""
 var morale_resolving_penalties := false
 var morale_status_reduced_countries: Array = []
@@ -417,6 +422,10 @@ func _ready() -> void:
 			if my_player_id.is_empty() and "my_player_id" in _game_client:
 				my_player_id = str(_game_client.my_player_id)
 	_game_client.state_received.connect(_on_match_state_received)
+	if _game_client.has_signal("combat_session_updated"):
+		_game_client.combat_session_updated.connect(_on_combat_session_updated)
+	if _game_client.has_signal("production_assignment_updated"):
+		_game_client.production_assignment_updated.connect(_on_production_assignment_updated)
 	_game_client.movement_pin_choice.connect(_on_movement_pin_choice)
 	_game_client.request_failed.connect(_on_match_request_failed)
 	if _game_client.has_signal("save_exported"):
@@ -615,11 +624,11 @@ func combat_decline_escort(country_id: String, tile_id: String) -> void:
 		_game_client.combat_decline_escort(country_id, tile_id)
 
 
-func combat_assign_bombing_black(
-	country_id: String, tile_id: String, target_kind: String, target_key: String
+func combat_assign_bombing_die(
+	country_id: String, tile_id: String, target_kind: String, target_key: String, color: String, die_id: String
 ) -> void:
 	if _game_client != null:
-		_game_client.combat_assign_bombing_black(country_id, tile_id, target_kind, target_key)
+		_game_client.combat_assign_bombing_die(country_id, tile_id, target_kind, target_key, color, die_id)
 
 
 func combat_repair_unit(
@@ -629,9 +638,9 @@ func combat_repair_unit(
 		_game_client.combat_repair_unit(country_id, tile_id, troop, stance, resource)
 
 
-func combat_finalize(tile_id: String, country_id: String = "", controller: String = "") -> void:
+func combat_finalize(tile_id: String, country_id: String = "", controller: String = "", medals: Array = []) -> void:
 	if _game_client != null:
-		_game_client.combat_finalize(tile_id, country_id, controller)
+		_game_client.combat_finalize(tile_id, country_id, controller, medals)
 
 
 func resolve_tile_battle(tile_id: String, surviving_units: Array) -> void:
@@ -774,6 +783,84 @@ func _focus_country(country_id: String, focus_tile_id: String) -> bool:
 	return true
 
 
+func _on_production_assignment_updated(payload: Dictionary) -> void:
+	var ver := int(payload.get("version", 0))
+	if ver > match_version:
+		match_version = ver
+	var raw_pool: Variant = payload.get("production_pool", {})
+	production_pool = raw_pool if raw_pool is Dictionary else {}
+	var raw_deps: Variant = payload.get("pending_deployments", {})
+	pending_deployments = raw_deps if raw_deps is Dictionary else {}
+	var raw_mob: Variant = payload.get("mobilized_infantry", {})
+	mobilized_infantry = raw_mob if raw_mob is Dictionary else {}
+	var raw_conf: Variant = payload.get("phase_confirmations", [])
+	phase_confirmations = raw_conf if raw_conf is Array else []
+	_refresh_pending_production_markers()
+	production_assignment_updated.emit()
+
+
+func _refresh_pending_production_markers() -> void:
+	var touched := {}
+	for tid_k in _units_by_tile.keys():
+		var arr: Array = _units_by_tile[tid_k]
+		var kept: Array = []
+		var removed := false
+		for u in arr:
+			if u is Dictionary and bool((u as Dictionary).get("is_pending_production", false)):
+				removed = true
+			else:
+				kept.append(u)
+		if removed:
+			_units_by_tile[tid_k] = kept
+			touched[str(tid_k)] = true
+	for cid in pending_deployments:
+		var t_map: Variant = pending_deployments[cid]
+		if not (t_map is Dictionary):
+			continue
+		for tid in t_map:
+			var u_map: Variant = t_map[tid]
+			if not (u_map is Dictionary):
+				continue
+			var by_type := {"army": {}, "navy": {}, "air_force": {}}
+			for tk in u_map:
+				var c := int(u_map[tk])
+				if c <= 0:
+					continue
+				var t_str := str(tk)
+				var utype := "army" if t_str in ["inf", "art", "arm"] else ("navy" if t_str in ["BB", "CV", "CR", "SS"] else "air_force")
+				by_type[utype][t_str] = c
+			for utype in ["army", "navy", "air_force"]:
+				var st_d: Dictionary = by_type[utype]
+				if st_d.is_empty():
+					continue
+				var tid_s := str(tid)
+				if not _units_by_tile.has(tid_s):
+					_units_by_tile[tid_s] = []
+				_units_by_tile[tid_s].append({
+					"country_id": str(cid),
+					"id": "",
+					"tile_id": tid_s,
+					"unit_type": utype,
+					"strength": st_d,
+					"used": false,
+					"is_carrier_air": false,
+					"is_pending_production": true,
+				})
+				touched[tid_s] = true
+	for tile in _tiles:
+		var tid_s := str(tile["id"])
+		if touched.has(tid_s):
+			tile["units"] = _units_by_tile.get(tid_s, [])
+	_screen_labels.queue_redraw()
+
+
+func _on_combat_session_updated(tile_id: String, session: Dictionary, version: int) -> void:
+	if version > match_version:
+		match_version = version
+	combat_sessions[tile_id] = session
+	combat_session_updated.emit(tile_id, session)
+
+
 func _on_match_state_received(state: Dictionary) -> void:
 	var initial_snapshot := match_version == 0
 	var previous_owned := owned_country_ids.duplicate()
@@ -785,6 +872,7 @@ func _on_match_state_received(state: Dictionary) -> void:
 	match_version = int(state.get("version", 0))
 	current_round = int(state.get("round_number", 1))
 	current_phase = str(state.get("phase", ""))
+	pact_active = bool(state.get("pact_active", false))
 	if current_round > prev_round or (current_phase == "PLANNING" and prev_phase != "PLANNING"):
 		_planning_orders_by_country.clear()
 		_planning_confirmed_by_country.clear()
@@ -842,6 +930,7 @@ func _on_match_state_received(state: Dictionary) -> void:
 	production_assigning = bool(state.get("production_assigning", false))
 	var raw_pool: Variant = state.get("production_pool", {})
 	production_pool = raw_pool if raw_pool is Dictionary else {}
+	deployment_excess = state.get("deployment_excess", {})
 	var raw_deps: Variant = state.get("pending_deployments", {})
 	pending_deployments = raw_deps if raw_deps is Dictionary else {}
 	morale_resolving_penalties = bool(state.get("morale_resolving_penalties", false))
@@ -867,6 +956,7 @@ func _on_match_state_received(state: Dictionary) -> void:
 	var raw_win: Variant = state.get("game_winner")
 	game_winner = str(raw_win) if raw_win != null else ""
 	game_over_reason = str(state.get("game_over_reason", ""))
+	surrender_votes = state.get("surrender_votes", {})
 	if is_multiplayer_match and not my_player_id.is_empty():
 		owned_country_ids.clear()
 		var raw_c_map: Variant = state.get("countries", {})
@@ -1847,6 +1937,24 @@ func reorder_planning_order(from_index: int, to_index: int) -> void:
 	planning_orders_changed.emit(orders)
 
 
+func vote_surrender(cid: String, vote_id: String, approve: bool) -> void:
+	if game_winner.is_empty() and (is_solo_mode or owned_country_ids.has(cid)):
+		_game_client.vote_surrender(cid, vote_id, approve)
+
+
+func can_break_pact() -> bool:
+	return (
+		pact_active and current_phase == "PLANNING" and game_winner.is_empty()
+		and selected_country_id in ["JPN", "SOV"]
+		and (is_solo_mode or owned_country_ids.has(selected_country_id))
+	)
+
+
+func break_soviet_japanese_pact(country_id: String) -> void:
+	if country_id == selected_country_id and can_break_pact():
+		_game_client.break_soviet_japanese_pact(country_id)
+
+
 func is_planning_confirmed() -> bool:
 	return bool(_planning_confirmed_by_country.get(selected_country_id, false))
 
@@ -2384,8 +2492,7 @@ func get_sea_port_raid_targets(sea_tile_id: String) -> Array[Dictionary]:
 		"Italy": "ITA", "Japan": "JPN", "China": "CHN",
 	}
 	for lid in _ports_by_land:
-		if bool(_disabled_ports.get(str(lid), false)):
-			continue
+		# Loss of port advantage does not deactivate coastal convoys.
 		var ltile := get_tile(str(lid))
 		var fac := str(ltile.get("faction", ""))
 		var owner_cid: String = str(faction_to_cid.get(fac, fac))

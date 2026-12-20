@@ -10,7 +10,7 @@ from .movement import (
     are_enemies,
 )
 from .phases import Phase, RoundState
-from .refit import valid_air_landing_tiles
+from .refit import deployment_excess, valid_air_landing_tiles
 
 
 def _resources_to_dict(resources: Resources) -> dict[str, int]:
@@ -74,6 +74,21 @@ class MatchState:
             "axis": sum(sum(v.values()) for cid, v in self.round_casualties.items() if cid in AXIS_COUNTRIES),
             "allies": sum(sum(v.values()) for cid, v in self.round_casualties.items() if cid in ALLIED_COUNTRIES),
         }
+
+    def allocation_actor(self, session: dict) -> str | None:
+        participants = session.get("allocation_participants", [])
+        if not participants:
+            return None
+        # Re-evaluate when a saved room is reassigned or a country is taken over.
+        ranked = [cid for cid in self.turn_order if cid in participants]
+        ranked.extend(cid for cid in participants if cid not in ranked)
+        return next((cid for cid in ranked if not self.countries[cid].player_id.startswith("ai_")), ranked[0])
+
+    def combat_snapshot(self, session: dict) -> dict:
+        view = dict(session)
+        if session.get("allocation_participants"):
+            view["allocation_actor"] = self.allocation_actor(session)
+        return view
 
     def to_snapshot(self, viewer_player_id: str | None = None) -> dict:
         owned_cids = (
@@ -182,7 +197,7 @@ class MatchState:
                 for cid, ord_d in self.production_orders.items()
             },
             "combat_sessions": {
-                tid: dict(cs) for tid, cs in self.combat_sessions.items()
+                tid: self.combat_snapshot(cs) for tid, cs in self.combat_sessions.items()
             },
             "production_assigning": self.production_assigning,
             "mobilized_infantry": {
@@ -195,6 +210,11 @@ class MatchState:
             "pending_deployments": {
                 cid: {tid: dict(u_d) for tid, u_d in t_map.items()}
                 for cid, t_map in self.pending_deployments.items()
+            },
+            "deployment_excess": {
+                cid: {tid: excess for tid, troops in sites.items()
+                      if (excess := deployment_excess(self.tiles.get(tid), troops))}
+                for cid, sites in self.pending_deployments.items()
             },
             "tile_production_limits": {
                 tid: tile.production_unit_limit
@@ -274,7 +294,13 @@ class MatchState:
             if total <= 0:
                 continue
             must_leave = _required_pinned_troops(
-                unit, active_cid, curr_tile, self.units, pact_active=self.pact_active
+                unit,
+                active_cid,
+                curr_tile,
+                self.units,
+                pact_active=self.pact_active,
+                next_tile=self.tiles.get(str(order.get("to_tile_id", ""))),
+                countries=self.countries,
             )
             if 0 < must_leave < total:
                 info[str(idx)] = {

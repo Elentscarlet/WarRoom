@@ -144,7 +144,7 @@ def _compute_stage_power(tokens: list[dict], stage: str, is_sea: bool) -> int:
         elif stage == "surface":
             if sd.get("surface_label") != "轰炸":
                 total += int(sd.get("surface", 0))
-    return min(MAX_DICE_PER_STAGE, total)
+    return total if stage == "bombing" else min(MAX_DICE_PER_STAGE, total)
 
 
 def _has_port_support(
@@ -530,97 +530,95 @@ def _apply_bomb_token(tile: Tile) -> Tile:
     )
 
 
-def _apply_bombing_green_deployments(
-    tile_id: str,
-    attacker_side: str,
-    green_count: int,
-    next_deps: dict[str, dict[str, dict[str, int]]],
-) -> int:
-    destroyed = 0
-    if green_count <= 0:
-        return 0
-    for d_cid in list(next_deps.keys()):
-        if _side_of(d_cid) == attacker_side:
-            continue
-        t_map = next_deps[d_cid]
-        tr_map = t_map.get(tile_id)
-        if not tr_map:
-            continue
-        for troop in ("arm", "CV", "ftr"):
-            while green_count > 0 and int(tr_map.get(troop, 0)) > 0:
-                tr_map[troop] = int(tr_map[troop]) - 1
-                if tr_map[troop] <= 0:
-                    tr_map.pop(troop, None)
-                green_count -= 1
-                destroyed += 1
-        if not tr_map:
-            t_map.pop(tile_id, None)
-        if not t_map:
-            next_deps.pop(d_cid, None)
-    return destroyed
+# Strategic raids (p. 17). Convoy raids are resolved separately.
+_BOMB_TROOPS = {
+    "yellow": ("inf", "SS"), "blue": ("art", "CR"),
+    "green": ("arm", "CV", "ftr"), "red": ("bmr", "BB"),
+}
+_BOMB_RESOURCES = {"yellow": "osr", "blue": "iron", "red": "oil"}
 
 
-def _apply_bombing_resource_losses(
-    tile_id: str,
-    is_sea: bool,
-    attacker_side: str,
-    raw_hits: dict[str, int],
-    countries: dict[str, Country],
-    tiles: Mapping[str, Tile],
-    losses_so_far: dict[str, int] | None = None,
-) -> dict[str, int]:
-    rem_oil = int(raw_hits.get("red", 0))
-    rem_iron = int(raw_hits.get("blue", 0))
-    rem_osr = int(raw_hits.get("yellow", 0))
-    totals = {"oil": 0, "iron": 0, "osr": 0}
-    if rem_oil + rem_iron + rem_osr <= 0:
-        return totals
+def _bomb_targets(session, side, color, countries, tiles, deps):
+    tid = session["tile_id"]
+    tile = tiles[tid]
+    options = []
+    if color in ("white", "black") and not tile.is_sea:
+        options.append(["infrastructure", ""])
+    owner = next((cid for cid, c in countries.items() if tid in c.tile_ids), None)
+    if owner and _side_of(owner) != side and color != "white":
+        cap = _tile_production(tile, countries, strict=False)
+        used = session.get("bombing_losses_so_far", {})
+        for face, key in _BOMB_RESOURCES.items():
+            if color in (face, "black") and getattr(cap, key) > used.get(key, 0) and getattr(countries[owner].stockpile, key) > 0:
+                options.append(["resource", key])
+    for face, troops in _BOMB_TROOPS.items():
+        if color in (face, "black"):
+            for troop in troops:
+                if any(_side_of(cid) != side and sites.get(tid, {}).get(troop, 0) > 0
+                       for cid, sites in deps.items()):
+                    options.append(["deployment", troop])
+    return options
 
-    used = losses_so_far if losses_so_far is not None else {"oil": 0, "iron": 0, "osr": 0}
-    owner_by_tile: dict[str, str] = {}
-    for cid, c in countries.items():
-        for tid in c.tile_ids:
-            owner_by_tile[tid] = cid
 
-    targets: list[tuple[str, Resources]] = []
-    if is_sea:
-        sea_tile = tiles.get(tile_id)
-        if sea_tile is not None:
-            for conv in sea_tile.convoys:
-                if _side_of(conv.country_id) != attacker_side:
-                    targets.append((conv.country_id, conv.resources))
-    else:
-        t_obj = tiles.get(tile_id)
-        l_owner = owner_by_tile.get(tile_id)
-        if t_obj is not None and l_owner is not None and _side_of(l_owner) != attacker_side:
-            targets.append((l_owner, _tile_production(t_obj, countries, strict=False)))
+def _resolve_bomb_dice(session, side, dice, countries, tiles, deps, choice=None):
+    """Apply at most one confirmed die, then offer the next die with refreshed targets."""
+    tid = session["tile_id"]
+    results = list(session.get("bomb_results", []))
+    session.pop("pending_bombing", None)
+    for index, color in enumerate(dice):
+        options = _bomb_targets(session, side, color, countries, tiles, deps) or [["miss", ""]]
+        if choice is not None:
+            if choice not in options:
+                raise ValueError("该目标不能分配给当前轰炸骰。")
+            kind, key = choice
+            choice = None
+        else:
+            session["pending_bombing"] = {
+                "side": side, "color": color, "options": options, "dice": dice[index:],
+                "die_id": f"{session['batch_index']}-{len(results) + 1}",
+            }
+            break
 
-    for owner, cap in targets:
-        c = countries.get(owner)
-        if c is None:
-            continue
-        sp = c.stockpile
-        cap_oil = max(0, cap.oil - used.get("oil", 0))
-        cap_iron = max(0, cap.iron - used.get("iron", 0))
-        cap_osr = max(0, cap.osr - used.get("osr", 0))
-        lo = min(rem_oil, cap_oil, sp.oil)
-        li = min(rem_iron, cap_iron, sp.iron)
-        ls = min(rem_osr, cap_osr, sp.osr)
-        if lo + li + ls > 0:
-            countries[owner] = replace(
-                c,
-                stockpile=Resources(oil=sp.oil - lo, iron=sp.iron - li, osr=sp.osr - ls),
-            )
-            rem_oil -= lo
-            rem_iron -= li
-            rem_osr -= ls
-            totals["oil"] += lo
-            totals["iron"] += li
-            totals["osr"] += ls
-            used["oil"] = used.get("oil", 0) + lo
-            used["iron"] = used.get("iron", 0) + li
-            used["osr"] = used.get("osr", 0) + ls
-    return totals
+        if kind == "miss":
+            results.append("未命中")
+        elif kind == "infrastructure":
+            tiles[tid] = _apply_bomb_token(tiles[tid])
+            results.append("设施受损")
+        elif kind == "resource":
+            owner = next(cid for cid, c in countries.items() if tid in c.tile_ids)
+            c = countries[owner]
+            countries[owner] = replace(c, stockpile=replace(c.stockpile, **{key: getattr(c.stockpile, key) - 1}))
+            used = dict(session.get("bombing_losses_so_far", {}))
+            used[key] = used.get(key, 0) + 1
+            session["bombing_losses_so_far"] = used
+            results.append({"oil": "油", "iron": "钢", "osr": "民"}[key] + "-1")
+        else:
+            cid = next(cid for cid, sites in deps.items()
+                       if _side_of(cid) != side and sites.get(tid, {}).get(key, 0) > 0)
+            troops = deps[cid][tid]
+            troops[key] -= 1
+            if not troops[key]:
+                del troops[key]
+            if not troops:
+                del deps[cid][tid]
+            if not deps[cid]:
+                del deps[cid]
+            losses = dict(session.get("bomb_casualties", {}))
+            row = dict(losses.get(cid, {}))
+            row[key] = row.get(key, 0) + 1
+            losses[cid] = row
+            session["bomb_casualties"] = losses
+            results.append(f"在建{key}-1")
+
+    pending = session.get("pending_bombing", {})
+    session["pending_bombing_black"] = {
+        s: pending.get("dice", []).count("black") if s == side else 0 for s in ("axis", "allies")
+    }
+    session["bomb_results"] = results
+    summary = " ".join(results)
+    if pending:
+        summary += f"  第 {len(results) + 1}/{len(results) + len(pending['dice'])} 骰"
+    session["note"] = f"第{session.get('batch_index', 1)}批轰炸 · {summary}"
 
 
 def _pick_next_batch_side(
@@ -696,35 +694,15 @@ def _resolve_stage_dice_batch(
     next_session["roll_batches"] = batches
 
     if stage == "bombing":
-        used_losses = dict(next_session.get("bombing_losses_so_far", {"oil": 0, "iron": 0, "osr": 0}))
-        ax_loss = _apply_bombing_resource_losses(
-            tile_id, is_sea, "axis", ax_raw, next_countries, next_tiles, used_losses
-        )
-        al_loss = _apply_bombing_resource_losses(
-            tile_id, is_sea, "allies", al_raw, next_countries, next_tiles, used_losses
-        )
-        next_session["bombing_losses_so_far"] = used_losses
+        # Each batch belongs to exactly one bomber, even above 30 total dice.
+        side, raw = ("axis", ax_raw) if ax_batch else ("allies", al_raw)
         next_session["rolled"] = True
         next_session["raw_rolls"] = {"axis": ax_raw, "allies": al_raw}
         next_session["pending_hits"] = {"axis": {}, "allies": {}}
-        next_session["pending_bombing_black"] = {
-            "axis": int(ax_raw.get("black", 0)),
-            "allies": int(al_raw.get("black", 0)),
-        }
-        if not is_sea and next_deps is not None:
-            _apply_bombing_green_deployments(tile_id, "axis", int(ax_raw.get("green", 0)), next_deps)
-            _apply_bombing_green_deployments(tile_id, "allies", int(al_raw.get("green", 0)), next_deps)
-        if not is_sea and (ax_raw.get("white", 0) + al_raw.get("white", 0)) > 0:
-            t_obj = next_tiles.get(tile_id)
-            if t_obj is not None:
-                white_cnt = int(ax_raw.get("white", 0)) + int(al_raw.get("white", 0))
-                for _ in range(white_cnt if t_obj.can_produce_units else 1):
-                    t_obj = _apply_bomb_token(t_obj)
-                next_tiles[tile_id] = t_obj
-        next_session["note"] = (
-            f"第{b_idx}批轰炸结算: 轴心扣同盟[油-{ax_loss['oil']} 钢-{ax_loss['iron']} 民-{ax_loss['osr']}] | "
-            f"同盟扣轴心[油-{al_loss['oil']} 钢-{al_loss['iron']} 民-{al_loss['osr']}]"
-        )
+        next_session["bomb_results"] = []
+        dice = [color for color in ("white", *_BOMB_TROOPS, "black") for _ in range(raw.get(color, 0))]
+        _resolve_bomb_dice(next_session, side, dice, next_countries, next_tiles,
+                           next_deps if next_deps is not None else {})
         return
 
     ax_eff = _filter_allocatable_hits(ax_raw, by_side["allies"], stage, stage == "surface" and adv == "allies")
@@ -825,8 +803,8 @@ def roll_or_advance_combat(
     # Advance batch or stage
     if next_session.get("pending_escort_target") is not None:
         raise ValueError("Resolve pending Cruiser Escort decision before advancing stage.")
-    if any(next_session.get("pending_bombing_black", {}).values()):
-        raise ValueError("Allocate all pending bombing black dice before advancing stage.")
+    if next_session.get("pending_bombing") or any(next_session.get("pending_bombing_black", {}).values()):
+        raise ValueError("Allocate all pending bombing dice before advancing stage.")
     if any(next_session["pending_hits"]["axis"].values()) or any(next_session["pending_hits"]["allies"].values()):
         raise ValueError("Allocate all pending combat hits before advancing stage.")
 
@@ -855,6 +833,8 @@ def roll_or_advance_combat(
     next_session["raw_rolls"] = {}
     next_session["roll_batches"] = []
     next_session["pending_hits"] = {"axis": {}, "allies": {}}
+    next_session.pop("pending_bombing", None)
+    next_session.pop("bomb_results", None)
     next_session["pending_bombing_black"] = {"axis": 0, "allies": 0}
     next_session["pending_escort_target"] = None
     next_session["remaining_dice"] = {"axis": 0, "allies": 0}
@@ -930,7 +910,7 @@ def decline_combat_escort(session: dict, country_id: str) -> dict:
     return next_session
 
 
-def assign_bombing_black(
+def assign_bombing_die(
     session: dict,
     country_id: str,
     target_kind: str,
@@ -938,15 +918,23 @@ def assign_bombing_black(
     countries: Mapping[str, Country],
     tiles: Mapping[str, Tile],
     pending_deployments: Mapping[str, dict[str, dict[str, int]]],
+    color: str = "black",
 ) -> tuple[dict, dict[str, Country], dict[str, Tile], dict[str, dict[str, dict[str, int]]]]:
     if session.get("stage") != "bombing" or not session.get("rolled"):
-        raise ValueError("Bombing black dice can only be assigned during rolled bombing stage.")
+        raise ValueError("Bombing dice can only be assigned during rolled bombing stage.")
     if country_id not in session.get("participants", []):
         raise ValueError(f"{country_id} is not a participant in this battle.")
     attacker_side = _side_of(country_id)
-    pending_bmb = dict(session.get("pending_bombing_black", {"axis": 0, "allies": 0}))
-    if int(pending_bmb.get(attacker_side, 0)) <= 0:
-        raise ValueError(f"No pending bombing black dice for {attacker_side}.")
+    pending = session.get("pending_bombing")
+    if pending:
+        if pending["side"] != attacker_side or pending["color"] != color:
+            raise ValueError("当前轰炸方或骰子颜色不匹配。")
+        dice = pending["dice"]
+    else:
+        # Older saves stored only unspent black dice.
+        dice = ["black"] * int(session.get("pending_bombing_black", {}).get(attacker_side, 0))
+        if not dice or color != "black":
+            raise ValueError("没有待分配的轰炸骰。")
 
     next_session = dict(session)
     next_countries = dict(countries)
@@ -955,73 +943,8 @@ def assign_bombing_black(
         cid: {t_k: dict(tr_map) for t_k, tr_map in t_map.items()}
         for cid, t_map in pending_deployments.items()
     }
-    tile_id = str(session["tile_id"])
-    is_sea = bool(session.get("is_sea", False))
-
-    owner_by_tile: dict[str, str] = {}
-    for cid, c in next_countries.items():
-        for tid in c.tile_ids:
-            owner_by_tile[tid] = cid
-    tile_owner = owner_by_tile.get(tile_id)
-    t_obj = next_tiles.get(tile_id)
-
-    if target_kind == "infrastructure":
-        if is_sea or t_obj is None:
-            raise ValueError("Cannot destroy infrastructure on a sea tile.")
-        next_tiles[tile_id] = _apply_bomb_token(t_obj)
-    elif target_kind == "deployment":
-        if is_sea:
-            raise ValueError("No pending deployments on a sea tile.")
-        destroyed = False
-        for d_cid, t_map in next_deps.items():
-            if _side_of(d_cid) == attacker_side:
-                continue
-            tr_map = t_map.get(tile_id, {})
-            if int(tr_map.get(target_key, 0)) > 0:
-                tr_map[target_key] = int(tr_map[target_key]) - 1
-                if tr_map[target_key] <= 0:
-                    tr_map.pop(target_key, None)
-                destroyed = True
-                break
-        if not destroyed:
-            raise ValueError(f"No pending deployment of {target_key!r} on {tile_id!r}.")
-    elif target_kind == "resource":
-        if target_key not in ("oil", "iron", "osr"):
-            raise ValueError(f"Invalid resource {target_key!r}.")
-        used = dict(next_session.get("bombing_losses_so_far", {"oil": 0, "iron": 0, "osr": 0}))
-        applied = False
-        if not is_sea and t_obj is not None and tile_owner is not None and _side_of(tile_owner) != attacker_side:
-            cap = _tile_production(t_obj, next_countries, strict=False)
-            c = next_countries[tile_owner]
-            cap_val = getattr(cap, target_key) - int(used.get(target_key, 0))
-            sp_val = getattr(c.stockpile, target_key)
-            if cap_val > 0 and sp_val > 0:
-                next_countries[tile_owner] = replace(
-                    c, stockpile=replace(c.stockpile, **{target_key: sp_val - 1})
-                )
-                used[target_key] = int(used.get(target_key, 0)) + 1
-                next_session["bombing_losses_so_far"] = used
-                applied = True
-        elif is_sea and t_obj is not None:
-            for conv in t_obj.convoys:
-                if _side_of(conv.country_id) != attacker_side:
-                    c = next_countries.get(conv.country_id)
-                    if c is not None and getattr(conv.resources, target_key) - int(used.get(target_key, 0)) > 0 and getattr(c.stockpile, target_key) > 0:
-                        sp_val = getattr(c.stockpile, target_key)
-                        next_countries[conv.country_id] = replace(
-                            c, stockpile=replace(c.stockpile, **{target_key: sp_val - 1})
-                        )
-                        used[target_key] = int(used.get(target_key, 0)) + 1
-                        next_session["bombing_losses_so_far"] = used
-                        applied = True
-                        break
-        if not applied:
-            raise ValueError(f"Cannot deduct {target_key} with bombing black die.")
-    else:
-        raise ValueError(f"Unknown bombing black target_kind: {target_kind!r}.")
-
-    pending_bmb[attacker_side] = int(pending_bmb.get(attacker_side, 0)) - 1
-    next_session["pending_bombing_black"] = pending_bmb
+    _resolve_bomb_dice(next_session, attacker_side, dice, next_countries, next_tiles,
+                       next_deps, choice=[target_kind, target_key])
     return next_session, next_countries, next_tiles, next_deps
 
 

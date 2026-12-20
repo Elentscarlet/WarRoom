@@ -272,11 +272,19 @@ class AuditFixesTests(unittest.TestCase):
         with patch("server.warroom_server.game.combat_session.roll_d12_batch", return_value={"yellow": 0, "blue": 0, "green": 1, "red": 0, "white": 1, "black": 0}):
             st = engine.combat_roll_or_advance("G1", "GER")
             st = engine.combat_roll_or_advance("G1", "SOV")
-            while (
-                st.combat_sessions["G1"]["stage"] == "bombing"
-                and (st.combat_sessions["G1"]["remaining_dice"]["axis"] > 0 or st.combat_sessions["G1"]["remaining_dice"]["allies"] > 0)
-            ):
-                st = engine.combat_roll_or_advance("G1", "GER")
+            actors = set()
+            for batch in range(2):
+                if batch:
+                    st = engine.combat_roll_or_advance("G1")
+                side = st.combat_sessions["G1"]["pending_bombing"]["side"]
+                actor, opponent = ("GER", "SOV") if side == "axis" else ("SOV", "GER")
+                actors.add(actor)
+                with self.assertRaises(ValueError):
+                    engine.combat_assign_bombing_die(opponent, "G1", "white", "infrastructure", "")
+                engine.combat_assign_bombing_die(actor, "G1", "white", "infrastructure", "")
+                target = ("deployment", "arm") if actor == "SOV" else ("miss", "")
+                st = engine.combat_assign_bombing_die(actor, "G1", "green", *target)
+            self.assertEqual(actors, {"GER", "SOV"})
 
         self.assertGreaterEqual(st.tiles["G1"].bomb_tokens, 1)
         self.assertFalse(st.tiles["G1"].railway_usable)

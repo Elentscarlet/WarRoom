@@ -35,6 +35,43 @@ def coalition_battle():
 
 
 class GameplayRecoveryTests(unittest.TestCase):
+    def test_restore_missing_pacific_links_in_old_save(self):
+        state = global_state(Phase.REFIT_DEPLOY)
+        data = serialize_match_state(state)
+        tiles = data["state"]["tiles"]
+        tiles["J5"]["neighbor_ids"].remove("J6")
+        tiles["J6"]["neighbor_ids"].remove("J5")
+        tiles["P-17"]["neighbor_ids"].remove("P-13")
+        restored, _ = deserialize_match_state(data)
+        for tid in ("J5", "J6", "P-13", "P-17"):
+            self.assertEqual(restored.tiles[tid].neighbor_ids, state.tiles[tid].neighbor_ids)
+
+    def test_only_landing_zone_is_contested_friendly_land(self):
+        state = global_state(Phase.COMBAT)
+        key = ("GER", "11")
+        for owner in ("GER", "ITA"):
+            with self.subTest(owner=owner):
+                target = state.countries[owner].tile_ids[0]
+                units = dict(state.units)
+                units[key] = replace(units[key], tile_id="R2", used=True)
+                enemy = next(k for k, u in units.items() if k[0] == "SOV" and u.unit_type == UnitType.ARMY)
+                units[enemy] = replace(units[enemy], tile_id=target)
+                tiles = {tid: replace(t, conflict_flipped=t.in_conflict) for tid, t in state.tiles.items()}
+                tiles["R2"] = replace(tiles["R2"], neighbor_ids=[target])
+                tiles[target] = replace(tiles[target], neighbor_ids=["R2"], in_conflict=True, conflict_flipped=True)
+                engine = GameEngine(replace(state, tiles=tiles, units=units))
+                refit = engine.finish_combat_phase("p")
+                self.assertIn(key, refit.units)
+                pending = refit.to_snapshot()["refit_pending_air"]
+                entry = next(a for a in pending if (a["country_id"], a["unit_id"]) == key)
+                self.assertEqual(entry["valid_tiles"], [target])
+                with self.assertRaises(ValueError):
+                    engine.land_air_unit(*key, "R2")
+                landed = engine.land_air_unit(*key, target)
+                self.assertEqual(landed.units[key].tile_id, target)
+                self.assertTrue(landed.tiles[target].in_conflict)
+                self.assertEqual(engine.undo_air_action(*key).units[key], units[key])
+
     def test_landing_undo_reload_and_reorganization(self):
         state = global_state(Phase.REFIT_DEPLOY)
         units = dict(state.units)
@@ -98,10 +135,16 @@ class GameplayRecoveryTests(unittest.TestCase):
         self.assertFalse(pending.battle_reports)
         restored, _ = deserialize_match_state(json.loads(json.dumps(serialize_match_state(pending))))
         engine = GameEngine(restored)
-        for actor, choice in [("SOV", "GER"), ("GER", "JPN")]:
+        for actor, choice in [("SOV", "GER"), ("GER", "JPN"), ("ITA", "GER")]:
             with self.assertRaises(ValueError):
-                engine.combat_finalize("R2", actor, controller=choice)
-        final = engine.combat_finalize("R2", "GER", controller="ITA")
+                engine.combat_finalize("R2", actor, controller=choice, medals=["GER"])
+        for invalid in ([], ["GER", "ITA"], ["SOV"], ["JPN"], "GER", [1]):
+            with self.assertRaises(ValueError):
+                engine.combat_finalize("R2", "GER", controller="ITA", medals=invalid)
+        self.assertIs(engine.state, restored)
+        final = engine.combat_finalize("R2", "GER", controller="ITA", medals=["GER"])
+        self.assertEqual(final.countries["GER"].medals, pending.countries["GER"].medals + 1)
+        self.assertEqual(final.countries["ITA"].medals, pending.countries["ITA"].medals)
         self.assertIn("R2", final.countries["ITA"].tile_ids)
         self.assertNotIn("R2", final.countries["SOV"].tile_ids)
         self.assertEqual(final.battle_reports[-1]["captured_by"], "ITA")
@@ -109,6 +152,60 @@ class GameplayRecoveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             engine.combat_finalize("R2", "ITA", controller="GER")
         self.assertEqual(len(engine.state.battle_reports), 1)
+
+    def test_legacy_pending_territory_rebuilds_medals_without_resolving(self):
+        engine = GameEngine(coalition_battle())
+        pending = engine.combat_finalize("R2", "SOV")
+        data = serialize_match_state(pending)
+        session = data["state"]["combat_sessions"]["R2"]
+        for field in ("allocation_participants", "medal_candidates", "medal_count"):
+            session.pop(field)
+        restored, _ = deserialize_match_state(data)
+        self.assertEqual(restored.version, pending.version)
+        self.assertFalse(restored.battle_reports)
+        self.assertEqual(restored.combat_sessions["R2"]["medal_count"], 1)
+        self.assertEqual(restored.combat_sessions["R2"]["medal_candidates"], ["GER", "ITA"])
+        self.assertIn("R2", restored.countries["SOV"].tile_ids)
+
+    def test_eliminated_first_participant_decides_and_can_receive_capital_medals(self):
+        state = coalition_battle()
+        for token in state.combat_sessions["R2"]["tokens"]:
+            if token["country_id"] == "ITA":
+                token["hp"] = 0
+        state = replace(state, turn_order=("ITA", "GER", *state.turn_order[2:]),
+                        tiles={**state.tiles, "R2": replace(state.tiles["R2"], is_capital=True)})
+        engine = GameEngine(state)
+        engine.transfer_country("ITA", "first")
+        engine.transfer_country("GER", "second")
+        pending = engine.combat_finalize("R2", "SOV")
+        session = pending.to_snapshot()["combat_sessions"]["R2"]
+        self.assertEqual(session["allocation_actor"], "ITA")
+        self.assertEqual(session["controller_candidates"], ["GER"])
+        self.assertEqual(session["medal_count"], 3)
+        medals = ["ITA", "GER", "ITA"]
+        with self.assertRaises(ValueError):
+            engine.combat_finalize("R2", "GER", controller="GER", medals=medals)
+        with self.assertRaises(ValueError):
+            engine.combat_finalize("R2", "ITA", controller="ITA", medals=medals)
+        result = engine.combat_finalize("R2", "ITA", controller="GER", medals=medals)
+        self.assertNotIn(("ITA", "910"), result.units)
+        self.assertIn("R2", result.countries["GER"].tile_ids)
+        self.assertEqual(result.countries["ITA"].medals, state.countries["ITA"].medals + 2)
+        self.assertEqual(result.battle_reports[-1]["medals_awarded"], {"ITA": 2, "GER": 1})
+
+    def test_restoration_does_not_award_absent_original_owner(self):
+        state = global_state(Phase.COMBAT)
+        for tid, owner in [("G6", "SOV"), ("G7", "SOV"), ("J3", "CHN"), ("J4", "CHN"), ("J5", "CHN")]:
+            with self.subTest(tile=tid):
+                units = {k: u for k, u in state.units.items() if u.tile_id != tid}
+                units["USA", "910"] = Unit("910", tid, UnitType.ARMY, {"inf": 1}, False)
+                engine = GameEngine(replace(state, units=units))
+                result = engine.resolve_tile_battle(tid, [
+                    {"country_id": "USA", "unit_id": "910", "strength": {"inf": 1}}
+                ])
+                self.assertIn(tid, result.countries[owner].tile_ids)
+                self.assertEqual(result.countries[owner].medals, state.countries[owner].medals)
+                self.assertEqual(result.countries["USA"].medals, state.countries["USA"].medals + 1)
 
     def test_casualty_archive_survives_refit_and_save(self):
         state = global_state(Phase.REFIT_DEPLOY)

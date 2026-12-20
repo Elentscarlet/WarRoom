@@ -1,3 +1,4 @@
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import replace
 from itertools import groupby
@@ -7,7 +8,7 @@ from random import choice, shuffle
 from ..scenarios import DEFAULT_SCENARIO, load_setup
 from .combat_session import (
     _apply_bomb_token,
-    assign_bombing_black as _assign_bombing_black,
+    assign_bombing_die as _assign_bombing_die,
     assign_combat_hit as _assign_combat_hit,
     confirm_combat_session as _confirm_combat_session,
     countries_needing_repair_decision as _countries_needing_repair_decision,
@@ -56,6 +57,7 @@ from .production import (
 from .refit import (
     deploy_add_to_unit as _deploy_add_to_unit,
     deploy_create_unit as _deploy_create_unit,
+    deployment_excess,
     eliminate_stranded_air_units as _eliminate_stranded_air_units,
     finish_refit_phase as _finish_refit_phase,
     land_air_unit as _land_air_unit,
@@ -65,10 +67,66 @@ from .refit import (
 from .state import MatchState
 
 
-class TerritoryChoiceRequired(ValueError):
-    def __init__(self, candidates: list[str]):
-        self.candidates = candidates
-        super().__init__("请选择控制该地块的国家：" + "、".join(candidates))
+# The map starts with these territories occupied, not controlled by their original nations.
+_RESTORE_TO = {"G6": "SOV", "G7": "SOV", "J3": "CHN", "J4": "CHN", "J5": "CHN"}
+
+
+def _with_report_losses(report: dict) -> dict:
+    """Keep the historical casualties field inclusive for round totals and older clients."""
+    total: dict[str, dict[str, int]] = {}
+    parts = []
+    resource_names = {"oil": "石油", "iron": "钢铁", "osr": "民用物资"}
+    for field, label in (
+        ("combat_casualties", "战斗伤亡"),
+        ("bomb_resource_losses", "轰炸资源损失"),
+        ("bomb_casualties", "轰炸摧毁在建单位"),
+        ("bomb_excess_casualties", "轰炸后超额销毁"),
+    ):
+        for cid, row in report.get(field, {}).items():
+            if not row:
+                continue
+            if field != "bomb_resource_losses":
+                counts = total.setdefault(cid, {})
+                for troop, count in row.items():
+                    counts[troop] = counts.get(troop, 0) + count
+            detail = " ".join(f"{resource_names.get(k, k)}×{v}" for k, v in row.items())
+            parts.append(f"{cid} {label} {detail}")
+    return {**report, "casualties": total, "summary": "；".join(parts) or "双方无伤亡"}
+
+
+def _record_bomb_excess(state: MatchState, tile_id: str, cid: str, troop: str) -> tuple[dict, ...]:
+    # Deployment happens after the battle report has been published. Update a copy.
+    reports = list(state.battle_reports)
+    number = state.round_state.round_number
+    for index in reversed(range(len(reports))):
+        report = reports[index]
+        if (report.get("round") == number and report.get("tile_id") == tile_id
+                and report.get("stage") in ("结算", "轰炸后部署")):
+            break
+    else:
+        index = len(reports)
+        report = {"round": number, "tile_id": tile_id, "stage": "轰炸后部署"}
+        reports.append(report)
+    excess = dict(report.get("bomb_excess_casualties", {}))
+    row = dict(excess.get(cid, {}))
+    row[troop] = row.get(troop, 0) + 1
+    excess[cid] = row
+    reports[index] = _with_report_losses({
+        **report, "bomb_excess_casualties": excess,
+        "combat_casualties": report.get("combat_casualties", report.get("casualties", {})),
+    })
+    return tuple(reports)
+
+
+class BattleAllocationRequired(ValueError):
+    def __init__(self, participants, controllers, recipients, count):
+        self.options = {
+            "allocation_participants": participants,
+            "controller_candidates": controllers,
+            "medal_candidates": recipients,
+            "medal_count": count,
+        }
+        super().__init__("等待胜方按行动顺位分配领土和勋章。")
 
 
 class GameEngine:
@@ -79,6 +137,16 @@ class GameEngine:
 
     @property
     def state(self) -> MatchState:
+        return self._state
+
+    def surrender(self, side: str) -> MatchState:
+        if self._state.game_winner or side not in ("axis", "allies"):
+            raise ValueError("当前无法投降。")
+        self._state = replace(
+            self._state, version=self._state.version + 1,
+            game_winner="allies" if side == "axis" else "axis",
+            game_over_reason=("轴心国" if side == "axis" else "同盟国") + "全体玩家同意投降。",
+        )
         return self._state
 
     def transfer_country(self, cid: str, player_id: str) -> None:
@@ -330,21 +398,27 @@ class GameEngine:
         }
         c_deps = next_deps.get(country_id, {})
         t_deps = c_deps.get(tile_id, {})
+        if self._state.round_state.phase != Phase.REFIT_DEPLOY or not deployment_excess(
+            self._state.tiles.get(tile_id), t_deps
+        ):
+            raise ValueError("当前没有因轰炸超额的待部署单位。")
+        if t_deps.get(troop, 0) <= 0:
+            raise ValueError("该兵种没有待部署单位。")
+        t_deps[troop] -= 1
+        if not t_deps[troop]:
+            del t_deps[troop]
         if not t_deps:
-            return self._state
-        target_troop = troop if (troop and t_deps.get(troop, 0) > 0) else next((k for k, v in t_deps.items() if v > 0), "")
-        if target_troop:
-            t_deps[target_troop] -= 1
-            if t_deps[target_troop] <= 0:
-                t_deps.pop(target_troop, None)
-            if not t_deps:
-                c_deps.pop(tile_id, None)
-            if not c_deps:
-                next_deps.pop(country_id, None)
+            del c_deps[tile_id]
+        if not c_deps:
+            del next_deps[country_id]
+        losses = dict(self._state.round_casualties)
+        row = dict(losses.get(country_id, {}))
+        row[troop] = row.get(troop, 0) + 1
+        losses[country_id] = row
         self._state = replace(
-            self._state,
-            version=self._state.version + 1,
-            pending_deployments=next_deps,
+            self._state, version=self._state.version + 1,
+            pending_deployments=next_deps, round_casualties=losses,
+            battle_reports=_record_bomb_excess(self._state, tile_id, country_id, troop),
         )
         return self._state
 
@@ -411,7 +485,8 @@ class GameEngine:
                     )
 
     def resolve_tile_battle(
-        self, tile_id: str, surviving_units: list[dict], *, controller: str | None = None
+        self, tile_id: str, surviving_units: list[dict], *, controller: str | None = None,
+        medals: list[str] | None = None,
     ) -> MatchState:
         tile = self._state.tiles.get(tile_id)
         if tile is None:
@@ -435,7 +510,8 @@ class GameEngine:
         removed_by_country: dict[str, set[str]] = {}
         battle_participants: list[str] = []
         battle_participating_units: dict[str, dict[str, int]] = {}
-        battle_casualties: dict[str, dict[str, int]] = {}
+        session = self._state.combat_sessions.get(tile_id, {})
+        combat_casualties: dict[str, dict[str, int]] = {}
         battle_remaining_units: dict[str, dict[str, int]] = {}
         next_casualties = {
             cid: dict(c_map) for cid, c_map in self._state.round_casualties.items()
@@ -456,7 +532,7 @@ class GameEngine:
             for troop, old_cnt in unit.strength.items():
                 lost = max(0, int(old_cnt) - int(new_strength.get(troop, 0)))
                 if lost > 0:
-                    b_cas = battle_casualties.setdefault(cid, {})
+                    b_cas = combat_casualties.setdefault(cid, {})
                     b_cas[troop] = b_cas.get(troop, 0) + lost
                     if key not in neutral_def_set:
                         c_cas = next_casualties.setdefault(cid, {})
@@ -517,6 +593,7 @@ class GameEngine:
         }
         next_pact_active = self._state.pact_active
         captured_by = None
+        awards = {}
         if not tile.is_sea and not has_ground_conflict and army_present:
             current_owner = next(
                 (cid for cid, c in next_countries.items() if tile_id in c.tile_ids),
@@ -529,7 +606,7 @@ class GameEngine:
                 )
             )
             if not owner_is_friendly:
-                orig_cid = tile.original_country_id
+                orig_cid = _RESTORE_TO.get(tile_id, tile.original_country_id)
                 orig_obj = next_countries.get(orig_cid) if orig_cid else None
                 can_restore_orig = (
                     orig_cid is not None
@@ -538,16 +615,27 @@ class GameEngine:
                     and orig_obj.status != CountryStatus.MASS_DESERTIONS
                     and not _are_enemies(orig_cid, army_present[0])
                 )
-                if can_restore_orig:
-                    new_owner = orig_cid
-                elif len(army_present) == 1:
-                    new_owner = army_present[0]
-                elif controller is None:
-                    raise TerritoryChoiceRequired(army_present)
-                elif controller not in army_present:
-                    raise ValueError("只有拥有存活陆军的胜方国家可以接管地块。")
-                else:
-                    new_owner = controller
+                controllers = [orig_cid] if can_restore_orig else army_present
+                # Include air-only and eliminated participants, even when restoring an absent ally.
+                winners = sorted(cid for cid in battle_participants if not _are_enemies(cid, army_present[0]))
+                recipients = [
+                    cid for cid in winners
+                    if not (self._state.pact_broken_round == self._state.round_state.round_number
+                            and cid == self._state.pact_broken_by and current_owner in ("SOV", "JPN"))
+                ]
+                count = 0 if tile_id.startswith("N") or current_owner is None or not recipients else (3 if tile.is_capital else 1)
+                if controller is None and medals is None and (len(controllers) > 1 or (count and len(recipients) > 1)):
+                    raise BattleAllocationRequired(winners, controllers, recipients, count)
+                if controller is None and len(controllers) == 1:
+                    controller = controllers[0]
+                if controller not in controllers:
+                    raise ValueError("请选择符合条件的领土控制国。")
+                if medals is None:
+                    medals = recipients * count if len(recipients) == 1 else []
+                if not isinstance(medals, list) or len(medals) != count or any(cid not in recipients for cid in medals):
+                    raise ValueError(f"必须向符合条件的胜方参战国分配恰好 {count} 枚勋章。")
+                awards = dict(Counter(medals))
+                new_owner = controller
                 captured_by = new_owner
 
                 for cid, country in list(next_countries.items()):
@@ -571,21 +659,15 @@ class GameEngine:
                     for tr, cnt in captured_deps.items():
                         t_d[tr] = t_d.get(tr, 0) + cnt
 
-                is_neutral_tile = tile_id.startswith("N") or current_owner is None
-                pact_no_medal = (
-                    self._state.pact_broken_round == self._state.round_state.round_number
-                    and new_owner == self._state.pact_broken_by
-                    and current_owner in ("SOV", "JPN")
-                )
-                medal_gain = 0 if (is_neutral_tile or pact_no_medal) else (3 if tile.is_capital else 1)
-
                 owner_obj = next_countries.get(new_owner)
                 if owner_obj is not None and tile_id not in owner_obj.tile_ids:
                     next_countries[new_owner] = replace(
                         owner_obj,
                         tile_ids=[*owner_obj.tile_ids, tile_id],
-                        medals=owner_obj.medals + medal_gain,
                     )
+                for cid, amount in awards.items():
+                    recipient = next_countries[cid]
+                    next_countries[cid] = replace(recipient, medals=recipient.medals + amount)
                 if current_owner is not None and tile.victory_points > 0:
                     next_lost_vp[current_owner] = next_lost_vp.get(current_owner, 0) + tile.victory_points
                 if tile_id in ("R1", "G1"):
@@ -617,23 +699,23 @@ class GameEngine:
         )
         next_reports = self._state.battle_reports
         if battle_participants:
-            cas_summary_parts = [
-                f"{cid}:" + " ".join(f"{t}×{c}" for t, c in c_map.items())
-                for cid, c_map in battle_casualties.items()
-                if c_map
-            ]
+            # The original controller paid the raid losses, even if the tile just changed hands.
+            defender = next((cid for cid, c in self._state.countries.items() if tile_id in c.tile_ids), None)
+            resources = {k: v for k, v in session.get("bombing_losses_so_far", {}).items() if v > 0}
             battle_report = {
                 "round": self._state.round_state.round_number,
                 "tile_id": tile_id,
                 "stage": "结算",
                 "participants": battle_participants,
                 "participating_units": battle_participating_units,
-                "casualties": battle_casualties,
+                "combat_casualties": combat_casualties,
+                "bomb_casualties": session.get("bomb_casualties", {}),
+                "bomb_resource_losses": {defender: resources} if defender and resources else {},
                 "remaining_units": battle_remaining_units,
                 "captured_by": captured_by,
-                "summary": ("伤亡 " + "；".join(cas_summary_parts)) if cas_summary_parts else "双方无伤亡",
+                "medals_awarded": awards,
             }
-            next_reports = (*next_reports, battle_report)
+            next_reports = (*next_reports, _with_report_losses(battle_report))
         self._state = replace(
             self._state,
             version=self._state.version + 1,
@@ -1042,6 +1124,9 @@ class GameEngine:
         return self._state
 
     def _execute_finish_refit_phase(self, player_id: str) -> MatchState:
+        if any(deployment_excess(self._state.tiles.get(tid), troops)
+               for sites in self._state.pending_deployments.values() for tid, troops in sites.items()):
+            raise ValueError("请先处理轰炸造成的超额部署。")
         next_round, next_units = _finish_refit_phase(
             self._state.round_state,
             self._state.units,
@@ -1575,6 +1660,17 @@ class GameEngine:
             pending_deployments=self._state.pending_deployments,
         )
         next_deps = next_session.pop("_updated_pending_deployments", self._state.pending_deployments)
+        return self._commit_combat_batch(tile_id, next_session, next_countries, next_tiles, next_deps)
+
+    def _commit_combat_batch(self, tile_id, next_session, next_countries, next_tiles, next_deps):
+        # Record only new hits. The cumulative table is also used for the battle report.
+        previous = self._state.combat_sessions[tile_id].get("bomb_casualties", {})
+        losses = dict(self._state.round_casualties)
+        for cid, troops in next_session.get("bomb_casualties", {}).items():
+            row = dict(losses.get(cid, {}))
+            for troop, total in troops.items():
+                row[troop] = row.get(troop, 0) + total - previous.get(cid, {}).get(troop, 0)
+            losses[cid] = row
         next_sessions = dict(self._state.combat_sessions)
         next_sessions[tile_id] = next_session
         self._state = replace(
@@ -1583,6 +1679,7 @@ class GameEngine:
             countries=next_countries,
             tiles=next_tiles,
             pending_deployments=next_deps,
+            round_casualties=losses,
             combat_sessions=next_sessions,
         )
         return self._state
@@ -1594,7 +1691,10 @@ class GameEngine:
         all pending hits are allocated. Stage advancement stays manual so the
         last roll remains visible.
         """
-        for _ in range(40):
+        # One batch per bomber, with no stage-wide dice cap.
+        initial = self._state.combat_sessions.get(tile_id, {})
+        budget = len(initial.get("tokens", ())) + 1 if initial.get("stage") == "bombing" else 40
+        for _ in range(budget):
             session = self._state.combat_sessions.get(tile_id)
             if session is None:
                 break
@@ -1608,6 +1708,7 @@ class GameEngine:
             if (
                 any((hits.get("axis") or {}).values())
                 or any((hits.get("allies") or {}).values())
+                or session.get("pending_bombing")
                 or any((session.get("pending_bombing_black") or {}).values())
                 or session.get("pending_escort_target") is not None
             ):
@@ -1634,29 +1735,19 @@ class GameEngine:
     def combat_assign_bombing_black(
         self, country_id: str, tile_id: str, target_kind: str, target_key: str
     ) -> MatchState:
+        return self.combat_assign_bombing_die(country_id, tile_id, "black", target_kind, target_key)
+
+    def combat_assign_bombing_die(
+        self, country_id: str, tile_id: str, color: str, target_kind: str, target_key: str
+    ) -> MatchState:
         session = self._state.combat_sessions.get(tile_id)
         if session is None:
             raise ValueError(f"No active combat session on {tile_id!r}.")
-        next_session, next_countries, next_tiles, next_deps = _assign_bombing_black(
-            session,
-            country_id,
-            target_kind,
-            target_key,
-            self._state.countries,
-            self._state.tiles,
-            self._state.pending_deployments,
+        batch = _assign_bombing_die(
+            session, country_id, target_kind, target_key, self._state.countries,
+            self._state.tiles, self._state.pending_deployments, color,
         )
-        next_sessions = dict(self._state.combat_sessions)
-        next_sessions[tile_id] = next_session
-        self._state = replace(
-            self._state,
-            version=self._state.version + 1,
-            countries=next_countries,
-            tiles=next_tiles,
-            pending_deployments=next_deps,
-            combat_sessions=next_sessions,
-        )
-        return self._state
+        return self._commit_combat_batch(tile_id, *batch)
 
     def combat_assign_hit(
         self,
@@ -1709,13 +1800,19 @@ class GameEngine:
         return self._state
 
     def combat_finalize(
-        self, tile_id: str, country_id: str | None = None, *, controller: str | None = None
+        self, tile_id: str, country_id: str | None = None, *, controller: str | None = None,
+        medals: list[str] | None = None,
     ) -> MatchState:
         session = self._state.combat_sessions.get(tile_id)
         if session is None:
             raise ValueError(f"No active combat session on {tile_id!r}.")
         if session["stage"] != "done":
             raise ValueError("Combat cannot be finalized before all stages finish.")
+        if controller is not None or medals is not None:
+            if not country_id or country_id != self._state.allocation_actor(session):
+                raise ValueError("只有胜方参战国中行动顺位最靠前的玩家可以分配领土和勋章。")
+        elif session.get("allocation_participants"):
+            raise ValueError("等待胜方分配领土和勋章。")
         needed = _countries_needing_repair_decision(session, self._state.countries)
         rep_confs = list(session.get("repair_confirmations", []))
         if country_id is not None:
@@ -1741,18 +1838,11 @@ class GameEngine:
                 combat_sessions=next_sessions,
             )
             return self._state
-        candidates = session.get("controller_candidates", ())
-        if controller is not None:
-            if country_id not in candidates or controller not in candidates:
-                raise ValueError("只有胜方参战陆军所属玩家可以选择地块归属。")
-        elif candidates:
-            raise ValueError("等待胜方选择地块归属。")
         surviving = _tally_surviving_units(session)
         try:
-            resolved_state = self.resolve_tile_battle(tile_id, surviving, controller=controller)
-        except TerritoryChoiceRequired as choice:
-            pending = dict(session, repair_confirmations=rep_confs,
-                           controller_candidates=choice.candidates, note="等待胜方选择地块归属")
+            resolved_state = self.resolve_tile_battle(tile_id, surviving, controller=controller, medals=medals)
+        except BattleAllocationRequired as choice:
+            pending = dict(session, repair_confirmations=rep_confs, note=str(choice), **choice.options)
             self._state = replace(
                 self._state, version=self._state.version + 1,
                 combat_sessions={**self._state.combat_sessions, tile_id: pending},
