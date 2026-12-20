@@ -1,133 +1,152 @@
 # Warroom 架构设计
 
-Godot 负责界面、输入和 可横向循环的平面棋盘。Python 在房主电脑上运行，负责房间、剧本加载、对局规则和自动结算。房主和其他玩家都通过 Godot 客户端向同一个 Python 服务提交请求。具体行动、行动顺序和胜负公式留待规则讨论。
+Warroom 是一款基于 **Godot 4.7 客户端 + Python 权威服务端** 的二战战略桌游电子版（当前版本见根目录 [VERSION](VERSION)）。
 
-## 文件结构图
+- **Godot 客户端（`warroom/`）**：负责主菜单、可横向循环的等距圆柱投影平面棋盘、2.5D 兵牌渲染（剪影/符号双模式）、战斗交互面板、本地存档管理、音效与临时地图边界编辑器。
+- **Python 服务端（`server/warroom_server/`）**：负责房间管理、剧本加载、8 阶段核心规则判定、战斗掷骰与命中分配会话、全量状态序列化与 WebSocket 广播。单人模式由客户端自动拉起内置 `warroom-server.exe`（开发态回退到本机 Python）；多人模式由房主承载服务端，其他玩家通过局域网 IP 与端口接入。
 
-下面是实施后的目标结构。`warroom/` 是现有 Godot 项目，其中的平面地图场景和脚本沿用现有路径。其余标为拟建的内容随功能落地时再创建。
+---
+
+## 目录结构
 
 ```text
 Warroom/
-├── ARCHITECTURE.md                   本设计文档
-├── warroom/                          现有 Godot 项目
-│   ├── project.godot
-│   ├── assets/                       地形底图等客户端资源
-│   ├── data/eastern_front.json       Godot 和 Python 共用的东线战场剧本
-│   ├── data/common.json              共用的国家和地块配置
-│   ├── shaders/                      平面地块边界材质
+├── ARCHITECTURE.md                       架构文档
+├── VERSION                               单一版本号数据源（SemVer，如 1.0.0）
+├── warroom/                              Godot 4.7 客户端项目
+│   ├── project.godot                     Godot 工程配置（含同步后的 config/version）
+│   ├── export_presets.cfg                Windows Desktop 导出预设
+│   ├── assets/                           地形底图、国旗、资源图标、透明兵种剪影、音效等
+│   ├── shaders/
+│   │   └── flat_map_border.gdshader      平面地块边界着色器
+│   ├── data/                             客户端与服务端共用的 JSON 配置数据
+│   │   ├── board_tiles.json              191 个陆地/海域/岛屿/不可通行地块的多边形、中心点与邻接关系
+│   │   ├── common.json                   国家、公共产能、冲突产能与胜利点配置
+│   │   ├── units.json                    兵种属性、造价、掷骰颜色与阵营配置
+│   │   ├── ports.json                    港口与相邻海域映射
+│   │   ├── railways.json                 铁路连通边配置
+│   │   ├── straits.json                  海峡通行与控制权约束
+│   │   ├── convoys.json                  护航航线配置
+│   │   ├── neutrals.json                 中立国/亲同盟中立国守军与配置
+│   │   ├── eastern_front.json            剧本：东线战场
+│   │   ├── war_in_europe.json            剧本：欧洲战场
+│   │   ├── war_in_the_pacific.json       剧本：太平洋战场
+│   │   └── global_war.json               剧本：全球战争
 │   ├── scenes/
-│   │   ├── main_menu.tscn            现有启动菜单，模式与剧本选择
-│   │   ├── flat_map.tscn             现有平面地图，可嵌入对局页面
-│   │   ├── lobby.tscn                拟建，连接、建房、入座和剧本选择
-│   │   └── match.tscn                拟建，部署、对局、事件记录和结果界面
+│   │   ├── main_menu.tscn                启动菜单（单人/联机/大厅/读档入口）
+│   │   └── flat_map.tscn                 主对局棋盘场景
 │   └── scripts/
-│       ├── flat_map.gd               现有，地图平移、缩放与点选
-│       ├── flat_map_hud.gd           现有，地图操作界面
-│       ├── network/                 拟建，连接、请求和状态同步
-│       └── ui/                      拟建，页面控制和棋盘状态展示
-├── server/                           Python 数据模型与拟建服务
-│   ├── pyproject.toml                拟建，Python 包与依赖配置
+│       ├── main_menu.gd                  主菜单、选国国旗卡片、联机大厅与存档开房
+│       ├── flat_map.gd                   棋盘渲染、平移缩放、点选交互、指令预检查与地图边界编辑器
+│       ├── flat_map_overlay.gd           地块填充/描边多片网格（LOD 与横向无缝循环）
+│       ├── flat_map_hud.gd               全阶段 HUD、战报、生产表、资源/预计收入与编辑工具栏
+│       ├── battle_board.gd               战斗面板 UI 与交互控制
+│       ├── battle_combat.gd              客户端战斗展示辅助逻辑
+│       ├── island_marker.gd              岛屿圆标几何生成
+│       ├── unit_symbols.gd               兵种符号绘制
+│       ├── save_manager.gd               本地手动/快速(F5)/自动存档管理
+│       ├── audio/
+│       │   └── sound_manager.gd          音效播放管理
+│       └── network/
+│           └── game_client.gd            WebSocketPeer 客户端、自动拉起本地服务端与协议封装
+├── server/                               Python 权威服务端与单元测试
 │   ├── warroom_server/
-│   │   ├── __main__.py               服务入口，配置监听地址与端口
-│   │   ├── transport.py              WebSocket 会话、消息转换与发送
-│   │   ├── rooms.py                  房间、座位、房主权限和开局
-│   │   ├── scenarios.py              现有，读取剧本并创建初始对局
+│   │   ├── __init__.py                   服务端包版本（__version__，与 VERSION 同步）
+│   │   ├── __main__.py                   CLI 入口（--host / --port / --data-dir / --version）
+│   │   ├── transport.py                  WebSocket 服务、房间/大厅管理、消息分发与权限校验
+│   │   ├── scenarios.py                  剧本加载、数据校验与初始 MatchState 构建
 │   │   └── game/
-│   │       ├── models.py             现有，国家、部队和地块数据模型
-│   │       ├── phases.py             现有，阶段顺序、官员职责和推进校验
-│   │       ├── state.py              对局状态、轮次和阶段
-│   │       ├── engine.py             请求校验、阶段推进和状态更新
-│   │       └── settlement.py         事件触发、效果执行和终局判定
-│   └── tests/                        配置、房间与对局规则测试
-├── scenarios/                        剧本数据
-│   └── schema.json                   拟建，配置格式与版本约束
-└── docs/                             拟建
-    └── protocol.md                   消息格式、错误码与状态字段
+│   │       ├── models.py                 Country / Unit / Tile / Resources 等不可变数据模型
+│   │       ├── phases.py                 8 阶段枚举（Phase）、官员职责与阶段推进校验
+│   │       ├── state.py                  MatchState 全量对局状态与快照导出
+│   │       ├── engine.py                 GameEngine 状态机协调器（单步提交并递增 version）
+│   │       ├── economy.py                阶段 1：经济结算、冲突产能与禁油规则
+│   │       ├── movement.py               阶段 3–4：移动、铁路、压制拆分/留守、舰载机与中立国激活
+│   │       ├── combat_session.py         阶段 5：交互式战斗会话、分批掷骰、命中分配、巡洋护航、战略轰炸与海上突袭
+│   │       ├── refit.py                  阶段 6：战后整补、空军返航着陆、滞空清除与舰载机归舰
+│   │       ├── morale.py                 阶段 7：士气压力结算、区域惩罚、弃资/逃兵与国家瓦解
+│   │       ├── production.py             阶段 8：兵种生产、油/钢/民消耗与港口海域部署
+│   │       └── save_load.py              对局存档序列化、反序列化与格式校验
+│   └── tests/                            服务端单元测试（unittest）
+│       ├── test_scenarios.py
+│       ├── test_economy.py
+│       ├── test_movement.py
+│       ├── test_combat_session.py
+│       ├── test_engine_and_server.py
+│       ├── test_save_load.py
+│       └── test_audit_fixes.py
+└── packaging/                            版本号管理与 Windows 一体化打包
+    ├── bump_version.ps1                  单一版本源同步与递增脚本（patch/minor/major/-Set）
+    ├── build_release.ps1                 单测 → PyInstaller → Godot 导出 → 版本化 Zip 归档
+    ├── server_entry.py                   PyInstaller 服务端打包入口
+    ├── warroom-server.spec               PyInstaller 打包配置（含内置 data 目录）
+    └── README_RELEASE.txt                发行包说明
 ```
 
-## 对局流程
+---
+
+## 对局流程与 8 阶段循环
 
 ```mermaid
 flowchart LR
-    A[创建房间] --> B[玩家入座] --> C[选择剧本] --> D[初始设置]
-    D --> E[操作阶段]
-    E -->|达到本轮结束条件| F[轮次结算]
-    F --> G{达到终局条件}
-    G -->|否，进入下一轮| E
-    G -->|是| H[公布结果]
+    S[选模式 / 建房 / 读档] --> L[认领国家与确认剧本] --> P1
+    subgraph Round[大轮循环]
+        P1[1. 经济 ECONOMY] --> P2[2. 战略规划 PLANNING]
+        P2 --> P3[3. 移动 MOVEMENT]
+        P3 --> P4[4. 舰载机 CARRIER_AIRCRAFT]
+        P4 --> P5[5. 战斗 COMBAT]
+        P5 --> P6[6. 整补部署 REFIT_DEPLOY]
+        P6 --> P7[7. 士气 MORALE]
+        P7 --> P8[8. 生产 PRODUCTION]
+    end
+    P8 -->|未达终局，下一轮| P1
+    P8 -->|达成终局条件| E[对局结束]
 ```
 
-房间记录玩家与座位的绑定以及选定的剧本。开局时，Python 校验座位、人数和剧本要求，固定本局使用的剧本版本，并创建独立的对局状态。
+每轮严格按 `Phase(IntEnum)` 顺序推进：
 
-初始设置可以直接采用剧本预设，也可以允许玩家在配置给定的范围内确认部署或选择。Python 校验初始设置，完成后进入第 1 轮。何时结束操作阶段由后续玩法规则决定。轮次结算完成后检查终局条件，剧本若配置了即时终局事件，则在该事件生效后检查。
+1. **经济（`ECONOMY`）**：根据当前控制地块结算油、钢、民用物资收入并累加库存；冲突地块或原属已瓦解国家的地块按 `conflict_production` 结算，受 `can_gain_oil` 限制的国家不获得石油。
+2. **战略规划（`PLANNING`）**：各国秘密提交行动指令（最多 9 条）与石油出价，决定本轮行动顺位（出价相同则随机抽签）；客户端提供实时指令预检查（红色提示、不阻断提交）。
+3. **移动（`MOVEMENT`）**：按行动顺位依次执行移动指令，支持陆军 1 格/己方及盟友铁路移动、出海 2 格/登陆 1 格、海军 2 格（含海峡控制判定）、空军 2 格（可飞越不可通行地块但不可停落）；支持途中/起点压制拆分与多兵种自选留守；入侵中立国自动激活守军。
+4. **舰载机（`CARRIER_AIRCRAFT`）**：含航母（`CV`）的舰队可在冲突标记放置前向所在或相邻合法地块派遣舰载战斗机（不可派遣至不可通行地块）。
+5. **战斗（`COMBAT`）**：逐冲突地块运行交互式战斗会话（`CombatSession`），支持空战/地面或海战、10 颗骰子分批交替掷骰、布阵姿态、彩色/黑白命中分配、巡洋舰护航、潜艇下潜、战后维修、战略轰炸与海上护航突袭，并按轮归档战报。
+6. **整补与部署（`REFIT_DEPLOY`）**：已行动空军在 2 格内寻找可着陆的友方/亲同盟地块或航母（可飞越不可通行地块但不可降落其上），无法着陆者清除；支持部队重组与拆分。
+7. **士气（`MORALE`）**：按伤亡与国土沦陷累计压力值，超过上限触发士气下滑、资源丢弃、逃兵或国家瓦解判定。
+8. **生产（`PRODUCTION`）**：消耗库存生产新部队，陆空军部署于可生产本土，海军自动部署至港口相邻海域并与同海域舰队合并。
 
-## 局域网与状态同步
+基础模式由调度官（`scheduler`）推进阶段；启用可选官员时按 `OfficerAssignments` 分配规划官、战斗官与经济官职责。
 
-- **房主启动服务。** 首版拟采用手动输入局域网 IP 和端口的加入方式。其他玩家连到房主的 Python 进程，连接后再选择房间和座位。
-- **通信采用 WebSocket + JSON。** Godot 使用 `WebSocketPeer` 收发消息，Python 根据连接识别玩家。页面提交请求，服务端检查权限、座位、阶段和规则，返回成功或具体失败原因。[Godot WebSocketPeer 文档](https://docs.godotengine.org/en/stable/classes/class_websocketpeer.html)
-- **以服务端状态为准。** 同一房间的请求按顺序处理。服务端状态带有递增的版本号，首版在状态变化后发送各玩家可见的快照。剧本涉及隐藏信息时，Python 在发送前按座位筛选。相机、缩放和本地选中状态由 Godot 自己管理。
-- **客户端用稳定 ID 显示棋盘。** Godot 将点击到的地图区域映射成区域 ID，Python 用同一套 ID 校验请求并更新棋盘。节点路径和屏幕坐标留在 Godot 内部。
+---
 
-## 剧本与初始设置
+## 通信、权威状态与存档
 
-开发阶段默认加载 [东线战场](warroom/data/eastern_front.json)。`load_setup()` 接收国家到玩家的绑定和官员分配，校验地块与部队引用，再生成初始国家、地块、部队和首轮经济状态。Godot 读取同一份剧本，将启用范围以外的区划标为灰色。部队编号在各国范围内唯一，代码使用 `(国家 ID, 部队 ID)` 查找。
+- **WebSocket + JSON 协议**：客户端通过 `WebSocketPeer`（`game_client.gd`）连接服务端 `transport.py`。所有对局操作发往服务端校验，服务端执行成功后递增 `MatchState.version` 并广播最新快照。
+- **隐藏信息隔离**：战略规划阶段未公开的出价与指令在快照发送前按玩家/国家视角过滤。
+- **稳定 ID 映射**：地图点击与路径计算统一使用 `board_tiles.json` 中的稳定地块 ID（如 `R1`、`A-4`、`IMP_HT`），部队使用 `(country_id, unit_id)` 唯一键索引。
+- **存档系统（`save_load.py` + `save_manager.gd`）**：
+  - 服务端支持完整 `MatchState` 的导出与反序列化校验（含 `format_version` 与 `match_id`）。
+  - 客户端支持手动存档、`F5` 快速存档、每大轮自动存档（保留最近 3 份）、重命名与删除；单人模式可直接从主菜单读档入局，多人模式支持房主从存档创建房间并在大厅重新认领国家。
 
-[导入原稿](先导入一部分.md)中的公共产能和胜利点存入 [common.json](warroom/data/common.json)。由于原稿在 G6、R2 写有驻军，开发剧本将两处分别列为德国和苏联的开局地块。舰队所在的 A-4、A-5 作为无归属海域启用。初始库存和压力上限暂填 0，冲突产能与胜负条件待补。先以这个剧本跑通开发流程，再导入其他剧本。
+---
 
-剧本先采用带版本号的 JSON。每个剧本可定义人数、座位与阵营映射、地图 ID、区域初始归属、棋子与资源、玩家可选的初始设置、轮次事件和终局条件。Python 加载时校验字段类型，并检查阵营、区域和事件引用是否有效。房间里的玩家选择属于本局状态，剧本文件可以继续复用于其他对局。
+## 共用数据与地图编辑器
 
-配置通过受支持的条件和效果类型表达规则。例如，剧本可配置某轮结算时给指定阵营增加资源，其触发条件和数值写在 JSON 中，资源变更由 Python 处理。需要一种全新的效果时，在 Python 中添加对应处理器，剧本再按名称引用。
+- **共用数据目录**：`warroom/data/` 同时服务于 Godot 客户端和 Python 服务端（打包时由 `warroom-server.spec` 打入服务端 `_internal/warroom/data/`）。
+- **四套完整剧本**：东线战场（`eastern_front.json`）、欧洲战场（`war_in_europe.json`）、太平洋战场（`war_in_the_pacific.json`）与全球战争（`global_war.json`）。
+- **内置边界编辑器**：单人模式下可通过右上角「编辑」开启，支持选中地块青色高亮与相邻地块琥珀色区分高亮、顶点拖拽/联动邻点/自动吸附/边中点加点/框选删点、`Ctrl+Z` 撤销，以及导出带时间戳的 `board_tiles.edited_*.json` 副本。
 
-## 对局数据对象
+---
 
-### 国家
+## 版本管理与 Windows 打包
 
-| 字段 | 含义 |
-|---|---|
-| `player_id` | 操控该国家的玩家 ID。 |
-| `status` | 国家的当前状态，对应棋盘顶部的六档状态。 |
-| `income` | 收入，包含 `oil`（油）、`iron`（钢）和 `osr`（民用物资）。 |
-| `unit_ids` | 国家拥有的部队 ID 列表。 |
-| `tile_ids` | 国家拥有的地块 ID 列表，使用棋盘地块编号。 |
-| `pressure_limit` | 压力值上限，使用整数。 |
-
-### 部队
-
-| 字段 | 含义 |
-|---|---|
-| `id` | 两位数字组成的字符串，例如 `"01"`。 |
-| `tile_id` | 部队所在的棋盘地块 ID。 |
-| `unit_type` | 军种，取值为陆军 `army`、海军 `navy`、空军 `air_force`。 |
-| `strength` | 兵种代码到数量的映射，数量为非负整数。 |
-| `used` | 是否已被使用，布尔值。 |
-
-陆军只允许步兵 `inf`、炮兵 `art` 和坦克 `arm`。空军只允许战斗机 `ftr` 和轰炸机 `bmr`。海军只允许战列舰 `BB`、航空母舰 `CV`、巡洋舰 `CR` 和潜艇 `SS`。
-
-### 地块
-
-| 字段 | 含义 |
-|---|---|
-| `id` | 棋盘地块 ID。 |
-| `neighbor_ids` | 相邻地块 ID 列表。 |
-| `victory_points` | 地块的胜利分数。 |
-| `base_production` | 基础产能，包含 `oil`、`iron` 和 `osr`。 |
-| `can_produce_units` | 是否可以生产兵种，布尔值。 |
-| `in_conflict` | 是否处于冲突状态，布尔值。 |
-
-## 轮次阶段与官员
-
-完成初始设置后，从第 1 轮的经济阶段开始。每轮依次经过经济、战略规划、移动、战斗、整补与部署、士气、生产。进入下一轮由对局控制器在确认对局继续后调用。
-
-基础模式由一名调度官推进所有阶段。启用可选官员时，规划官负责战略规划和移动，战斗官负责战斗及整补部署，经济官负责经济、士气和生产。电子版允许调度官或当前阶段负责人确认推进。
-
-推进请求须携带当前轮次和阶段。服务端以当前状态校验请求，再接受返回的新状态。各阶段的完成条件和实际效果由对应规则实现。
-
-经济阶段由 `settle_economy()` 处理。以国家的 `tile_ids` 判定当前控制，冲突地块或原属已瓦解国家的地块使用配置中的 `conflict_production`。国家的 `income` 记录本轮收入，收入累加到 `stockpile`。剧本可用 `can_gain_oil` 禁止国家获得石油。结算结果包含新的国家数据和战略规划阶段，对局服务应一起提交两项结果。
-
-## 自动结算
-
-1. Python 检测到本轮结束，将对局切换到结算阶段，并按剧本加载适用的事件。
-2. Python 按配置的优先级与声明顺序执行事件，生成状态变化和可展示的结算记录。涉及随机结果时，由服务端使用本局保存的随机状态。
-3. Python 对结算后的状态做终局判定，然后一次提交本轮结果、阶段和已结算轮次，再发送状态与结算记录。已结算轮次用于防止重复请求再次发放效果。
-
-Godot 用结算记录展示动画和提示。玩家关闭提示或跳过动画时，服务端的结算结果照常生效。
+- **单一版本源**：根目录 [VERSION](VERSION) 维护当前语义化版本号（`MAJOR.MINOR.PATCH`）。运行 `packaging/bump_version.ps1` 会自动同步到：
+  - `VERSION`
+  - `warroom/project.godot`（`config/version`，主菜单界面自动读取展示）
+  - `warroom/export_presets.cfg`（Windows `file_version` / `product_version`）
+  - `server/warroom_server/__init__.py`（`__version__`，服务端启动日志与 `--version` 输出）
+- **一体化构建流程（`packaging/build_release.ps1`）**：
+  1. 同步版本号（可选 `-Version X.Y.Z`）
+  2. 运行 `python -m unittest discover -s server/tests`
+  3. 使用 PyInstaller 构建独立 `warroom-server.exe`
+  4. 使用 Godot 无头导出 `Warroom.exe` 与 `Warroom.pck`
+  5. 组装 `dist/Warroom/`（含 `server/`、`README.txt`、`VERSION.txt`）并压缩为 `dist/Warroom-v<version>-Windows-x64.zip`
