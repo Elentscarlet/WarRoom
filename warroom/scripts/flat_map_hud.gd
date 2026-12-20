@@ -4,6 +4,7 @@ extends CanvasLayer
 ## view controls.
 
 const PANEL_BACKGROUND := Color("091725e8")
+const WINDOW_MODE := preload("res://scripts/window_mode.gd")
 const SAVE_MANAGER := preload("res://scripts/save_manager.gd")
 const PANEL_BORDER := Color("385465")
 const TITLE_COLOR := Color("e9d5a8")
@@ -232,6 +233,7 @@ func _ready() -> void:
 	add_child(screen)
 	screen.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_add_top_strip(screen)
+	_add_all_resources_panel(screen)
 
 	var margins := MarginContainer.new()
 	margins.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -244,15 +246,6 @@ func _ready() -> void:
 	var layout := VBoxContainer.new()
 	layout.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	margins.add_child(layout)
-
-	var top_left_row := HBoxContainer.new()
-	top_left_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	layout.add_child(top_left_row)
-	_add_all_resources_panel(top_left_row)
-	var top_left_spacer := Control.new()
-	top_left_spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	top_left_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	top_left_row.add_child(top_left_spacer)
 
 	var spacer := Control.new()
 	spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -1412,8 +1405,9 @@ func _on_conflict_tile_selected(tile_id: String) -> void:
 	_battle_board.open_battle(info["tile"], bool(info["is_sea"]), info["units"], str(_map.selected_country_id))
 
 
-func _add_all_resources_panel(parent: HBoxContainer) -> void:
+func _add_all_resources_panel(parent: VBoxContainer) -> void:
 	_all_resources_panel = PanelContainer.new()
+	_all_resources_panel.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	_all_resources_panel.name = "AllCountriesResourcesPanel"
 	_all_resources_panel.mouse_filter = Control.MOUSE_FILTER_STOP
 	_all_resources_panel.custom_minimum_size = Vector2(268.0, 0.0)
@@ -1586,6 +1580,14 @@ func _refresh_all_country_resources() -> void:
 		var name_lbl := _label(cname, 11, TITLE_COLOR if is_sel else TEXT_COLOR)
 		name_lbl.custom_minimum_size = Vector2(40.0, 0.0)
 		row.add_child(name_lbl)
+		if _map.country_player_names.has(cid):
+			var player_name := str(_map.country_player_names[cid])
+			var player_lbl := _label(player_name.replace("\n", " ").replace("\r", " "), 11, MUTED_COLOR)
+			player_lbl.custom_minimum_size.x = 76.0
+			player_lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+			player_lbl.mouse_filter = Control.MOUSE_FILTER_PASS
+			player_lbl.tooltip_text = player_name
+			row.add_child(player_lbl)
 
 		var stat_items: Array = [
 			[STOCKPILE_ICONS[0][2], oil_v, Color("ff8787")],
@@ -2105,6 +2107,13 @@ func _add_top_strip(parent: VBoxContainer) -> void:
 	game_popup.add_item("快速存档  (F5)", 1)
 	if _map != null and _map.is_multiplayer_match:
 		game_popup.add_item("选择或接管国家…", 3)
+	game_popup.add_check_item("全屏  (F11)", 4)
+	if Engine.is_embedded_in_editor() or get_window().is_embedded():
+		game_popup.set_item_disabled(game_popup.get_item_index(4), true)
+		game_popup.set_item_text(game_popup.get_item_index(4), "全屏（请在独立窗口运行）")
+	game_popup.about_to_popup.connect(func() -> void:
+		game_popup.set_item_checked(game_popup.get_item_index(4), WINDOW_MODE.is_fullscreen(get_window()))
+	)
 	game_popup.add_separator()
 	game_popup.add_item("返回主界面", 2)
 	game_popup.id_pressed.connect(func(id: int) -> void:
@@ -2117,6 +2126,8 @@ func _add_top_strip(parent: VBoxContainer) -> void:
 				_show_return_menu_confirm()
 			3:
 				_show_rejoin_picker()
+			4:
+				WINDOW_MODE.toggle(get_window())
 	)
 	_refresh_save_menu_state()
 
@@ -2535,29 +2546,70 @@ func _make_battle_report_card(rep: Dictionary) -> PanelContainer:
 	return card
 
 
-func _round_casualty_label(round_number: int, reports: Array) -> Label:
+func _round_casualty_label(round_number: int, reports: Array) -> Control:
 	var axis := 0
 	var allies := 0
 	var totals: Dictionary = _map.casualty_totals.get(str(round_number), {})
 	if not totals.is_empty():
 		axis = int(totals["axis"])
 		allies = int(totals["allies"])
-	# Older saves only have the individual reports.
-	for report in (reports if totals.is_empty() else []):
-		var losses: Variant = report.get("casualties")
-		if not losses is Dictionary:
-			continue
-		for cid in losses:
-			if not losses[cid] is Dictionary:
+
+	# Per-country, per-troop breakdown. The current round uses the live round
+	# tally (includes losses outside battles); archived rounds fall back to reports.
+	var by_country: Dictionary = {}
+	if round_number == maxi(1, int(_map.current_round)) and not _map.round_casualties.is_empty():
+		for cid in _map.round_casualties:
+			if _map.round_casualties[cid] is Dictionary:
+				by_country[str(cid)] = (_map.round_casualties[cid] as Dictionary).duplicate()
+	else:
+		for report in reports:
+			var rl: Variant = report.get("casualties")
+			if not rl is Dictionary:
 				continue
-			for amount in losses[cid].values():
-				if cid in ["GER", "ITA", "JPN"]:
-					axis += int(amount)
-				elif cid in ["SOV", "USA", "UK", "CHN"]:
-					allies += int(amount)
+			for cid in rl:
+				if not rl[cid] is Dictionary:
+					continue
+				var acc: Dictionary = by_country.get(str(cid), {})
+				for tr in rl[cid]:
+					acc[tr] = int(acc.get(tr, 0)) + int(rl[cid][tr])
+				by_country[str(cid)] = acc
+
+	# Older saves only have the individual reports.
+	if totals.is_empty():
+		for cid in by_country:
+			var sub := 0
+			for amount in (by_country[cid] as Dictionary).values():
+				sub += int(amount)
+			if cid in ["GER", "ITA", "JPN"]:
+				axis += sub
+			elif cid in ["SOV", "USA", "UK", "CHN"]:
+				allies += sub
+
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 3)
 	var summary := _label("本轮总伤亡    轴心国 %d    同盟国 %d" % [axis, allies], 14, TITLE_COLOR)
 	summary.tooltip_text = "按本轮损失单位数汇总，旧档缺少统计时按战报计算"
-	return summary
+	box.add_child(summary)
+
+	for side in [["轴心国", ["GER", "ITA", "JPN"], Color("ff8787")], ["同盟国", ["SOV", "USA", "UK", "CHN"], Color("74c0fc")]]:
+		var side_total := 0
+		var lines: Array[String] = []
+		for cid in side[1]:
+			var c_map: Dictionary = by_country.get(cid, {})
+			var detail := _format_report_troop_map(c_map)
+			if detail.is_empty():
+				continue
+			var c_sum := 0
+			for amount in c_map.values():
+				c_sum += int(amount)
+			side_total += c_sum
+			lines.append("%s %d：%s" % [str(UNIT_SYMBOLS.COUNTRY_NAMES.get(cid, cid)), c_sum, detail])
+		if lines.is_empty():
+			continue
+		var side_lbl := _label("%s %d  ｜  %s" % [side[0], side_total, "   ".join(lines)], 12, side[2])
+		side_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		box.add_child(side_lbl)
+	return box
 
 
 func _refresh_battle_reports() -> void:
@@ -3278,6 +3330,10 @@ func _quick_save() -> void:
 	var sc_id: String = str(_map.get_selected_scenario_id()) if _map != null and _map.has_method("get_selected_scenario_id") else ""
 	var sc_zh: String = str(SAVE_MANAGER.SCENARIO_LABELS.get(sc_id, sc_id))
 	_request_save("quick", "快速存档 · %s" % sc_zh)
+
+
+func _input(event: InputEvent) -> void:
+	WINDOW_MODE.handle_input(get_window(), event)
 
 
 func _unhandled_key_input(event: InputEvent) -> void:

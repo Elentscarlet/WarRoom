@@ -6,3 +6,6 @@ dist/
 __pycache__/
 *.py[cod]
 *.spec.bak
+
+# PowerShell module discovery cache
+/Microsoft/Windows/PowerShell/ModuleAnalysisCache

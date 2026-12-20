@@ -127,12 +127,14 @@ class GameplayRecoveryTests(unittest.TestCase):
         host, guest, replacement = map(connect, ("host", "guest", "new"))
         room = host.handle_message({"type": "create_room", "scenario_id": "global_war"})["lobby"]
         join = {"type": "join_room", "room_id": room["room_id"]}
-        token = guest.handle_message(join)["lobby"]["reconnect_token"]
+        token = guest.handle_message({**join, "player_name": "小林"})["lobby"]["reconnect_token"]
         select = {"type": "select_room_country", "country_id": "SOV"}
         guest.handle_message(select)
         host.handle_message({**select, "country_id": "GER"})
         host.handle_message({"type": "start_room_match"})
-        snap = replacement.handle_message(join)["state"]
+        snap = replacement.handle_message({**join, "player_name": "小王"})["state"]
+        self.assertEqual(snap["countries"]["SOV"]["player_name"], "小林")
+        self.assertEqual(snap["countries"]["USA"]["player_name"], "")
         self.assertNotIn("SOV", snap["available_countries"])
         with self.assertRaises(PermissionError):
             replacement.handle_message(select)
@@ -143,6 +145,7 @@ class GameplayRecoveryTests(unittest.TestCase):
         back = connect("back")
         snap = back.handle_message({**join, "player_id": "guest", "reconnect_token": token})["state"]
         self.assertEqual(snap["countries"]["SOV"]["player_id"], "new")
+        self.assertEqual(snap["countries"]["SOV"]["player_name"], "小王")
         self.assertEqual(snap["countries"]["USA"]["player_id"], "new")
         self.assertNotIn("GER", snap["available_countries"])
         with self.assertRaises(PermissionError):

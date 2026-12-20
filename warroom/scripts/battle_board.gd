@@ -80,6 +80,90 @@ const STAGE_TITLES := {
 }
 
 
+class BattleDiceGem extends Control:
+	## Regular decagon wrapping a pentagon; the number sits inside the pentagon.
+	signal pressed
+	var fill := Color("888888")
+	var text := ""
+	var fg := Color.WHITE
+	var font_size := 18
+	var highlighted := false
+	var enabled := true
+	var clickable := false
+
+	func _ready() -> void:
+		if clickable and enabled:
+			mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+
+	func _gui_input(event: InputEvent) -> void:
+		if clickable and enabled and event is InputEventMouseButton:
+			var mb := event as InputEventMouseButton
+			if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
+				pressed.emit()
+				accept_event()
+
+	func _poly(c: Vector2, r: float, n: int) -> PackedVector2Array:
+		var pts := PackedVector2Array()
+		for i in range(n):
+			var a := -PI / 2.0 + TAU * float(i) / float(n)
+			pts.append(c + Vector2(cos(a), sin(a)) * r)
+		return pts
+
+	func _draw() -> void:
+		var s := minf(size.x, size.y)
+		var c := size * 0.5
+		var r := s * 0.5 - 2.0
+		var alpha := 1.0 if enabled else 0.5
+		var base := Color(fill, alpha)
+		var dec := _poly(c, r, 10)
+		draw_colored_polygon(dec, Color(fill.darkened(0.55), alpha))
+		var outline := dec.duplicate()
+		outline.append(dec[0])
+		var edge: Color = Color("ffd166") if highlighted else Color(fill.lightened(0.35), alpha)
+		draw_polyline(outline, edge, 3.0 if highlighted else 1.5, true)
+		draw_colored_polygon(_poly(c, r * 0.88, 5), base)
+		var font := get_theme_default_font()
+		var ty := c.y + float(font_size) * 0.36 + r * 0.04
+		draw_string(font, Vector2(c.x - s * 0.5, ty), text, HORIZONTAL_ALIGNMENT_CENTER, s, font_size, Color(fg, alpha))
+
+class BattleStatIcon extends Control:
+	var kind := "air"
+	var tint := Color.WHITE
+
+	func _draw() -> void:
+		var s := minf(size.x, size.y)
+		var o := (size - Vector2(s, s)) * 0.5
+		var c := o + Vector2(s, s) * 0.5
+		var u := s / 26.0
+		match kind:
+			"air":
+				# Aircraft seen from above
+				draw_colored_polygon(PackedVector2Array([
+					c + Vector2(0, -12) * u, c + Vector2(2.2, -4) * u, c + Vector2(12, 3) * u,
+					c + Vector2(12, 6) * u, c + Vector2(2.2, 3) * u, c + Vector2(1.6, 9) * u,
+					c + Vector2(5, 11) * u, c + Vector2(5, 12.5) * u, c + Vector2(0, 11.5) * u,
+					c + Vector2(-5, 12.5) * u, c + Vector2(-5, 11) * u, c + Vector2(-1.6, 9) * u,
+					c + Vector2(-2.2, 3) * u, c + Vector2(-12, 6) * u, c + Vector2(-12, 3) * u,
+					c + Vector2(-2.2, -4) * u,
+				]), tint)
+			"bomb":
+				# Falling bomb: body, tail fins, fuse
+				draw_circle(c + Vector2(0, 3) * u, 7.5 * u, tint)
+				draw_colored_polygon(PackedVector2Array([
+					c + Vector2(-3, -4) * u, c + Vector2(3, -4) * u, c + Vector2(4, -9) * u, c + Vector2(-4, -9) * u,
+				]), tint)
+				draw_line(c + Vector2(0, -9) * u, c + Vector2(5, -12) * u, tint, 2.0 * u)
+				draw_circle(c + Vector2(6, -12) * u, 1.8 * u, Color("ffd166"))
+			_:
+				# Target crosshair (ground / sea)
+				draw_arc(c, 8.5 * u, 0.0, TAU, 32, tint, 2.0 * u)
+				draw_circle(c, 2.2 * u, tint)
+				draw_line(c + Vector2(0, -12) * u, c + Vector2(0, -5) * u, tint, 2.0 * u)
+				draw_line(c + Vector2(0, 5) * u, c + Vector2(0, 12) * u, tint, 2.0 * u)
+				draw_line(c + Vector2(-12, 0) * u, c + Vector2(-5, 0) * u, tint, 2.0 * u)
+				draw_line(c + Vector2(5, 0) * u, c + Vector2(12, 0) * u, tint, 2.0 * u)
+
+
 class BattleSlotControl extends Control:
 	var side := ""
 	var troop := ""
@@ -217,6 +301,9 @@ var _title_label: Label
 var _owner_label: Label
 var _power_label: Label
 var _total_power_label: RichTextLabel
+var _comp_axis_box: HBoxContainer
+var _comp_allies_box: HBoxContainer
+var _adv_label: RichTextLabel
 var _stage_label: Label
 var _hits_box: HBoxContainer
 var _dice_bar: VBoxContainer
@@ -338,22 +425,51 @@ func _ready() -> void:
 	cb_box.add_theme_constant_override("separation", 6)
 	combat_panel.add_child(cb_box)
 
+	_stage_label = Label.new()
+	_stage_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_stage_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_stage_label.add_theme_font_size_override("font_size", 20)
+	_stage_label.add_theme_color_override("font_color", TITLE_COLOR)
+	cb_box.add_child(_stage_label)
+
 	_total_power_label = RichTextLabel.new()
 	_total_power_label.bbcode_enabled = true
 	_total_power_label.fit_content = true
 	_total_power_label.scroll_active = false
-	_total_power_label.custom_minimum_size = Vector2(0.0, 40.0)
+	_total_power_label.custom_minimum_size = Vector2(0.0, 64.0)
 	_total_power_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	cb_box.add_child(_total_power_label)
+
+	# Power composition: troop icons per side, axis | allies
+	var comp_row := HBoxContainer.new()
+	comp_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	comp_row.add_theme_constant_override("separation", 18)
+	cb_box.add_child(comp_row)
+	_comp_axis_box = HBoxContainer.new()
+	_comp_axis_box.alignment = BoxContainer.ALIGNMENT_END
+	_comp_axis_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_comp_axis_box.add_theme_constant_override("separation", 10)
+	comp_row.add_child(_comp_axis_box)
+	var comp_vs := Label.new()
+	comp_vs.text = "|"
+	comp_vs.add_theme_color_override("font_color", Color("5d7384"))
+	comp_row.add_child(comp_vs)
+	_comp_allies_box = HBoxContainer.new()
+	_comp_allies_box.alignment = BoxContainer.ALIGNMENT_BEGIN
+	_comp_allies_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_comp_allies_box.add_theme_constant_override("separation", 10)
+	comp_row.add_child(_comp_allies_box)
+
+	_adv_label = RichTextLabel.new()
+	_adv_label.bbcode_enabled = true
+	_adv_label.fit_content = true
+	_adv_label.scroll_active = false
+	_adv_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	cb_box.add_child(_adv_label)
 
 	var cb_top := HBoxContainer.new()
 	cb_top.add_theme_constant_override("separation", 12)
 	cb_box.add_child(cb_top)
-
-	_stage_label = Label.new()
-	_stage_label.add_theme_font_size_override("font_size", 13)
-	_stage_label.add_theme_color_override("font_color", TITLE_COLOR)
-	cb_top.add_child(_stage_label)
 
 	_power_label = Label.new()
 	_power_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -749,6 +865,69 @@ func _tokens_by_side() -> Dictionary:
 	return out
 
 
+func _rebuild_composition(box: HBoxContainer, side: String, air: int, bomb: int, srf: int, port_bonus: int) -> void:
+	if box == null:
+		return
+	for ch in box.get_children():
+		box.remove_child(ch)
+		ch.queue_free()
+	var tint := Color("ff9f94") if side == "axis" else Color("8ec5ff")
+	var srf_name := "对海" if _current_is_sea else "对地"
+	var items := [
+		["air", "对空", air],
+		["bomb", "轰炸", bomb],
+		["surface", srf_name, srf],
+	]
+	for it in items:
+		var chip := HBoxContainer.new()
+		chip.add_theme_constant_override("separation", 5)
+		chip.tooltip_text = "%s战斗力：%d" % [str(it[1]), int(it[2])]
+		var icon := BattleStatIcon.new()
+		icon.kind = str(it[0])
+		icon.tint = tint if int(it[2]) > 0 else Color(tint, 0.35)
+		icon.custom_minimum_size = Vector2(26.0, 26.0)
+		chip.add_child(icon)
+		var lbl := Label.new()
+		var txt := "%s %d" % [str(it[1]), int(it[2])]
+		if str(it[0]) == "surface" and port_bonus > 0:
+			txt += "（含港口+%d）" % port_bonus
+		lbl.text = txt
+		lbl.add_theme_font_size_override("font_size", 15)
+		lbl.add_theme_color_override("font_color", tint if int(it[2]) > 0 else MUTED_COLOR)
+		chip.add_child(lbl)
+		box.add_child(chip)
+
+
+func _advantage_bbcode(adv: String, by_side: Dictionary, stage: String) -> String:
+	var kinds: Array = COMBAT.SEA_ADV_TROOPS if _current_is_sea else COMBAT.LAND_ADV_TROOPS
+	var kind_txt := "战列/航母/巡洋/潜艇" if _current_is_sea else "坦克/炮兵/步兵"
+	var ax_n := _adv_kind_count(by_side["axis"], kinds)
+	var al_n := _adv_kind_count(by_side["allies"], kinds)
+	var title := ""
+	var body := ""
+	if adv == "axis":
+		title = "[color=#ff7b6b][b]轴心优势[/b][/color]"
+		body = "轴心兵种种类更多（%s）：轴心 %d 种 > 同盟 %d 种。第三阶段同盟掷出的 [b]黑色/白色[/b] 骰视为落空。" % [kind_txt, ax_n, al_n]
+	elif adv == "allies":
+		title = "[color=#6bb8ff][b]同盟优势[/b][/color]"
+		body = "同盟兵种种类更多（%s）：同盟 %d 种 > 轴心 %d 种。第三阶段轴心掷出的 [b]黑色/白色[/b] 骰视为落空。" % [kind_txt, al_n, ax_n]
+	else:
+		title = "[color=#c9d4dc][b]兵种均势[/b][/color]"
+		body = "双方兵种种类相同（%s）：轴心 %d 种 / 同盟 %d 种，黑/白骰均有效。" % [kind_txt, ax_n, al_n]
+	return "[center][font_size=16]%s[/font_size]  [font_size=12][color=#9fb3c2]%s  （仅第三阶段陆战/海战生效）[/color][/font_size][/center]" % [title, body]
+
+
+func _adv_kind_count(tokens: Array, kinds: Array) -> int:
+	var seen := {}
+	for tok in tokens:
+		if int(tok.get("hp", 0)) <= 0 or bool(tok.get("escaped", false)):
+			continue
+		var tr := str(tok.get("troop", ""))
+		if kinds.has(tr):
+			seen[tr] = true
+	return seen.size()
+
+
 func _refresh_all() -> void:
 	_update_owner_hint()
 	var locked := _is_my_locked()
@@ -784,23 +963,22 @@ func _refresh_all() -> void:
 	var rem_d: Dictionary = st_dict.get("remaining_dice", {"axis": 0, "allies": 0})
 	if bool(st_dict.get("rolled", false)) and locked_tot is Dictionary:
 		var tot_d := locked_tot as Dictionary
-		_power_label.text = "本阶段锁定[轴心%d(剩%d) vs 同盟%d(剩%d)]  ·  %s" % [
+		_power_label.text = "本阶段锁定骰数  轴心 %d（剩 %d） / 同盟 %d（剩 %d）" % [
 			int(tot_d.get("axis", 0)), int(rem_d.get("axis", 0)),
-			int(tot_d.get("allies", 0)), int(rem_d.get("allies", 0)), adv_text
+			int(tot_d.get("allies", 0)), int(rem_d.get("allies", 0))
 		]
 	else:
-		_power_label.text = "轴心[空%d/轰%d/%s%d%s]  vs  同盟[空%d/轰%d/%s%d%s]  ·  %s" % [
-			ax_air, ax_bmb, srf_lbl, ax_srf, ax_p_txt, al_air, al_bmb, srf_lbl, al_srf, al_p_txt, adv_text
-		]
+		_power_label.text = ""
+
+	_rebuild_composition(_comp_axis_box, "axis", ax_air, ax_bmb, ax_srf, ax_port)
+	_rebuild_composition(_comp_allies_box, "allies", al_air, al_bmb, al_srf, al_port)
+	if _adv_label != null:
+		_adv_label.text = _advantage_bbcode(adv, by_side, stage)
 
 	if _total_power_label != null:
 		var ax_total := ax_air + ax_bmb + ax_srf
 		var al_total := al_air + al_bmb + al_srf
 		var head := "总战斗力"
-		if bool(st_dict.get("rolled", false)) and locked_tot is Dictionary:
-			ax_total = int((locked_tot as Dictionary).get("axis", 0))
-			al_total = int((locked_tot as Dictionary).get("allies", 0))
-			head = "本阶段战斗力"
 		_total_power_label.text = "[center][font_size=16][color=#9fb3c2]%s[/color][/font_size]   [font_size=30][color=#ff7b6b][b]轴心 %d[/b][/color]  [color=#8aa0ad]VS[/color]  [color=#6bb8ff][b]同盟 %d[/b][/color][/font_size][/center]" % [head, ax_total, al_total]
 
 	var my_side := "axis" if AXIS_COUNTRIES.has(_my_country_id) else "allies"
@@ -844,17 +1022,10 @@ func _refresh_all() -> void:
 				_roll_btn.disabled = false
 				_roll_btn.text = "整理战场并结算"
 		elif not bool(st_dict.get("rolled", false)):
+			# Dice are rolled automatically by the server when a stage starts.
 			_roll_btn.visible = true
-			_roll_btn.disabled = false
-			if multiplayer_mode and not solo_hotseat:
-				var rconfs: Array = st_dict.get("roll_confirmations", [])
-				var parts: Array = _participants_by_tile.get(_current_tile_id, [])
-				var total_sides := _count_distinct_sides(parts)
-				var done_sides := _count_distinct_sides(rconfs)
-				var my_side_done := _side_confirmed_in(rconfs, my_side)
-				_roll_btn.text = ("取消掷骰 (%d/%d)" if rconfs.has(_my_country_id) else ("盟友已确认掷骰 (%d/%d)" if my_side_done else "确认掷骰 (%d/%d)")) % [done_sides, maxi(1, total_sides)]
-			else:
-				_roll_btn.text = "掷骰计算"
+			_roll_btn.disabled = true
+			_roll_btn.text = "自动掷骰中…"
 		elif not any_pending:
 			_roll_btn.visible = true
 			_roll_btn.disabled = false
@@ -862,7 +1033,8 @@ func _refresh_all() -> void:
 			var rem_ax_d := int(rem_dice.get("axis", 0))
 			var rem_al_d := int(rem_dice.get("allies", 0))
 			if rem_ax_d > 0 or rem_al_d > 0:
-				_roll_btn.text = "下一批骰子 (剩%d/%d)" % [rem_ax_d, rem_al_d]
+				_roll_btn.disabled = true
+				_roll_btn.text = "自动掷下一批 (剩%d/%d)" % [rem_ax_d, rem_al_d]
 			else:
 				_roll_btn.text = "下一阶段"
 		else:
@@ -881,11 +1053,15 @@ func _refresh_all() -> void:
 	var active_color := str(st_dict.get("active_color", ""))
 	if stage in ["air", "bombing", "surface"] and bool(st_dict.get("rolled", false)):
 		var note := str(st_dict.get("note", ""))
-		var info_lbl := Label.new()
-		info_lbl.text = note if not note.is_empty() else "请选择待分配敌方命中颜色，再点击敌方对应兵种格子造成 1 点伤害："
-		info_lbl.add_theme_font_size_override("font_size", 11)
-		info_lbl.add_theme_color_override("font_color", MUTED_COLOR)
-		_hits_box.add_child(info_lbl)
+		var batch_row := _build_batch_done_row(st_dict) if stage != "bombing" else null
+		if batch_row != null:
+			_hits_box.add_child(batch_row)
+		else:
+			var info_lbl := Label.new()
+			info_lbl.text = note if not note.is_empty() else "请选择待分配敌方命中颜色，再点击敌方对应兵种格子造成 1 点伤害："
+			info_lbl.add_theme_font_size_override("font_size", 11)
+			info_lbl.add_theme_color_override("font_color", MUTED_COLOR)
+			_hits_box.add_child(info_lbl)
 
 		var my_escort_active := _has_active_escort_choice(st_dict, my_side, by_side)
 		var enemy_escort_active := _has_active_escort_choice(st_dict, enemy_side, by_side)
@@ -973,8 +1149,9 @@ func _refresh_all() -> void:
 				var opt_btn := Button.new()
 				var opt_cid: String = str(ch_opt["country_id"])
 				var opt_name: String = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(opt_cid, opt_cid))
-				opt_btn.text = "%s (%d/%d)" % [opt_name, int(ch_opt["hp"]), int(ch_opt["max_hp"])]
-				opt_btn.custom_minimum_size = Vector2(88.0, 24.0)
+				opt_btn.text = "%s  血量 %d/%d" % [opt_name, int(ch_opt["hp"]), int(ch_opt["max_hp"])]
+				opt_btn.tooltip_text = "该国可被命中的单位：当前血量 %d / 满血 %d" % [int(ch_opt["hp"]), int(ch_opt["max_hp"])]
+				opt_btn.custom_minimum_size = Vector2(120.0, 24.0)
 				opt_btn.add_theme_font_size_override("font_size", 11)
 				opt_btn.pressed.connect(func() -> void:
 					_pending_target_choices.clear()
@@ -1424,22 +1601,22 @@ func _render_hit_color_buttons(st_dict: Dictionary, hits_dict: Dictionary, activ
 			continue
 		var batch_cnt := mini(cnt, COMBAT.MAX_CASUALTY_BATCH - shown_batch)
 		shown_batch += batch_cnt
-		var btn := Button.new()
-		btn.text = "%s ×%d%s" % [str(COMBAT.COLOR_LABELS[c]), batch_cnt, " ✓" if active_color == c else ""]
-		btn.custom_minimum_size = Vector2(68.0, 24.0)
-		btn.add_theme_font_size_override("font_size", 11)
-		btn.disabled = (c != first_color)
-		if btn.disabled:
-			btn.tooltip_text = "请先按 黄→蓝→绿→红→黑→白 顺序分配 %s 骰" % str(COMBAT.COLOR_LABELS[first_color])
 		var hex_col: Color = COMBAT.COLOR_HEX[c]
-		btn.add_theme_color_override("font_color", hex_col if c != "black" else Color("dee2e6"))
-		btn.pressed.connect(func() -> void:
+		var lum := 0.299 * hex_col.r + 0.587 * hex_col.g + 0.114 * hex_col.b
+		var gem := _make_gem(str(batch_cnt), hex_col, Color("1b1e22") if lum > 0.55 else Color("ffffff"), 38.0, 17)
+		gem.clickable = true
+		gem.enabled = (c == first_color)
+		gem.highlighted = (c == first_color)
+		gem.tooltip_text = "%s骰 ×%d" % [str(COMBAT.COLOR_LABELS[c]), batch_cnt]
+		if not gem.enabled:
+			gem.tooltip_text += "（请先按 黄→蓝→绿→红→黑→白 顺序分配 %s 骰）" % str(COMBAT.COLOR_LABELS[first_color])
+		gem.pressed.connect(func() -> void:
 			if c != first_color:
 				return
 			st_dict["active_color"] = c
 			_refresh_all()
 		)
-		_hits_box.add_child(btn)
+		_hits_box.add_child(gem)
 
 
 func _first_hit_color(hits: Dictionary) -> String:
@@ -2052,6 +2229,56 @@ func _finalize_battle() -> void:
 	close_board()
 
 
+func _make_gem(text: String, fill: Color, fg: Color, diameter: float = 40.0, font_size: int = 18) -> BattleDiceGem:
+	var gem := BattleDiceGem.new()
+	gem.text = text
+	gem.fill = fill
+	gem.fg = fg
+	gem.font_size = font_size
+	gem.custom_minimum_size = Vector2(diameter, diameter)
+	return gem
+
+
+func _make_num_chip(text: String, bg: Color, fg: Color, font_size: int = 22) -> Control:
+	return _make_gem(text, bg, fg, 34.0, 16)
+
+func _dice_total(d: Variant) -> int:
+	var total := 0
+	if d is Dictionary:
+		for v in (d as Dictionary).values():
+			total += int(v)
+	return total
+
+
+func _build_batch_done_row(st_dict: Dictionary) -> Control:
+	var batches: Variant = st_dict.get("roll_batches", [])
+	var last: Dictionary = {}
+	if batches is Array and not (batches as Array).is_empty() and (batches as Array).back() is Dictionary:
+		last = (batches as Array).back()
+	elif st_dict.get("raw_rolls") is Dictionary and not (st_dict.get("raw_rolls") as Dictionary).is_empty():
+		last = st_dict.get("raw_rolls")
+	else:
+		return null
+	var b_idx := maxi(1, int(st_dict.get("batch_index", last.get("batch", 1))))
+	var pending: Dictionary = st_dict.get("pending_hits", {"axis": {}, "allies": {}})
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	var title := Label.new()
+	title.text = "第%d批掷骰完成" % b_idx
+	title.add_theme_font_size_override("font_size", 14)
+	title.add_theme_color_override("font_color", Color("ffd166"))
+	row.add_child(title)
+	var pend_lbl := Label.new()
+	pend_lbl.text = "待分配"
+	pend_lbl.add_theme_font_size_override("font_size", 14)
+	pend_lbl.add_theme_color_override("font_color", MUTED_COLOR)
+	row.add_child(pend_lbl)
+	var total_pending := _total_hits(pending.get("axis", {})) + _total_hits(pending.get("allies", {}))
+	if total_pending <= 0:
+		row.add_child(_make_num_chip("0", Color("39434b"), MUTED_COLOR, 16))
+	return row
+
+
 func _refresh_dice_bar(st_dict: Dictionary) -> void:
 	if _dice_bar == null:
 		return
@@ -2080,7 +2307,30 @@ func _refresh_dice_bar(st_dict: Dictionary) -> void:
 		var b_entry: Dictionary = batch_list[b_idx_i] if batch_list[b_idx_i] is Dictionary else {}
 		var row := HBoxContainer.new()
 		row.add_theme_constant_override("separation", 6)
-		_dice_bar.add_child(row)
+		var is_latest := b_idx_i == batch_list.size() - 1
+		if is_latest:
+			# Highlight the current round of dice
+			var hl := PanelContainer.new()
+			var hl_style := StyleBoxFlat.new()
+			hl_style.bg_color = Color(0.36, 0.26, 0.06, 0.55)
+			hl_style.border_color = Color("ffd166")
+			hl_style.set_border_width_all(2)
+			hl_style.set_corner_radius_all(6)
+			hl_style.content_margin_left = 8
+			hl_style.content_margin_right = 8
+			hl_style.content_margin_top = 4
+			hl_style.content_margin_bottom = 4
+			hl.add_theme_stylebox_override("panel", hl_style)
+			hl.add_child(row)
+			_dice_bar.add_child(hl)
+			var now_lbl := Label.new()
+			now_lbl.text = "▶ 本轮掷骰"
+			now_lbl.add_theme_font_size_override("font_size", 13)
+			now_lbl.add_theme_color_override("font_color", Color("ffd166"))
+			row.add_child(now_lbl)
+		else:
+			row.modulate = Color(1.0, 1.0, 1.0, 0.5)
+			_dice_bar.add_child(row)
 		if show_batch_tag:
 			var tag_panel := PanelContainer.new()
 			var t_style := StyleBoxFlat.new()
@@ -2113,23 +2363,10 @@ func _refresh_dice_bar(st_dict: Dictionary) -> void:
 				if cnt <= 0:
 					continue
 				any_dice = true
-				var badge := PanelContainer.new()
-				var b_style := StyleBoxFlat.new()
 				var col: Color = COMBAT.COLOR_HEX[c]
-				b_style.bg_color = Color(col.r * 0.25, col.g * 0.25, col.b * 0.25, 0.95)
-				b_style.border_color = col if c != "black" else Color("adb5bd")
-				b_style.set_border_width_all(1)
-				b_style.set_corner_radius_all(4)
-				b_style.content_margin_left = 6
-				b_style.content_margin_right = 6
-				b_style.content_margin_top = 1
-				b_style.content_margin_bottom = 1
-				badge.add_theme_stylebox_override("panel", b_style)
-				var bl := Label.new()
-				bl.text = "%s%d" % [str(COMBAT.COLOR_LABELS[c]), cnt]
-				bl.add_theme_font_size_override("font_size", 11)
-				bl.add_theme_color_override("font_color", col if c != "black" else Color("dee2e6"))
-				badge.add_child(bl)
+				var lum := 0.299 * col.r + 0.587 * col.g + 0.114 * col.b
+				var badge := _make_gem(str(cnt), col, Color("1b1e22") if lum > 0.55 else Color("ffffff"), 46.0, 22)
+				badge.tooltip_text = "%s骰 ×%d" % [str(COMBAT.COLOR_LABELS[c]), cnt]
 				row.add_child(badge)
 			if not any_dice:
 				var none_lbl := Label.new()

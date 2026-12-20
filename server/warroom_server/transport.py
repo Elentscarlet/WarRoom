@@ -66,7 +66,12 @@ class Room:
     def snapshot(self, pid: str) -> dict:
         assert self.engine is not None
         view = self.engine.state.to_snapshot(viewer_player_id=pid)
+        return self.with_room_info(view, pid)
+
+    def with_room_info(self, view: dict, pid: str) -> dict:
         view["available_countries"] = self.available_countries(pid)
+        for country in view["countries"].values():
+            country["player_name"] = self.players.get(country["player_id"], "")
         return view
 
     def issue_reconnect_token(self, player_id: str) -> str:
@@ -550,7 +555,7 @@ class ClientSession:
                 if pid != self.player_id:
                     restored.to_snapshot(viewer_player_id=pid)
             snapshot = restored.to_snapshot(viewer_player_id=self.player_id)
-            snapshot["available_countries"] = self.room.available_countries(self.player_id)
+            self.room.with_room_info(snapshot, self.player_id)
             self.room.engine = engine
             return {"type": "state_snapshot", "state": snapshot,
                     "is_room_host": True, "my_player_id": self.player_id}
@@ -984,6 +989,7 @@ class ClientSession:
                 for p in list(sess.get("participants", [])):
                     if p != cid and p not in sess.get("confirmed_countries", []):
                         eng.combat_confirm(p, tid, True)
+        eng.combat_auto_roll(tid)
         return self._snapshot_reply()
 
     def _handle_combat_roll_or_advance(self, payload: dict) -> dict:
@@ -1004,8 +1010,10 @@ class ClientSession:
                             break
                         if p not in sess_cur.get("roll_confirmations", []):
                             eng.combat_roll_or_advance(tid, country_id=p)
+                eng.combat_auto_roll(tid)
                 return self._snapshot_reply()
         eng.combat_roll_or_advance(tid, country_id=cid)
+        eng.combat_auto_roll(tid)
         return self._snapshot_reply()
 
     def _handle_combat_assign_hit(self, payload: dict) -> dict:
@@ -1022,6 +1030,7 @@ class ClientSession:
             raise ValueError("Invalid unit_id.")
         eng = self._require_country_owner(actor_cid)
         eng.combat_assign_hit(cid, tid, color, troop, stance, actor_country_id=actor_cid, unit_id=unit_id)
+        eng.combat_auto_roll(tid)
         return self._snapshot_reply()
 
     def _handle_combat_decline_escort(self, payload: dict) -> dict:
@@ -1031,6 +1040,7 @@ class ClientSession:
             raise ValueError("Invalid combat_decline_escort payload.")
         eng = self._require_country_owner(cid)
         eng.combat_decline_escort(cid, tid)
+        eng.combat_auto_roll(tid)
         return self._snapshot_reply()
 
     def _handle_combat_assign_bombing_black(self, payload: dict) -> dict:
@@ -1042,6 +1052,7 @@ class ClientSession:
             raise ValueError("Invalid combat_assign_bombing_black payload.")
         eng = self._require_country_owner(cid)
         eng.combat_assign_bombing_black(cid, tid, target_kind, target_key)
+        eng.combat_auto_roll(tid)
         return self._snapshot_reply()
 
     def _handle_combat_repair_unit(self, payload: dict) -> dict:

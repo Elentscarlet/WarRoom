@@ -1,6 +1,7 @@
 extends Control
 
 const BOARD_SCENE := "res://scenes/flat_map.tscn"
+const WINDOW_MODE := preload("res://scripts/window_mode.gd")
 const GAME_CLIENT := preload("res://scripts/network/game_client.gd")
 const SAVE_MANAGER := preload("res://scripts/save_manager.gd")
 const TERRAIN := preload("res://assets/world_terrain.jpg")
@@ -65,6 +66,7 @@ var _lobby_title: Label
 var _lobby_players_label: Label
 var _lobby_scenarios_box: HBoxContainer
 var _lobby_countries_grid: GridContainer
+var _lobby_scroll: ScrollContainer
 var _lobby_start_button: Button
 var _lobby_status: Label
 var _latest_lobby: Dictionary = {}
@@ -109,6 +111,17 @@ func _ready() -> void:
 	var version_lbl := _heading("v%s" % version_text, 11, Color("5f7886"))
 	version_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	body.add_child(version_lbl)
+	var fit_lobby := func() -> void:
+		if not _lobby_page.visible:
+			return
+		# Reserve the header, status, action buttons and panel margins before sizing the grid.
+		var fixed_height := panel.get_combined_minimum_size().y - _lobby_scroll.get_combined_minimum_size().y
+		var available := maxf(0.0, size.y - fixed_height - 32.0)
+		_lobby_scroll.custom_minimum_size.y = minf(available, _lobby_countries_grid.get_combined_minimum_size().y)
+	resized.connect(fit_lobby)
+	panel.minimum_size_changed.connect(fit_lobby)
+	_lobby_countries_grid.minimum_size_changed.connect(fit_lobby)
+	_lobby_page.visibility_changed.connect(fit_lobby)
 	_show_modes()
 	panel.modulate.a = 0.0
 	create_tween().tween_property(panel, "modulate:a", 1.0, 0.45).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
@@ -157,6 +170,10 @@ func _add_backdrop() -> void:
 	drift.tween_method(apply_drift, 0.0, TAU, 70.0)
 
 
+func _input(event: InputEvent) -> void:
+	WINDOW_MODE.handle_input(get_window(), event)
+
+
 func _add_mode_page(parent: VBoxContainer) -> void:
 	_mode_page = VBoxContainer.new()
 	_mode_page.add_theme_constant_override("separation", 12)
@@ -177,6 +194,22 @@ func _add_mode_page(parent: VBoxContainer) -> void:
 	multiplayer.custom_minimum_size.y = 68.0
 	multiplayer.pressed.connect(_show_multi_connect)
 	_mode_page.add_child(multiplayer)
+
+	var fullscreen := _button("", &"ToggleFullscreen")
+	var window := get_window()
+	var refresh := _refresh_fullscreen_button.bind(fullscreen)
+	fullscreen.pressed.connect(func() -> void: WINDOW_MODE.toggle(window))
+	window.size_changed.connect(refresh)
+	_mode_page.add_child(fullscreen)
+	refresh.call()
+
+
+func _refresh_fullscreen_button(button: Button) -> void:
+	if Engine.is_embedded_in_editor() or get_window().is_embedded():
+		button.disabled = true
+		button.text = "全屏（请在独立窗口运行）"
+		return
+	button.text = "退出全屏  (F11)" if WINDOW_MODE.is_fullscreen(get_window()) else "进入全屏  (F11)"
 
 
 func _add_scenario_page(parent: VBoxContainer) -> void:
@@ -328,10 +361,13 @@ func _add_lobby_page(parent: VBoxContainer) -> void:
 	parent.add_child(_lobby_page)
 
 	_lobby_title = _heading("联机房间", 22, ACCENT)
+	_lobby_title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_lobby_page.add_child(_lobby_title)
 
 	_lobby_players_label = _heading("", 13, TEXT_COLOR)
 	_lobby_players_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_lobby_players_label.max_lines_visible = 2
+	_lobby_players_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_lobby_page.add_child(_lobby_players_label)
 
 	_lobby_scenarios_box = HBoxContainer.new()
@@ -350,13 +386,18 @@ func _add_lobby_page(parent: VBoxContainer) -> void:
 		)
 		_lobby_scenarios_box.add_child(sc_btn)
 
+	_lobby_scroll = ScrollContainer.new()
+	_lobby_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_lobby_scroll.follow_focus = true
+	_lobby_page.add_child(_lobby_scroll)
 	_lobby_countries_grid = GridContainer.new()
-	_lobby_countries_grid.columns = 2
+	_lobby_countries_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_lobby_countries_grid.add_theme_constant_override("h_separation", 8)
 	_lobby_countries_grid.add_theme_constant_override("v_separation", 8)
-	_lobby_page.add_child(_lobby_countries_grid)
+	_lobby_scroll.add_child(_lobby_countries_grid)
 
 	_lobby_status = _heading("点击国家认领控制权（可一人控多国）", 13, ACCENT)
+	_lobby_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_lobby_page.add_child(_lobby_status)
 
 	var lobby_actions := HBoxContainer.new()
@@ -535,6 +576,9 @@ func _refresh_lobby_ui() -> void:
 			pname += "(房主)"
 		p_names.append(pname)
 	_lobby_players_label.text = "在线玩家: %s" % "、".join(p_names)
+	_lobby_players_label.tooltip_text = _lobby_players_label.text
+	_lobby_title.tooltip_text = _lobby_title.text
+	_lobby_countries_grid.columns = 3 if assigns.size() > 4 else 2
 
 	_lobby_scenarios_box.visible = not from_save
 	var sc_keys := ["eastern_front", "war_in_europe", "war_in_the_pacific", "global_war"]

@@ -283,10 +283,12 @@ var _overlay := OVERLAY_LAYER.new()
 var _railways := Node2D.new()
 var _annotations := Node2D.new()
 var _screen_labels := Node2D.new()
+var _conflict_glows := Node2D.new()
 var _stat_number_font := FontVariation.new()
 var _unit_display_mode := "auto"
 var _units_by_tile: Dictionary = {}
 var _country_stockpiles: Dictionary = {}
+var country_player_names: Dictionary = {}
 var _country_incomes: Dictionary = {}
 var _country_morale: Dictionary = {}
 var _game_client := GAME_CLIENT.new()
@@ -382,6 +384,10 @@ func _ready() -> void:
 	var label_layer := CanvasLayer.new()
 	label_layer.layer = 1
 	add_child(label_layer)
+	var glow_material := ShaderMaterial.new()
+	glow_material.shader = preload("res://shaders/conflict_glow.gdshader")
+	_conflict_glows.material = glow_material
+	label_layer.add_child(_conflict_glows)
 	label_layer.add_child(_screen_labels)
 	_screen_labels.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	_stat_number_font.base_font = ThemeDB.fallback_font
@@ -960,9 +966,13 @@ func _on_match_state_received(state: Dictionary) -> void:
 			"CHN": "China",
 		}
 		var owner_by_tile := {}
+		country_player_names.clear()
 		for country_id in countries:
 			var entry: Variant = countries[country_id]
 			if entry is Dictionary:
+				if entry.has("player_name"):
+					var player_name := str(entry["player_name"]).strip_edges()
+					country_player_names[country_id] = player_name if not player_name.is_empty() else "AI"
 				if entry.get("stockpile") is Dictionary:
 					_country_stockpiles[country_id] = entry["stockpile"]
 				var exp_inc: Variant = entry.get("expected_income", entry.get("income", null))
@@ -2641,6 +2651,8 @@ func _refresh_tile_style(id: String) -> void:
 
 
 func _draw_screen_labels() -> void:
+	# Keep the halo geometry in sync with labels. The shader animates it without redrawing the map.
+	RenderingServer.canvas_item_clear(_conflict_glows.get_canvas_item())
 	_drawn_unit_cards.clear()
 	_drawn_compact_badges.clear()
 	_drawn_conflict_tokens.clear()
@@ -3094,9 +3106,10 @@ func _draw_tile_label(tile: Dictionary, center: Vector2) -> void:
 		var is_flipped := bool(tile.get("conflict_flipped", false))
 		var is_confirmed := bool(_confirmed_conflict_tiles.get(tid_str, false))
 		if not is_flipped and not is_confirmed:
-			var glow_center := conflict_rect.get_center()
-			_screen_labels.draw_circle(glow_center, conflict_size * 0.62, Color(1.0, 0.84, 0.24, 0.34))
-			_screen_labels.draw_arc(glow_center, conflict_size * 0.62, 0.0, TAU, 24, Color("ffd43b"), 2.4, true)
+			RenderingServer.canvas_item_add_texture_rect(
+				_conflict_glows.get_canvas_item(), conflict_rect.grow(conflict_size * 0.5),
+				CONFLICT_FRONT_ICON.get_rid()
+			)
 		_screen_labels.draw_texture_rect(CONFLICT_BACK_ICON if is_flipped else CONFLICT_FRONT_ICON, conflict_rect, false)
 		if not is_flipped:
 			_drawn_conflict_tokens.append({"tile_id": tid_str, "rect": conflict_rect})

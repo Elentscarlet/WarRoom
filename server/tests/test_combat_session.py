@@ -525,13 +525,12 @@ class CombatSessionP0Tests(unittest.TestCase):
             },
         )
         client.handle_message({"type": "combat_open_session", "tile_id": "R1"})
-        client.handle_message({"type": "combat_confirm", "country_id": "GER", "tile_id": "R1", "confirmed": True})
         with patch.object(cs, "roll_d12_batch", side_effect=[{"yellow": 1, "blue": 1}, {"yellow": 1}]):
-            # Batch 1: GER rolls 1 yellow + 1 blue -> SOV inf 1/2, UK art 1/2
-            client.handle_message({"type": "combat_roll_or_advance", "tile_id": "R1", "country_id": "GER"})
-            # Batch 2: Allies roll 1 yellow -> GER inf 1/2
-            client.handle_message({"type": "combat_roll_or_advance", "tile_id": "R1", "country_id": "GER"})
-            # Advance to done
+            # Confirming auto-rolls batch 1 (GER: 1 yellow + 1 blue -> SOV inf 1/2, UK art 1/2)
+            # and batch 2 (Allies: 1 yellow -> GER inf 1/2) without any manual roll click.
+            client.handle_message({"type": "combat_confirm", "country_id": "GER", "tile_id": "R1", "confirmed": True})
+            self.assertEqual(eng.state.combat_sessions["R1"]["batch_index"], 2)
+            # Advance to done (stage advancement stays manual)
             client.handle_message({"type": "combat_roll_or_advance", "tile_id": "R1", "country_id": "GER"})
         self.assertEqual(eng.state.combat_sessions["R1"]["stage"], "done")
 

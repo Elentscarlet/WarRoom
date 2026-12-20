@@ -1587,6 +1587,38 @@ class GameEngine:
         )
         return self._state
 
+    def combat_auto_roll(self, tile_id: str) -> MatchState:
+        """Roll dice automatically (no manual confirmation).
+
+        Rolls the first batch when a stage starts and each following batch once
+        all pending hits are allocated. Stage advancement stays manual so the
+        last roll remains visible.
+        """
+        for _ in range(40):
+            session = self._state.combat_sessions.get(tile_id)
+            if session is None:
+                break
+            stage = session.get("stage")
+            if stage not in ("air", "bombing", "surface"):
+                break
+            if not session.get("rolled", False):
+                self.combat_roll_or_advance(tile_id, country_id=None)
+                continue
+            hits = session.get("pending_hits") or {}
+            if (
+                any((hits.get("axis") or {}).values())
+                or any((hits.get("allies") or {}).values())
+                or any((session.get("pending_bombing_black") or {}).values())
+                or session.get("pending_escort_target") is not None
+            ):
+                break
+            rem = session.get("remaining_dice") or {}
+            if int(rem.get("axis", 0)) > 0 or int(rem.get("allies", 0)) > 0:
+                self.combat_roll_or_advance(tile_id, country_id=None)
+                continue
+            break
+        return self._state
+
     def combat_decline_escort(self, country_id: str, tile_id: str) -> MatchState:
         session = self._state.combat_sessions.get(tile_id)
         if session is None:
