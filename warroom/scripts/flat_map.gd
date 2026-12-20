@@ -198,6 +198,11 @@ const UNIT_STACK_GAP := 10.0
 
 const FLASH_COLOR := Color(1.0, 0.90, 0.55)
 const EDIT_EDGE_COLOR := Color(0.32, 0.92, 1.0, 0.92)
+const EDIT_SELECTED_FILL := Color(0.18, 0.84, 1.0, 0.34)
+const EDIT_SELECTED_BORDER := Color(0.32, 0.92, 1.0, 1.0)
+const EDIT_NEIGHBOR_FILL := Color(1.0, 0.74, 0.20, 0.24)
+const EDIT_NEIGHBOR_BORDER := Color(1.0, 0.78, 0.26, 0.92)
+const EDIT_NEIGHBOR_EDGE_COLOR := Color(1.0, 0.78, 0.26, 0.78)
 const EDIT_VERTEX_COLOR := Color(1.0, 1.0, 1.0, 0.95)
 const EDIT_VERTEX_BORDER := Color(0.06, 0.14, 0.20, 0.95)
 const EDIT_VERTEX_ACTIVE := Color(1.0, 0.68, 0.22, 1.0)
@@ -323,6 +328,7 @@ var _edit_snap_enabled := true
 var _edit_box_mode := false
 var _edit_dirty := false
 var _edit_modified_ids: Dictionary = {}
+var _edit_neighbor_ids: Dictionary = {}
 var _edit_undo_stack: Array[Dictionary] = []
 var _edit_drag_active := false
 var _edit_drag_targets: Array[Dictionary] = []
@@ -2171,7 +2177,7 @@ func _select_at(screen_position: Vector2) -> void:
 			var src_id := str(_selected_unit.get("tile_id", ""))
 			var src_tile := get_tile(src_id)
 			var neighbors: Array = src_tile.get("neighbors", [])
-			if not dest_id.is_empty() and (dest_id == src_id or neighbors.has(dest_id)):
+			if not dest_id.is_empty() and str(dest_tile.get("kind", "")) != "impassable" and (dest_id == src_id or neighbors.has(dest_id)):
 				_game_client.dispatch_carrier_aircraft(selected_country_id, str(_selected_unit.get("id", "")), dest_id)
 				_selected_unit = {}
 				_screen_labels.queue_redraw()
@@ -2225,11 +2231,17 @@ func _select_at(screen_position: Vector2) -> void:
 			assign_production_unit(id, selected_production_troop, 1)
 
 	var previous := _selected_id
+	var prev_neighbors := _edit_neighbor_ids.keys()
 	_selected_id = id
+	_update_edit_neighbor_ids()
 	if id != "":
 		_flash_times[id] = 0.0
 	_refresh_tile_style(previous)
 	_refresh_tile_style(id)
+	for nb_id in prev_neighbors:
+		_refresh_tile_style(str(nb_id))
+	for nb_id in _edit_neighbor_ids.keys():
+		_refresh_tile_style(str(nb_id))
 	tile_selected.emit(_tile_info(tile))
 	if _edit_mode:
 		_edit_hover_handle = {}
@@ -2553,21 +2565,32 @@ func _refresh_tile_style(id: String) -> void:
 
 	var hovered := id == _hovered_id
 	var selected := id == _selected_id
+	var edit_neighbor := _edit_mode and not selected and _edit_neighbor_ids.has(id)
 	var flash := _flash_strength(id)
 
+	if edit_neighbor:
+		fill = fill.lerp(EDIT_NEIGHBOR_FILL, 0.58)
+		fill.a = maxf(fill.a, EDIT_NEIGHBOR_FILL.a)
+		border = EDIT_NEIGHBOR_BORDER
 	if hovered:
 		fill.a = maxf(fill.a, minf(fill.a + 0.10, 0.42))
 		border = border.lightened(0.15)
 	if selected:
-		fill.a = maxf(fill.a, minf(fill.a + 0.14, 0.48))
-		border = border.lightened(0.30)
+		if _edit_mode:
+			fill = fill.lerp(EDIT_SELECTED_FILL, 0.65)
+			fill.a = maxf(fill.a, EDIT_SELECTED_FILL.a)
+			border = EDIT_SELECTED_BORDER
+		else:
+			fill.a = maxf(fill.a, minf(fill.a + 0.14, 0.48))
+			border = border.lightened(0.30)
 	if flash > 0.0:
 		var highlight := FLASH_COLOR if tile["scenario_enabled"] else Color("d2d2d2")
 		highlight.a = fill.a
 		fill = fill.lerp(highlight, flash * 0.85)
 		border = border.lerp(Color(highlight, 1.0), flash)
 
-	_overlay.set_tile_style(id, fill, border, BORDER_PIXELS_ACTIVE if hovered or selected else BORDER_PIXELS)
+	var border_width := BORDER_PIXELS_ACTIVE if (hovered or selected) else (2.1 if edit_neighbor else BORDER_PIXELS)
+	_overlay.set_tile_style(id, fill, border, border_width)
 
 
 func _draw_screen_labels() -> void:
@@ -2711,7 +2734,7 @@ func precheck_planning_order(order: Dictionary, order_index: int = -1, all_order
 		return "中国陆军不可下海"
 
 	if unit_type == "air_force":
-		if not _precheck_step_reachable(from_id, to_id, 2, false):
+		if not _precheck_step_reachable(from_id, to_id, 2, false, true):
 			return "超出空军2格航程"
 		return ""
 
@@ -2745,7 +2768,7 @@ func precheck_planning_order(order: Dictionary, order_index: int = -1, all_order
 	return ""
 
 
-func _precheck_step_reachable(start_id: String, dest_id: String, max_steps: int, sea_only_next: bool) -> bool:
+func _precheck_step_reachable(start_id: String, dest_id: String, max_steps: int, sea_only_next: bool, allow_impassable_transit: bool = false) -> bool:
 	var queue: Array[Array] = [[start_id, 0]]
 	var visited: Dictionary = {start_id: 0}
 	while not queue.is_empty():
@@ -2761,12 +2784,13 @@ func _precheck_step_reachable(start_id: String, dest_id: String, max_steps: int,
 			var nb_tile := get_tile(nb)
 			if nb_tile.is_empty() or not bool(nb_tile.get("scenario_enabled", true)):
 				continue
-			if str(nb_tile.get("kind", "")) == "impassable":
+			var is_impassable := str(nb_tile.get("kind", "")) == "impassable"
+			if is_impassable and not allow_impassable_transit:
 				continue
 			if sea_only_next and str(nb_tile.get("kind", "")) != "sea":
 				continue
 			if nb == dest_id:
-				return true
+				return not is_impassable
 			var next_steps := steps + 1
 			if not visited.has(nb) or int(visited[nb]) > next_steps:
 				visited[nb] = next_steps
@@ -3413,11 +3437,25 @@ func set_edit_mode(enabled: bool) -> void:
 		apply_basemap(_pre_edit_basemap_index, false)
 		set_labels_visible(_pre_edit_labels_visible)
 		basemap_changed.emit(get_basemap_name(), _labels_visible)
+	_update_edit_neighbor_ids()
 	_refresh_all_tile_styles()
 	_railways.queue_redraw()
 	_annotations.queue_redraw()
 	_screen_labels.queue_redraw()
 	_emit_edit_state()
+
+
+func _update_edit_neighbor_ids() -> void:
+	_edit_neighbor_ids.clear()
+	if not _edit_mode or _selected_id.is_empty():
+		return
+	var tile := get_tile(_selected_id)
+	if tile.is_empty():
+		return
+	for nb in tile.get("neighbors", []):
+		var nb_id := str(nb)
+		if not nb_id.is_empty() and nb_id != _selected_id:
+			_edit_neighbor_ids[nb_id] = true
 
 
 func is_edit_mode() -> bool:
@@ -3982,10 +4020,32 @@ func _draw_edit_overlay(view: Rect2, copy_from: int, copy_to: int) -> void:
 
 	var zoom := _camera.zoom.x
 	var edge_width := 2.2 / zoom
+	var neighbor_edge_width := 1.5 / zoom
 	var vertex_radius := 5.0 / zoom
 	var mid_radius := 3.2 / zoom
 	var min_edge_len := 12.0 / zoom
 	var rings: Array[PackedVector2Array] = tile["rings"]
+
+	for nb_key in _edit_neighbor_ids.keys():
+		var nb_tile := get_tile(str(nb_key))
+		if nb_tile.is_empty():
+			continue
+		var nb_rings: Array[PackedVector2Array] = nb_tile["rings"]
+		var nb_bounds: Rect2 = nb_tile["bounds"]
+		for copy in range(copy_from, copy_to + 1):
+			var nb_offset := Vector2(float(copy) * MAP_WIDTH, 0.0)
+			var nb_rect := nb_bounds
+			nb_rect.position += nb_offset
+			if not view.intersects(nb_rect.grow(16.0 / zoom)):
+				continue
+			for nb_ring in nb_rings:
+				var nb_count := nb_ring.size()
+				if nb_count < 2:
+					continue
+				for v_idx in nb_count:
+					var a := nb_ring[v_idx] + nb_offset
+					var b := nb_ring[(v_idx + 1) % nb_count] + nb_offset
+					_annotations.draw_line(a, b, EDIT_NEIGHBOR_EDGE_COLOR, neighbor_edge_width, true)
 
 	for copy in range(copy_from, copy_to + 1):
 		var offset := Vector2(float(copy) * MAP_WIDTH, 0.0)

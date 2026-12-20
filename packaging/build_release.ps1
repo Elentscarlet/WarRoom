@@ -3,6 +3,7 @@ param(
     [string]$PythonExe = "python",
     [string]$PresetName = "Windows Desktop",
     [string]$OutputDir = "",
+    [string]$Version = "",
     [switch]$SkipTests,
     [switch]$SkipZip
 )
@@ -10,6 +11,14 @@ param(
 $ErrorActionPreference = "Stop"
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$BumpScript = Join-Path $PSScriptRoot "bump_version.ps1"
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    & $BumpScript -Set $Version
+} else {
+    & $BumpScript
+}
+$AppVersion = (Get-Content -LiteralPath (Join-Path $Root "VERSION") -Raw).Trim()
+Write-Host "==> Building Warroom v$AppVersion"
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $OutputDir = Join-Path $Root "dist\Warroom"
 }
@@ -76,13 +85,14 @@ if (Test-Path $ServerOutDir) {
 }
 Copy-Item -Recurse -Force (Join-Path $PyDistDir "warroom-server") $ServerOutDir
 Copy-Item -Force (Join-Path $Root "packaging\README_RELEASE.txt") (Join-Path $OutputDir "README.txt")
+Copy-Item -Force (Join-Path $Root "VERSION") (Join-Path $OutputDir "VERSION.txt")
 Write-Host "    Bundled server copied to: $ServerOutDir"
 
 Get-ChildItem -LiteralPath $ExportDir | Move-Item -Destination $OutputDir -Force
 Remove-Item -LiteralPath $ExportDir
 Write-Host "==> [4/4] Packaging release archive..."
 if (-not $SkipZip) {
-    $ZipPath = Join-Path $DistRoot "Warroom-Windows-x64.zip"
+    $ZipPath = Join-Path $DistRoot ("Warroom-v{0}-Windows-x64.zip" -f $AppVersion)
     if (Test-Path $ZipPath) {
         Remove-Item -Force $ZipPath
     }

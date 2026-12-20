@@ -3,10 +3,18 @@ import unittest
 from server.warroom_server.game.engine import GameEngine
 from server.warroom_server.game.models import Country, CountryStatus, Resources, Tile, Unit, UnitType
 from server.warroom_server.game.phases import OfficerAssignments, Phase, RoundState
+from server.warroom_server.game.refit import valid_air_landing_tiles
 from server.warroom_server.game.state import MatchState
 
 
-def _make_tile(tile_id: str, neighbors: list[str], *, is_sea: bool = False, railway_usable: bool = True) -> Tile:
+def _make_tile(
+    tile_id: str,
+    neighbors: list[str],
+    *,
+    is_sea: bool = False,
+    is_impassable: bool = False,
+    railway_usable: bool = True,
+) -> Tile:
     return Tile(
         id=tile_id,
         neighbor_ids=neighbors,
@@ -15,6 +23,7 @@ def _make_tile(tile_id: str, neighbors: list[str], *, is_sea: bool = False, rail
         can_produce_units=False,
         in_conflict=False,
         is_sea=is_sea,
+        is_impassable=is_impassable,
         railway_usable=railway_usable,
     )
 
@@ -314,6 +323,50 @@ class MovementPhaseTests(unittest.TestCase):
         self.assertEqual(ca.strength, {"ftr": 2})
         self.assertTrue(ca.is_carrier_air)
         self.assertTrue(s2.tiles["L1"].in_conflict)
+
+    def test_air_force_flies_over_impassable_but_cannot_land_or_dispatch_there(self) -> None:
+        tiles = {
+            "A": _make_tile("A", ["IMP"]),
+            "IMP": _make_tile("IMP", ["A", "B", "S1"], is_impassable=True),
+            "B": _make_tile("B", ["IMP"]),
+            "S1": _make_tile("S1", ["IMP"], is_sea=True),
+        }
+        units = {
+            ("GER", "01"): Unit("01", "A", UnitType.AIR_FORCE, {"ftr": 2}, False),
+            ("GER", "02"): Unit("02", "A", UnitType.AIR_FORCE, {"bmr": 1}, False),
+            ("GER", "03"): Unit("03", "S1", UnitType.NAVY, {"CV": 1}, False),
+        }
+        engine = _make_engine(
+            tiles,
+            units,
+            {},
+            ("GER",),
+            {
+                "GER": [
+                    {"unit_id": "01", "to_tile_id": "B"},
+                    {"unit_id": "02", "to_tile_id": "IMP"},
+                ]
+            },
+            tile_owners={"GER": ["A", "B"]},
+        )
+        s = engine.resolve_movement("p1", expected_round=1)
+        # 01 flies over IMP (2 steps) to B; 02 trying to end on IMP is rejected.
+        self.assertEqual(s.units[("GER", "01")].tile_id, "B")
+        self.assertEqual(s.units[("GER", "02")].tile_id, "A")
+        self.assertEqual(s.movement_log[0]["status"], "moved")
+        self.assertEqual(s.movement_log[0]["path"], ["A", "IMP", "B"])
+        self.assertEqual(s.movement_log[1]["status"], "invalid")
+
+        # Carrier aircraft cannot dispatch onto an impassable tile.
+        self.assertEqual(s.round_state.phase, Phase.CARRIER_AIRCRAFT)
+        with self.assertRaises(ValueError):
+            engine.dispatch_carrier_aircraft("p1", "GER", "03", "IMP")
+
+        # Air landing can fly over IMP to reach B, but cannot land on IMP itself.
+        landing = valid_air_landing_tiles(s.units[("GER", "02")], "GER", s.countries, s.tiles, s.units)
+        self.assertIn("A", landing)
+        self.assertIn("B", landing)
+        self.assertNotIn("IMP", landing)
 
 
 if __name__ == "__main__":

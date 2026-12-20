@@ -719,6 +719,8 @@ def dispatch_carrier_aircraft(
         raise ValueError("Carrier fleet not found.")
     if to_tile_id not in tiles:
         raise ValueError(f"Unknown destination tile {to_tile_id!r}.")
+    if tiles[to_tile_id].is_impassable:
+        raise ValueError("Carrier aircraft cannot be dispatched to an impassable tile.")
     if to_tile_id != fleet.tile_id and to_tile_id not in tiles[fleet.tile_id].neighbor_ids:
         raise ValueError("Carrier aircraft can only be dispatched to the fleet's tile or an adjacent tile.")
 

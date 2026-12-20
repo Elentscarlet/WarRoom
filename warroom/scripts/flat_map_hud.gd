@@ -3322,7 +3322,8 @@ func _add_edit_panel(parent: HBoxContainer) -> void:
 	_edit_tile_label = _label("点击地图选择要编辑的地块", 12, TEXT_COLOR)
 	lines.add_child(_edit_tile_label)
 
-	var hint := _label("拖顶点移动 · 拖边中点加点 · 右键顶点删点 · Alt+拖或框选批量删点 · Ctrl+Z 撤销", 11, MUTED_COLOR)
+	var hint := _label("青色=当前地块 · 琥珀色=相邻地块 · 拖顶点移动 · 拖边中点加点 · 右键删点 · Ctrl+Z 撤销", 11, MUTED_COLOR)
+	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	lines.add_child(hint)
 
 	var toggles := HBoxContainer.new()
@@ -3411,7 +3412,8 @@ func _on_edit_state_changed(enabled: bool, undo_count: int, dirty: bool, selecte
 			var tname := str(selected_tile.get("name_zh", ""))
 			if tname.is_empty():
 				tname = str(selected_tile.get("name", ""))
-			_edit_tile_label.text = "当前地块: %s %s%s" % [tid, tname, " *" if dirty else ""]
+			var nb_list: Array = selected_tile.get("neighbors", [])
+			_edit_tile_label.text = "当前地块: %s %s%s（相邻 %d 个）" % [tid, tname, " *" if dirty else "", nb_list.size()]
 	if _edit_undo_button != null:
 		_edit_undo_button.disabled = undo_count <= 0
 		_edit_undo_button.text = "撤销 (%d)" % undo_count if undo_count > 0 else "撤销"
