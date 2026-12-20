@@ -223,6 +223,31 @@ def unassign_production_unit(
     return next_pool, next_deps
 
 
+def discard_production_unit(
+    round_state: RoundState,
+    production_pool: Mapping[str, Mapping[str, int]],
+    country_id: str,
+    troop: str,
+    count: int = 1,
+) -> dict[str, dict[str, int]]:
+    if round_state.phase != Phase.PRODUCTION:
+        raise ValueError("Production discard is only allowed during PRODUCTION phase.")
+    if count <= 0:
+        raise ValueError("Count must be positive.")
+
+    pool_c = dict(production_pool.get(country_id, {}))
+    if pool_c.get(troop, 0) < count:
+        raise ValueError(f"Not enough {troop!r} remaining in production pool.")
+
+    pool_c[troop] -= count
+    if pool_c[troop] <= 0:
+        pool_c.pop(troop, None)
+
+    next_pool = {cid: dict(p) for cid, p in production_pool.items()}
+    next_pool[country_id] = pool_c
+    return next_pool
+
+
 TRADE_BLOCK_SIZES: dict[str, int] = {
     "osr": 5,
     "iron": 3,

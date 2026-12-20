@@ -310,12 +310,25 @@ class MovementPhaseTests(unittest.TestCase):
         s1 = engine.resolve_movement("p1", expected_round=1)
         self.assertEqual(s1.round_state.phase, Phase.CARRIER_AIRCRAFT)
         self.assertEqual(s1.carrier_pending_fleets, (("GER", "01"),))
+        self.assertEqual(s1.phase_confirmations, ("SOV",))
         self.assertFalse(s1.tiles["L1"].in_conflict)
 
-        # Dispatch carrier aircraft to adjacent L1 -> spawns new air_force token, finishes phase, places conflict!
-        s2 = engine.dispatch_carrier_aircraft("p1", "GER", "01", "L1")
+        # The final dispatch stays reversible until confirmation.
+        sent = engine.dispatch_carrier_aircraft("p1", "GER", "01", "L1")
+        self.assertEqual(sent.round_state.phase, Phase.CARRIER_AIRCRAFT)
+        self.assertEqual(sent.phase_confirmations, ("SOV",))
+        self.assertFalse(sent.tiles["L1"].in_conflict)
+        undone = engine.undo_air_action("GER", "02")
+        self.assertEqual(undone.units, s1.units)
+        self.assertEqual(undone.countries, s1.countries)
+        self.assertEqual(undone.carrier_pending_fleets, s1.carrier_pending_fleets)
+        engine.dispatch_carrier_aircraft("p1", "GER", "01", "L1")
+        s2 = engine.finish_carrier_phase("p1", "GER")
+        with self.assertRaises(ValueError):
+            engine.undo_air_action("GER", "02")
         self.assertEqual(s2.round_state.phase, Phase.COMBAT)
         self.assertEqual(s2.carrier_pending_fleets, ())
+        self.assertEqual(s2.phase_confirmations, ())
         self.assertIn(("GER", "02"), s2.units)
         ca = s2.units[("GER", "02")]
         self.assertEqual(ca.tile_id, "L1")

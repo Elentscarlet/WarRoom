@@ -745,17 +745,8 @@ def dispatch_carrier_aircraft(
     updated_countries[country_id] = replace(country, unit_ids=[*country.unit_ids, new_id])
 
     remaining = tuple(k for k in pending_fleets if k != fleet_key)
-    next_round_state = round_state
-    next_tiles = dict(tiles)
-    if not remaining:
-        next_round_state = round_state.advance(
-            player_id,
-            expected_round=round_state.round_number,
-            expected_phase=Phase.CARRIER_AIRCRAFT,
-        )
-        next_tiles = update_conflict_markers(tiles, updated_units, updated_countries, pact_active=pact_active)
-
-    return next_round_state, updated_countries, next_tiles, updated_units, remaining
+    # Keep even the final dispatch reversible until the players confirm.
+    return round_state, updated_countries, dict(tiles), updated_units, remaining
 
 
 def finish_carrier_phase(

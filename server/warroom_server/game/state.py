@@ -37,8 +37,11 @@ class MatchState:
     movement_log: tuple[dict, ...] = ()
     movement_order_states: dict[str, tuple[str, ...]] = field(default_factory=dict)
     movement_turn_index: int = 0
+    # (country, air unit, departure tile during refit or source fleet during dispatch)
+    air_actions: tuple[tuple[str, str, str], ...] = ()
     carrier_pending_fleets: tuple[tuple[str, str], ...] = ()
     round_casualties: dict[str, dict[str, int]] = field(default_factory=dict)
+    casualty_history: dict[str, dict[str, int]] = field(default_factory=dict)
     round_lost_tile_vp: dict[str, int] = field(default_factory=dict)
     morale_resolving_penalties: bool = False
     pending_resource_discard: dict[str, int] = field(default_factory=dict)
@@ -64,6 +67,13 @@ class MatchState:
     game_over_reason: str = ""
     combat_sessions: dict[str, dict] = field(default_factory=dict)
     match_id: str = field(default_factory=lambda: uuid4().hex)
+    mobilized_infantry: dict[str, str] = field(default_factory=dict)  # tile -> CHN command during assignment
+
+    def casualty_totals(self) -> dict[str, int]:
+        return {
+            "axis": sum(sum(v.values()) for cid, v in self.round_casualties.items() if cid in AXIS_COUNTRIES),
+            "allies": sum(sum(v.values()) for cid, v in self.round_casualties.items() if cid in ALLIED_COUNTRIES),
+        }
 
     def to_snapshot(self, viewer_player_id: str | None = None) -> dict:
         owned_cids = (
@@ -116,6 +126,10 @@ class MatchState:
                 else None
             ),
             "movement_pin_info": self._compute_movement_pin_info(),
+            "air_actions": [
+                {"country_id": cid, "unit_id": uid, "origin": origin}
+                for cid, uid, origin in self.air_actions
+            ],
             "carrier_pending_fleets": [
                 {"country_id": cid, "unit_id": uid}
                 for cid, uid in self.carrier_pending_fleets
@@ -159,6 +173,10 @@ class MatchState:
             "available_trades": self._compute_available_trades(),
             "phase_confirmations": list(self.phase_confirmations),
             "battle_reports": list(self.battle_reports),
+            "casualty_totals": {
+                **self.casualty_history,
+                **({str(self.round_state.round_number): self.casualty_totals()} if self.round_casualties else {}),
+            },
             "production_orders": {
                 cid: (dict(ord_d) if (not hide_production or cid in owned_cids) else {})
                 for cid, ord_d in self.production_orders.items()
@@ -167,6 +185,10 @@ class MatchState:
                 tid: dict(cs) for tid, cs in self.combat_sessions.items()
             },
             "production_assigning": self.production_assigning,
+            "mobilized_infantry": {
+                tid: self.units["CHN", uid].strength["inf"]
+                for tid, uid in self.mobilized_infantry.items()
+            },
             "production_pool": {
                 cid: dict(p_d) for cid, p_d in self.production_pool.items()
             },

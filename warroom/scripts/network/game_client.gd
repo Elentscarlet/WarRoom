@@ -16,12 +16,15 @@ const RETRY_INTERVAL := 0.2
 const ATTEMPT_TIMEOUT := 1.0
 const CONNECT_TIMEOUT := 15.0
 const MAX_MESSAGE_BYTES := 16 * 1024 * 1024
+const HEARTBEAT_INTERVAL := 20.0
 
 var target_host := DEFAULT_HOST
+var _target_url := ""
 var target_port := DEFAULT_PORT
 var spawn_bind_host := DEFAULT_HOST
 var auto_spawn_server := true
 var _peer := WebSocketPeer.new()
+var _seconds_without_reply := 0.0
 var _pending_messages: Array[Dictionary] = []
 var _connecting := false
 var _spawned_server := false
@@ -31,6 +34,12 @@ var _attempt_elapsed := 0.0
 var _retry_delay := 0.0
 var my_player_id := ""
 var is_room_host := true
+var _active_room_id := ""
+var _active_player_name := ""
+var _reconnect_token := ""
+var _was_connected := false
+var _heartbeat_timer := 0.0
+var _joining_room := false
 
 
 func start_solo_match(country_id: String, scenario_id: String = "eastern_front") -> void:
@@ -55,12 +64,13 @@ func export_save(save_name: String = "") -> void:
 	})
 
 
-func configure_remote(host: String, port: int, spawn_local: bool, bind_host: String = "") -> void:
+func configure_remote(host: String, port: int, spawn_local: bool, bind_host: String = "", url: String = "") -> void:
 	var new_host := host if not host.strip_edges().is_empty() else DEFAULT_HOST
 	var new_port := port if port > 0 else DEFAULT_PORT
 	var new_bind := bind_host if not bind_host.strip_edges().is_empty() else new_host
 	if (
 		new_host != target_host
+		or url != _target_url
 		or new_port != target_port
 		or spawn_local != auto_spawn_server
 		or new_bind != spawn_bind_host
@@ -68,6 +78,7 @@ func configure_remote(host: String, port: int, spawn_local: bool, bind_host: Str
 		or _connecting
 	):
 		disconnect_from_server()
+	_target_url = url
 	target_host = new_host
 	target_port = new_port
 	auto_spawn_server = spawn_local
@@ -75,12 +86,17 @@ func configure_remote(host: String, port: int, spawn_local: bool, bind_host: Str
 
 
 func disconnect_from_server() -> void:
+	_joining_room = false
 	_connecting = false
 	_retry_delay = 0.0
 	_connect_elapsed = 0.0
 	_attempt_elapsed = 0.0
 	_pending_messages.clear()
 	my_player_id = ""
+	_active_room_id = ""
+	_reconnect_token = ""
+	_was_connected = false
+	_heartbeat_timer = 0.0
 	if _peer.get_ready_state() != WebSocketPeer.STATE_CLOSED:
 		_peer.close()
 	_peer = WebSocketPeer.new()
@@ -91,6 +107,9 @@ func disconnect_from_server() -> void:
 
 
 func create_room(player_name: String, scenario_id: String = "eastern_front", player_id: String = "") -> void:
+	_active_player_name = player_name
+	_active_room_id = ""
+	_reconnect_token = ""
 	var msg := {
 		"type": "create_room",
 		"player_name": player_name,
@@ -102,6 +121,9 @@ func create_room(player_name: String, scenario_id: String = "eastern_front", pla
 
 
 func create_room_from_save(player_name: String, save_data: Dictionary, player_id: String = "") -> void:
+	_active_player_name = player_name
+	_active_room_id = ""
+	_reconnect_token = ""
 	var msg := {
 		"type": "create_room_from_save",
 		"player_name": player_name,
@@ -113,6 +135,9 @@ func create_room_from_save(player_name: String, save_data: Dictionary, player_id
 
 
 func join_room(room_id: String, player_name: String, player_id: String = "") -> void:
+	_active_player_name = player_name
+	_active_room_id = ""
+	_reconnect_token = ""
 	var msg := {
 		"type": "join_room",
 		"room_id": room_id,
@@ -124,6 +149,9 @@ func join_room(room_id: String, player_name: String, player_id: String = "") -> 
 
 
 func leave_room() -> void:
+	_active_room_id = ""
+	_reconnect_token = ""
+	_was_connected = false
 	_send_or_queue({"type": "leave_room"})
 
 
@@ -227,8 +255,11 @@ func combat_repair_unit(
 	})
 
 
-func combat_finalize(tile_id: String, country_id: String = "") -> void:
-	_send_or_queue({"type": "combat_finalize", "tile_id": tile_id, "country_id": country_id})
+func combat_finalize(tile_id: String, country_id: String = "", controller: String = "") -> void:
+	var msg := {"type": "combat_finalize", "tile_id": tile_id, "country_id": country_id}
+	if not controller.is_empty():
+		msg["controller"] = controller
+	_send_or_queue(msg)
 
 
 func settle_economy(expected_round: int) -> void:
@@ -351,6 +382,10 @@ func execute_sea_raid(sea_tile_id: String) -> void:
 		"type": "execute_sea_raid",
 		"sea_tile_id": sea_tile_id,
 	})
+
+
+func undo_air_action(country_id: String, unit_id: String) -> void:
+	_send_or_queue({"type": "undo_air_action", "country_id": country_id, "unit_id": unit_id})
 
 
 func land_air_unit(country_id: String, unit_id: String, to_tile_id: String) -> void:
@@ -489,6 +524,15 @@ func unassign_production_unit(country_id: String, tile_id: String, troop: String
 	})
 
 
+func discard_production_unit(country_id: String, troop: String, count: int = 1) -> void:
+	_send_or_queue({
+		"type": "discard_production_unit",
+		"country_id": country_id,
+		"troop": troop,
+		"count": count,
+	})
+
+
 func finish_production_assignment(country_id: String = "") -> void:
 	_send_or_queue({
 		"type": "finish_production_assignment",
@@ -517,7 +561,30 @@ func deploy_add_to_unit(
 	})
 
 
+func _can_auto_rejoin() -> bool:
+	return not _active_room_id.is_empty() and not my_player_id.is_empty() and not _reconnect_token.is_empty()
+
+
+func _queue_rejoin_if_needed() -> void:
+	if not _can_auto_rejoin():
+		return
+	if not _pending_messages.is_empty() and str(_pending_messages[0].get("type", "")) == "join_room":
+		return
+	var rejoin_msg := {
+		"type": "join_room",
+		"room_id": _active_room_id,
+		"player_id": my_player_id,
+		"player_name": _active_player_name if not _active_player_name.is_empty() else "玩家",
+		"reconnect_token": _reconnect_token,
+	}
+	_pending_messages.push_front(rejoin_msg)
+
+
 func _send_or_queue(payload: Dictionary) -> void:
+	var msg_type := str(payload.get("type", ""))
+	if _peer.get_ready_state() != WebSocketPeer.STATE_OPEN:
+		if msg_type not in ["create_room", "create_room_from_save", "join_room", "leave_room", "start_solo", "start_solo_from_save", "ping"]:
+			_queue_rejoin_if_needed()
 	_pending_messages.append(payload)
 	if _peer.get_ready_state() == WebSocketPeer.STATE_OPEN:
 		_flush_pending()
@@ -540,11 +607,12 @@ func _start_connecting() -> void:
 
 
 func _connect_once() -> void:
+	_seconds_without_reply = 0.0
 	_peer = WebSocketPeer.new()
 	_peer.inbound_buffer_size = MAX_MESSAGE_BYTES
 	_peer.outbound_buffer_size = MAX_MESSAGE_BYTES
 	_attempt_elapsed = 0.0
-	var url := "ws://%s:%d" % [target_host, target_port]
+	var url := _target_url if not _target_url.is_empty() else "ws://%s:%d" % [target_host, target_port]
 	var err := _peer.connect_to_url(url)
 	if err != OK:
 		_schedule_retry()
@@ -647,6 +715,11 @@ func _process(delta: float) -> void:
 
 	var ready_state := _peer.get_ready_state()
 	if ready_state == WebSocketPeer.STATE_CLOSED and not _connecting:
+		if _was_connected and _can_auto_rejoin():
+			_was_connected = false
+			_heartbeat_timer = 0.0
+			_queue_rejoin_if_needed()
+			_start_connecting()
 		return
 
 	_peer.poll()
@@ -654,8 +727,21 @@ func _process(delta: float) -> void:
 
 	if ready_state == WebSocketPeer.STATE_OPEN:
 		_connecting = false
+		_was_connected = true
 		_flush_pending()
+		_seconds_without_reply += delta
 		_drain_packets()
+		if _seconds_without_reply >= HEARTBEAT_INTERVAL * 3 and _can_auto_rejoin():
+			_peer.close()
+			_was_connected = false
+			_heartbeat_timer = 0.0
+			_queue_rejoin_if_needed()
+			_start_connecting()
+			return
+		_heartbeat_timer += delta
+		if _heartbeat_timer >= HEARTBEAT_INTERVAL:
+			_heartbeat_timer = 0.0
+			_peer.send_text('{"type":"ping"}')
 	elif ready_state == WebSocketPeer.STATE_CONNECTING:
 		_connect_elapsed += delta
 		_attempt_elapsed += delta
@@ -666,14 +752,22 @@ func _process(delta: float) -> void:
 		elif _attempt_elapsed >= ATTEMPT_TIMEOUT:
 			_peer.close()
 			_schedule_retry()
-	elif ready_state == WebSocketPeer.STATE_CLOSED and _connecting:
-		_connect_elapsed += delta
-		_schedule_retry()
+	elif ready_state == WebSocketPeer.STATE_CLOSED:
+		if _connecting:
+			_connect_elapsed += delta
+			_schedule_retry()
+		elif _was_connected and _can_auto_rejoin():
+			_was_connected = false
+			_heartbeat_timer = 0.0
+			_queue_rejoin_if_needed()
+			_start_connecting()
 
 
 func _flush_pending() -> void:
 	while not _pending_messages.is_empty():
 		var msg: Dictionary = _pending_messages.pop_front()
+		if msg.get("type") == "join_room":
+			_joining_room = true
 		var err := _peer.send_text(JSON.stringify(msg))
 		if err != OK:
 			request_failed.emit("发送请求 %s 失败：%s" % [msg.get("type", ""), error_string(err)])
@@ -686,14 +780,27 @@ func _drain_packets() -> void:
 		if not (parsed is Dictionary):
 			continue
 		var msg_type := str(parsed.get("type", ""))
+		_seconds_without_reply = 0.0
+		if msg_type == "pong":
+			continue
 		if msg_type == "state_snapshot" and parsed.get("state") is Dictionary:
+			if _joining_room:
+				parsed["state"]["choose_country_on_join"] = true
+				_joining_room = false
 			if parsed.has("my_player_id"):
 				my_player_id = str(parsed.get("my_player_id", ""))
+			if parsed.has("room_id"):
+				_active_room_id = str(parsed.get("room_id", _active_room_id))
+			if parsed.has("reconnect_token"):
+				_reconnect_token = str(parsed.get("reconnect_token", _reconnect_token))
 			if parsed.has("is_room_host"):
 				is_room_host = bool(parsed.get("is_room_host", true))
 			state_received.emit(parsed["state"])
 		elif msg_type == "lobby_state" and parsed.get("lobby") is Dictionary:
+			_joining_room = false
 			my_player_id = str(parsed["lobby"].get("my_player_id", my_player_id))
+			_active_room_id = str(parsed["lobby"].get("room_id", _active_room_id))
+			_reconnect_token = str(parsed["lobby"].get("reconnect_token", _reconnect_token))
 			is_room_host = (my_player_id == str(parsed["lobby"].get("host_player_id", "")))
 			lobby_received.emit(parsed["lobby"])
 		elif msg_type == "movement_pin_choice":
@@ -701,8 +808,12 @@ func _drain_packets() -> void:
 		elif msg_type == "save_exported" and parsed.get("save_data") is Dictionary:
 			save_exported.emit(parsed["save_data"])
 		elif msg_type == "left_room":
+			_active_room_id = ""
+			_reconnect_token = ""
+			_was_connected = false
 			left_room.emit()
 		elif msg_type == "error":
+			_joining_room = false
 			request_failed.emit(str(parsed.get("message", "结算请求失败")))
 
 

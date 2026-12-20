@@ -7,6 +7,7 @@ import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import __version__
 from .game.engine import GameEngine
 from .game.movement import PinChoiceRequired
 from .game.phases import OfficerAssignments
@@ -55,6 +56,25 @@ class Room:
     saved_state: MatchState | None = None
     save_meta: dict | None = None
     clients: dict[asyncio.StreamWriter, str] = field(default_factory=dict)
+    reconnect_tokens: dict[str, str] = field(default_factory=dict)
+    offline: set[str] = field(default_factory=set)
+
+    def available_countries(self, pid: str) -> list[str]:
+        return [cid for cid, owner in self.country_assignments.items()
+                if owner is None or owner == pid or owner in self.offline]
+
+    def snapshot(self, pid: str) -> dict:
+        assert self.engine is not None
+        view = self.engine.state.to_snapshot(viewer_player_id=pid)
+        view["available_countries"] = self.available_countries(pid)
+        return view
+
+    def issue_reconnect_token(self, player_id: str) -> str:
+        token = self.reconnect_tokens.get(player_id)
+        if not token:
+            token = secrets.token_hex(16)
+            self.reconnect_tokens[player_id] = token
+        return token
 
     def reset_country_assignments(self) -> None:
         if self.saved_state is not None:
@@ -69,6 +89,7 @@ class Room:
             "room_id": self.room_id,
             "host_player_id": self.host_player_id,
             "my_player_id": viewer_player_id,
+            "reconnect_token": self.issue_reconnect_token(viewer_player_id),
             "scenario_id": self.scenario_id,
             "started": self.engine is not None,
             "from_save": self.saved_state is not None,
@@ -117,11 +138,19 @@ class RoomManager:
             raise ValueError(f"Room {room_id!r} not found.")
         return room
 
-    def remove_client(self, room: Room, writer: asyncio.StreamWriter) -> None:
-        room.clients.pop(writer, None)
+    def remove_client(self, room: Room, writer: asyncio.StreamWriter, *, reconnecting: bool = False) -> None:
+        pid = room.clients.pop(writer, None)
+        if pid is not None and pid not in room.clients.values():
+            room.offline.add(pid)
         if not room.clients:
             if room.engine is None:
-                self.rooms.pop(room.room_id, None)
+                if reconnecting:
+                    def expire():
+                        if not room.clients and room.engine is None and self.rooms.get(room.room_id) is room:
+                            self.rooms.pop(room.room_id, None)
+                    asyncio.get_running_loop().call_later(30, expire)
+                else:
+                    self.rooms.pop(room.room_id, None)
             return
         if room.host_player_id not in room.clients.values():
             room.host_player_id = next(iter(room.clients.values()))
@@ -205,15 +234,17 @@ class ClientSession:
                     return
         raise PermissionError(f"Player {self.player_id!r} is not participating in combat on {tile_id!r}.")
 
-    def _leave_current_room(self) -> Room | None:
+    def _leave_current_room(self, *, reconnecting: bool = False) -> Room | None:
         room = self.room
         if room is None:
             return None
         if self._writer is not None:
-            self._room_manager.remove_client(room, self._writer)
+            self._room_manager.remove_client(room, self._writer, reconnecting=reconnecting)
         elif room.host_player_id == self.player_id and room.clients:
             room.host_player_id = next(iter(room.clients.values()))
         still_connected = self.player_id in room.clients.values()
+        if not still_connected:
+            room.offline.add(self.player_id)
         if room.engine is None and not still_connected:
             room.players.pop(self.player_id, None)
             for cid, pid in list(room.country_assignments.items()):
@@ -229,17 +260,22 @@ class ClientSession:
         viewer = self.player_id if self.room is not None else None
         reply: dict = {
             "type": "state_snapshot",
-            "state": eng.state.to_snapshot(viewer_player_id=viewer),
+            "state": self.room.snapshot(self.player_id) if self.room else eng.state.to_snapshot(),
             "is_room_host": (self.room is None or self.player_id == self.room.host_player_id),
         }
         if viewer is not None:
             reply["my_player_id"] = viewer
+            if self.room is not None:
+                reply["room_id"] = self.room.room_id
+                reply["reconnect_token"] = self.room.issue_reconnect_token(viewer)
         return reply
 
     def handle_message(self, payload: dict) -> dict:
         if not isinstance(payload, dict):
             raise ValueError("Message payload must be a JSON object.")
         msg_type = payload.get("type")
+        if msg_type == "ping":
+            return {"type": "pong"}
         if msg_type == "create_room":
             return self._handle_create_room(payload)
         if msg_type == "create_room_from_save":
@@ -296,6 +332,12 @@ class ClientSession:
             return self._handle_append_battle_report(payload)
         if msg_type == "execute_sea_raid":
             return self._handle_execute_sea_raid(payload)
+        if msg_type == "undo_air_action":
+            cid, uid = payload.get("country_id"), payload.get("unit_id")
+            if not isinstance(cid, str) or not isinstance(uid, str):
+                raise ValueError("Invalid undo_air_action payload.")
+            self._require_country_owner(cid).undo_air_action(cid, uid)
+            return self._snapshot_reply()
         if msg_type == "land_air_unit":
             return self._handle_land_air_unit(payload)
         if msg_type == "merge_units":
@@ -326,6 +368,8 @@ class ClientSession:
             return self._handle_assign_production_unit(payload)
         if msg_type == "unassign_production_unit":
             return self._handle_unassign_production_unit(payload)
+        if msg_type == "discard_production_unit":
+            return self._handle_discard_production_unit(payload)
         if msg_type == "finish_production_assignment":
             return self._handle_finish_production_assignment(payload)
         if msg_type == "deploy_create_unit":
@@ -388,19 +432,45 @@ class ClientSession:
     def _handle_join_room(self, payload: dict) -> dict:
         room_id = str(payload.get("room_id", ""))
         player_name = str(payload.get("player_name", "玩家")).strip() or "玩家"
+        reconnect_token = str(payload.get("reconnect_token") or "").strip()
         self._leave_current_room()
         room = self._room_manager.get_room(room_id)
+        reconnected = False
         if payload.get("player_id") is not None:
             req_pid = str(payload["player_id"]).strip()
             if not req_pid or req_pid.startswith("ai_"):
                 raise ValueError("Invalid player_id.")
-            if any(w is not self._writer and pid == req_pid for w, pid in room.clients.items()):
-                raise PermissionError(f"Player ID {req_pid!r} is already active in room {room.room_id!r}.")
-            if self._writer is not None and req_pid in room.players and req_pid != self.player_id and room.engine is not None:
-                raise PermissionError("Cannot claim another player's identity in an active match.")
-            if self._writer is None or req_pid == self.player_id:
+            expected_token = room.reconnect_tokens.get(req_pid, "")
+            token_valid = bool(
+                reconnect_token
+                and expected_token
+                and secrets.compare_digest(expected_token, reconnect_token)
+            )
+            if token_valid:
+                for stale_w, pid in list(room.clients.items()):
+                    if stale_w is not self._writer and pid == req_pid:
+                        room.clients.pop(stale_w, None)
+                        try:
+                            stale_w.close()
+                        except OSError:
+                            pass
                 self.player_id = req_pid
-        room.players[self.player_id] = player_name
+                reconnected = True
+            else:
+                if any(w is not self._writer and pid == req_pid for w, pid in room.clients.items()):
+                    raise PermissionError(f"Player ID {req_pid!r} is already active in room {room.room_id!r}.")
+                if self._writer is not None and req_pid in room.players and req_pid != self.player_id and room.engine is not None:
+                    raise PermissionError("Cannot claim another player's identity in an active match.")
+                if self._writer is None or req_pid == self.player_id:
+                    self.player_id = req_pid
+        if reconnected and self.player_id in room.players and payload.get("player_name") in (None, ""):
+            pass
+        else:
+            room.players[self.player_id] = player_name
+        room.issue_reconnect_token(self.player_id)
+        room.offline.discard(self.player_id)
+        if room.host_player_id in room.offline and not room.clients:
+            room.host_player_id = self.player_id
         self.room = room
         self.engine = None
         if self._writer is not None:
@@ -432,13 +502,20 @@ class ClientSession:
     def _handle_select_room_country(self, payload: dict) -> dict:
         if self.room is None:
             raise ValueError("Not in a room.")
-        if self.room.engine is not None:
-            raise ValueError("Match has already started.")
         cid = str(payload.get("country_id", ""))
         if cid not in self.room.country_assignments:
             raise ValueError(f"Unknown country {cid!r} for scenario {self.room.scenario_id!r}.")
         claim = bool(payload.get("claim", True))
         curr = self.room.country_assignments[cid]
+        if self.room.engine is not None:
+            if not claim:
+                raise ValueError("对局中不能主动放弃国家。")
+            if cid not in self.room.available_countries(self.player_id):
+                raise PermissionError("该国家由在线玩家控制。")
+            if curr != self.player_id:
+                self.room.engine.transfer_country(cid, self.player_id)
+                self.room.country_assignments[cid] = self.player_id
+            return self._snapshot_reply()
         if claim:
             if curr is not None and curr != self.player_id:
                 raise ValueError(f"{cid} is already claimed by another player.")
@@ -473,6 +550,7 @@ class ClientSession:
                 if pid != self.player_id:
                     restored.to_snapshot(viewer_player_id=pid)
             snapshot = restored.to_snapshot(viewer_player_id=self.player_id)
+            snapshot["available_countries"] = self.room.available_countries(self.player_id)
             self.room.engine = engine
             return {"type": "state_snapshot", "state": snapshot,
                     "is_room_host": True, "my_player_id": self.player_id}
@@ -691,7 +769,7 @@ class ClientSession:
             raise ValueError("Invalid resolve_tile_battle payload.")
         if self.room is not None and tile_id in eng.state.combat_sessions:
             raise ValueError(f"Active combat session exists on {tile_id!r}; use combat_finalize instead.")
-        eng.resolve_tile_battle(tile_id, surviving_units)
+        eng.resolve_tile_battle(tile_id, surviving_units, controller=payload.get("controller"))
         return self._snapshot_reply()
 
     def _handle_finish_combat_phase(self, payload: dict | None = None) -> dict:
@@ -984,7 +1062,7 @@ class ClientSession:
         if not isinstance(tid, str) or not isinstance(cid, str):
             raise ValueError("Invalid combat_finalize payload.")
         eng = self._require_country_owner(cid)
-        eng.combat_finalize(tid, country_id=cid)
+        eng.combat_finalize(tid, country_id=cid, controller=payload.get("controller"))
         return self._snapshot_reply()
 
     def _handle_assign_production_unit(self, payload: dict) -> dict:
@@ -1007,6 +1085,16 @@ class ClientSession:
             raise ValueError("Invalid unassign_production_unit payload.")
         eng = self._require_country_owner(cid)
         eng.unassign_production_unit(cid, tid, troop, count)
+        return self._snapshot_reply()
+
+    def _handle_discard_production_unit(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        troop = payload.get("troop")
+        count = payload.get("count", 1)
+        if not isinstance(cid, str) or not isinstance(troop, str) or not isinstance(count, int):
+            raise ValueError("Invalid discard_production_unit payload.")
+        eng = self._require_country_owner(cid)
+        eng.discard_production_unit(cid, troop, count)
         return self._snapshot_reply()
 
     def _handle_finish_production_assignment(self, payload: dict | None = None) -> dict:
@@ -1096,6 +1184,21 @@ async def _perform_handshake(
 
     ws_key = headers.get("sec-websocket-key")
     if not ws_key:
+        request_line = lines[0] if lines else ""
+        parts = request_line.split(" ")
+        method = parts[0].upper() if len(parts) >= 1 else ""
+        path = parts[1].split("?", 1)[0] if len(parts) >= 2 else ""
+        if method in ("GET", "HEAD") and path in ("/health", "/healthz"):
+            body = json.dumps({"status": "ok", "version": __version__}).encode("utf-8")
+            header = (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(header if method == "HEAD" else header + body)
+            await writer.drain()
+            return False
         writer.write(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
         await writer.drain()
         return False
@@ -1127,8 +1230,10 @@ async def _broadcast_room(room: Room, msg_type: str) -> None:
                     peer_writer,
                     {
                         "type": "state_snapshot",
-                        "state": room.engine.state.to_snapshot(viewer_player_id=pid),
+                        "state": room.snapshot(pid),
                         "my_player_id": pid,
+                        "room_id": room.room_id,
+                        "reconnect_token": room.issue_reconnect_token(pid),
                         "is_room_host": (pid == room.host_player_id),
                     },
                 )
@@ -1141,14 +1246,31 @@ async def _broadcast_room(room: Room, msg_type: str) -> None:
             _GLOBAL_ROOMS.remove_client(room, peer_writer)
 
 
+_WS_KEEPALIVE_INTERVAL_SEC = 25.0
+
+
+async def _ws_keepalive_loop(writer: asyncio.StreamWriter) -> None:
+    try:
+        while not writer.is_closing():
+            await asyncio.sleep(_WS_KEEPALIVE_INTERVAL_SEC)
+            if writer.is_closing():
+                break
+            writer.write(encode_ws_frame(0x9, b"hb"))
+            await writer.drain()
+    except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, OSError):
+        pass
+
+
 async def _handle_client(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter
 ) -> None:
     conn_player_id = f"player_{secrets.token_hex(4)}"
     session = ClientSession(player_id=conn_player_id, room_manager=_GLOBAL_ROOMS, writer=writer)
+    keepalive_task: asyncio.Task | None = None
     try:
         if not await _perform_handshake(reader, writer):
             return
+        keepalive_task = asyncio.create_task(_ws_keepalive_loop(writer))
 
         fragments = bytearray()
         while True:
@@ -1208,22 +1330,22 @@ async def _handle_client(
                     continue
 
                 rtype = reply.get("type")
-                if prev_room is not None and prev_room is not session.room and prev_room.clients and prev_room.engine is None:
-                    await _broadcast_room(prev_room, "lobby_state")
+                if prev_room is not None and prev_room is not session.room and prev_room.clients:
+                    await _broadcast_room(prev_room, "state_snapshot" if prev_room.engine else "lobby_state")
                 if rtype in ("state_snapshot", "lobby_state") and session.room is not None:
                     await _broadcast_room(session.room, rtype)
                 elif rtype == "left_room" and prev_room is not None:
                     await _send_ws_json(writer, reply)
-                    if prev_room.clients and prev_room.engine is None:
-                        await _broadcast_room(prev_room, "lobby_state")
                 else:
                     await _send_ws_json(writer, reply)
-    except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+    except (asyncio.IncompleteReadError, ConnectionError):
         pass
     finally:
-        old_room = session._leave_current_room()
-        if old_room is not None and old_room.clients and old_room.engine is None:
-            await _broadcast_room(old_room, "lobby_state")
+        if keepalive_task is not None:
+            keepalive_task.cancel()
+        old_room = session._leave_current_room(reconnecting=True)
+        if old_room is not None and old_room.clients:
+            await _broadcast_room(old_room, "state_snapshot" if old_room.engine else "lobby_state")
         writer.close()
         try:
             await writer.wait_closed()

@@ -621,7 +621,11 @@ func _on_match_state_updated(state: Dictionary) -> void:
 			_bid_by_country[cid] = str(int(state["planning_bids"][cid]))
 		if _bid_input != null and _map != null:
 			_bid_input.text = str(int(_bid_by_country.get(_map.selected_country_id, 0)))
-	if new_phase == "PRODUCTION" and _last_seen_phase.is_empty():
+	if state.get("ownership_changed", false) and new_phase == "PLANNING":
+		for cid in state.get("planning_bids", {}):
+			_bid_by_country[cid] = str(int(state["planning_bids"][cid]))
+		_bid_input.text = str(_bid_by_country.get(_map.selected_country_id, "0"))
+	if new_phase == "PRODUCTION" and (_last_seen_phase.is_empty() or state.get("ownership_changed", false)):
 		var production: Dictionary = {}
 		if drafts.get("production") is Dictionary:
 			production.merge(drafts["production"])
@@ -692,6 +696,88 @@ func _on_match_state_updated(state: Dictionary) -> void:
 		if _bid_round_label != null:
 			_bid_round_label.text = "战略出价：轮次 #%d |" % int(state.get("round_number", 1))
 		_refresh_orders_list()
+	if _map != null and _map.is_multiplayer_match:
+		if state.get("choose_country_on_join", false) or has_node("RejoinPicker"):
+			_show_rejoin_picker()
+	_sync_territory_picker()
+
+
+func _choice_panel(key: String, heading: String) -> VBoxContainer:
+	var overlay := ColorRect.new()
+	overlay.name = key
+	overlay.color = Color("060e16cc")
+	add_child(overlay)
+	overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var center := CenterContainer.new()
+	overlay.add_child(center)
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size.x = 324
+	panel.add_theme_stylebox_override("panel", _box(PANEL_BACKGROUND, PANEL_BORDER, 20.0, 16.0))
+	center.add_child(panel)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 8)
+	panel.add_child(box)
+	box.add_child(_label(heading, 17, TITLE_COLOR))
+	return box
+
+
+func _close_choice(key: String) -> void:
+	var overlay := get_node_or_null(key)
+	if overlay != null:
+		remove_child(overlay)
+		overlay.queue_free()
+
+
+func _show_rejoin_picker() -> void:
+	_close_choice("RejoinPicker")
+	var box := _choice_panel("RejoinPicker", "选择要控制的国家")
+	box.add_child(_label("在线玩家控制的国家不可接管", 12, MUTED_COLOR))
+	for raw in _map.available_countries:
+		var cid := str(raw)
+		var btn := Button.new()
+		btn.text = "%s  ·  %s" % [UNIT_SYMBOLS.COUNTRY_NAMES.get(cid, cid), "切换" if _map.owned_country_ids.has(cid) else "接管"]
+		btn.custom_minimum_size.y = 36
+		btn.pressed.connect(func() -> void:
+			_close_choice("RejoinPicker")
+			_map.claim_active_country(cid)
+			_sync_territory_picker()
+		)
+		box.add_child(btn)
+	var back := Button.new()
+	back.text = "暂时观战" if _map.owned_country_ids.is_empty() else "继续当前国家"
+	back.pressed.connect(func() -> void:
+		_close_choice("RejoinPicker")
+		_sync_territory_picker()
+	)
+	box.add_child(back)
+
+
+func _sync_territory_picker() -> void:
+	_close_choice("TerritoryPicker")
+	if _map == null or has_node("RejoinPicker"):
+		return
+	for tid in _map.combat_sessions:
+		var options: Array = _map.combat_sessions[tid].get("controller_candidates", [])
+		var actor := ""
+		for cid in options:
+			if _map.is_solo_mode or _map.owned_country_ids.has(cid):
+				actor = str(cid)
+				break
+		if actor.is_empty():
+			continue
+		var box := _choice_panel("TerritoryPicker", "选择 %s 的战后归属" % tid)
+		box.add_child(_label("仅可选择在此地有存活陆军的胜方国家", 12, MUTED_COLOR))
+		for cid in options:
+			var target := str(cid)
+			var btn := Button.new()
+			btn.text = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(target, target))
+			btn.custom_minimum_size.y = 40
+			btn.pressed.connect(func() -> void:
+				_map.combat_finalize(str(tid), actor, target)
+			)
+			box.add_child(btn)
+		return
 
 
 func _on_planning_orders_changed(_orders: Array) -> void:
@@ -883,6 +969,20 @@ func _render_merge_selection_controls(hint_text: String) -> void:
 	_orders_list.add_child(_label(hint_text, 11, MUTED_COLOR))
 
 
+func _render_air_undo(country_id: String, carrier: bool) -> void:
+	for action in _map.air_actions:
+		if action.country_id != country_id:
+			continue
+		var uid := str(action.unit_id)
+		var unit: Dictionary = _map.find_unit(country_id, uid)
+		var button := Button.new()
+		var origin := ("舰队 " + str(action.origin)) if carrier else ("空军 " + uid + " · " + str(action.origin))
+		button.text = "%s  %s → %s" % ["撤回派遣" if carrier else "撤回着陆", origin, unit.get("tile_id", "")]
+		button.add_theme_font_size_override("font_size", 12)
+		button.pressed.connect(_map.undo_air_action.bind(uid))
+		_orders_list.add_child(button)
+
+
 func _refresh_orders_list() -> void:
 	if _orders_list == null or _map == null:
 		return
@@ -1066,6 +1166,7 @@ func _refresh_orders_list() -> void:
 		var air_lbl := _label("1. 空军着陆（距离≤2）：%s" % ("待着陆 " + ", ".join(pending_air) if not pending_air.is_empty() else "已完成"), 12, Color("ffd43b") if not pending_air.is_empty() else Color("8ce99a"))
 		air_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		_orders_list.add_child(air_lbl)
+		_render_air_undo(my_cid, false)
 
 		_render_refit_deployments(my_cid, deps_c)
 
@@ -1092,6 +1193,7 @@ func _refresh_orders_list() -> void:
 		if _confirm_planning_button != null:
 			_confirm_planning_button.disabled = false
 			_apply_phase_confirm_button("完成", "所有玩家确认后结束舰载机阶段并放置冲突标记")
+		_render_air_undo(my_cid, true)
 		var tip := _label("点击下方可用舰队快速定位，再点击相邻一格地块生成舰载机", 12, MUTED_COLOR)
 		tip.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		_orders_list.add_child(tip)
@@ -2001,6 +2103,8 @@ func _add_top_strip(parent: VBoxContainer) -> void:
 	var game_popup: PopupMenu = _game_menu.get_popup()
 	game_popup.add_item("存档…", 0)
 	game_popup.add_item("快速存档  (F5)", 1)
+	if _map != null and _map.is_multiplayer_match:
+		game_popup.add_item("选择或接管国家…", 3)
 	game_popup.add_separator()
 	game_popup.add_item("返回主界面", 2)
 	game_popup.id_pressed.connect(func(id: int) -> void:
@@ -2011,6 +2115,8 @@ func _add_top_strip(parent: VBoxContainer) -> void:
 				_quick_save()
 			2:
 				_show_return_menu_confirm()
+			3:
+				_show_rejoin_picker()
 	)
 	_refresh_save_menu_state()
 
@@ -2359,6 +2465,9 @@ func _make_battle_report_card(rep: Dictionary) -> PanelContainer:
 
 	var stage_lbl := _label("[%s]" % stage, 11, MUTED_COLOR)
 	top_row.add_child(stage_lbl)
+	if rep.get("captured_by") != null:
+		var owner := str(rep["captured_by"])
+		box.add_child(_label("战后控制国  %s" % UNIT_SYMBOLS.COUNTRY_NAMES.get(owner, owner), 12, TITLE_COLOR))
 
 	var part_units: Variant = rep.get("participating_units", null)
 	var cas_units: Variant = rep.get("casualties", null)
@@ -2426,6 +2535,31 @@ func _make_battle_report_card(rep: Dictionary) -> PanelContainer:
 	return card
 
 
+func _round_casualty_label(round_number: int, reports: Array) -> Label:
+	var axis := 0
+	var allies := 0
+	var totals: Dictionary = _map.casualty_totals.get(str(round_number), {})
+	if not totals.is_empty():
+		axis = int(totals["axis"])
+		allies = int(totals["allies"])
+	# Older saves only have the individual reports.
+	for report in (reports if totals.is_empty() else []):
+		var losses: Variant = report.get("casualties")
+		if not losses is Dictionary:
+			continue
+		for cid in losses:
+			if not losses[cid] is Dictionary:
+				continue
+			for amount in losses[cid].values():
+				if cid in ["GER", "ITA", "JPN"]:
+					axis += int(amount)
+				elif cid in ["SOV", "USA", "UK", "CHN"]:
+					allies += int(amount)
+	var summary := _label("本轮总伤亡    轴心国 %d    同盟国 %d" % [axis, allies], 14, TITLE_COLOR)
+	summary.tooltip_text = "按本轮损失单位数汇总，旧档缺少统计时按战报计算"
+	return summary
+
+
 func _refresh_battle_reports() -> void:
 	if _map == null:
 		return
@@ -2448,6 +2582,13 @@ func _refresh_battle_reports() -> void:
 			history_by_round[rep_round].append(rep)
 			history_total += 1
 
+	# Stranded aircraft and unguarded transports can be lost outside a battle.
+	for key in _map.casualty_totals:
+		var number := int(key)
+		var totals: Dictionary = _map.casualty_totals[key]
+		if number < cur_round and not history_by_round.has(number) and (int(totals.axis) + int(totals.allies) > 0):
+			history_by_round[number] = []
+
 	if _battle_report_btn != null:
 		_battle_report_btn.text = "战报 (%d)" % current_reports.size()
 		_battle_report_btn.tooltip_text = "当前第 %d 轮：%d 条 ｜ 历史归档：%d 条" % [cur_round, current_reports.size(), history_total]
@@ -2467,13 +2608,14 @@ func _refresh_battle_reports() -> void:
 	if _battle_report_tab == "current":
 		var round_hdr := _label("第 %d 轮 · 当前战报" % cur_round, 12, MUTED_COLOR)
 		_battle_report_list.add_child(round_hdr)
+		_battle_report_list.add_child(_round_casualty_label(cur_round, current_reports))
 		if current_reports.is_empty():
 			_battle_report_list.add_child(_label("本轮暂无冲突战报", 12, MUTED_COLOR))
 			return
 		for idx in range(current_reports.size() - 1, -1, -1):
 			_battle_report_list.add_child(_make_battle_report_card(current_reports[idx]))
 	else:
-		if history_total == 0:
+		if history_by_round.is_empty():
 			_battle_report_list.add_child(_label("暂无历史归档战报（每进入新一大轮自动归档）", 12, MUTED_COLOR))
 			return
 		var rounds: Array = history_by_round.keys()
@@ -2484,6 +2626,7 @@ func _refresh_battle_reports() -> void:
 			var r_list: Array = history_by_round[r_val]
 			var arch_hdr := _label("── 第 %d 轮归档 (%d 条) ──" % [r_num, r_list.size()], 12, TITLE_COLOR)
 			_battle_report_list.add_child(arch_hdr)
+			_battle_report_list.add_child(_round_casualty_label(r_num, r_list))
 			for idx in range(r_list.size() - 1, -1, -1):
 				_battle_report_list.add_child(_make_battle_report_card(r_list[idx]))
 
@@ -3889,8 +4032,9 @@ func _render_production_assignment_panel(cid: String) -> void:
 				break
 
 	var troop_names := {"inf": "步兵", "art": "炮兵", "arm": "坦克", "ftr": "战斗机", "bmr": "轰炸机", "SS": "潜艇", "CR": "巡洋", "CV": "航母", "BB": "战列"}
-	var pool_row := HBoxContainer.new()
-	pool_row.add_theme_constant_override("separation", 4)
+	var pool_row := HFlowContainer.new()
+	pool_row.add_theme_constant_override("h_separation", 4)
+	pool_row.add_theme_constant_override("v_separation", 4)
 	_orders_list.add_child(pool_row)
 	if remaining == 0:
 		pool_row.add_child(_label("本国待分配单位：已全部放置", 11, Color("8ce99a")))
@@ -3911,17 +4055,41 @@ func _render_production_assignment_panel(cid: String) -> void:
 			)
 			pool_row.add_child(btn)
 
+		var sel_for_discard := str(_map.selected_production_troop)
+		if not sel_for_discard.is_empty() and int(pool_c.get(sel_for_discard, 0)) > 0:
+			var discard_row := HBoxContainer.new()
+			discard_row.add_theme_constant_override("separation", 6)
+			_orders_list.add_child(discard_row)
+			var d_troop := sel_for_discard
+			var d_label := str(troop_names.get(d_troop, d_troop))
+			var discard_btn := Button.new()
+			discard_btn.text = "销毁 1 个%s（无地可放时使用）" % d_label
+			discard_btn.custom_minimum_size = Vector2(0.0, 22.0)
+			discard_btn.add_theme_font_size_override("font_size", 10)
+			discard_btn.add_theme_color_override("font_color", Color("ff8787"))
+			discard_btn.tooltip_text = "手动销毁 1 个当前选中的待分配单位（不退还资源，防止无地分配卡死）"
+			discard_btn.pressed.connect(func() -> void:
+				_show_discard_production_dialog(d_troop, d_label)
+			)
+			discard_row.add_child(discard_btn)
+
 	var deps_c: Dictionary = _map.pending_deployments.get(cid, {})
 	var prod_tiles: Array[Dictionary] = _map.get_producible_tiles_for(cid)
+	if cid == "CHN":
+		_orders_list.add_child(_label("步兵分配后立即部署，确认前可撤回", 11, TITLE_COLOR))
 	var sel_troop := str(_map.selected_production_troop)
 	for tile in prod_tiles:
 		var tid := str(tile["id"])
 		var econ: Dictionary = tile.get("economy", {})
 		var limit := int(econ.get("production_unit_limit", econ.get("victory_points", 0)))
 		var is_industrial := bool(econ.get("can_produce_units", false))
+		if cid == "CHN" and not is_industrial:
+			limit = int(econ.get("victory_points", 0))
 		var can_place_here := is_industrial or (cid == "CHN" and sel_troop == "inf" and int(econ.get("victory_points", 0)) > 0)
 		var port_ok: bool = _map.has_production_port(tid, sel_troop)
-		var t_deps: Dictionary = deps_c.get(tid, {})
+		var t_deps: Dictionary = deps_c.get(tid, {}).duplicate()
+		if cid == "CHN" and _map.mobilized_infantry.has(tid):
+			t_deps["inf"] = int(_map.mobilized_infantry[tid])
 		var cur := 0
 		var parts := []
 		for tk in t_deps:
@@ -3969,6 +4137,67 @@ func _render_production_assignment_panel(cid: String) -> void:
 		var is_locked: bool = _map.phase_confirmations.has(cid)
 		_confirm_planning_button.disabled = (not is_locked) and (remaining > 0)
 		_apply_phase_confirm_button("确认分配", "所有国家分配完毕并确认后进入下一轮")
+
+
+func _show_discard_production_dialog(troop: String, troop_label: String) -> void:
+	if _map == null:
+		return
+	var existing := get_node_or_null("DiscardProductionDialog")
+	if existing != null:
+		existing.queue_free()
+
+	var overlay := ColorRect.new()
+	overlay.name = "DiscardProductionDialog"
+	overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+	overlay.color = Color(0.02, 0.04, 0.06, 0.55)
+	overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+	add_child(overlay)
+
+	var center := CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	overlay.add_child(center)
+
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size = Vector2(360.0, 0.0)
+	panel.add_theme_stylebox_override("panel", _box(PANEL_BACKGROUND, Color("ff8787"), 16.0, 14.0))
+	center.add_child(panel)
+
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 10)
+	panel.add_child(box)
+
+	var title := _label("确认销毁待分配单位", 16, Color("ff8787"))
+	box.add_child(title)
+
+	var desc := _label(
+		"确定要销毁 1 个待分配的「%s」吗？\n不退还已消耗资源，仅用于无合法地块可放置时解除卡死。" % troop_label,
+		12,
+		TEXT_COLOR
+	)
+	desc.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	box.add_child(desc)
+
+	var btns := HBoxContainer.new()
+	btns.alignment = BoxContainer.ALIGNMENT_END
+	btns.add_theme_constant_override("separation", 8)
+	box.add_child(btns)
+
+	var cancel_btn := Button.new()
+	cancel_btn.text = "取消"
+	cancel_btn.custom_minimum_size = Vector2(72.0, 28.0)
+	cancel_btn.pressed.connect(func() -> void: overlay.queue_free())
+	btns.add_child(cancel_btn)
+
+	var ok_btn := Button.new()
+	ok_btn.text = "确认销毁"
+	ok_btn.custom_minimum_size = Vector2(88.0, 28.0)
+	ok_btn.add_theme_color_override("font_color", Color("ff8787"))
+	ok_btn.pressed.connect(func() -> void:
+		_map.discard_production_unit(troop, 1)
+		overlay.queue_free()
+	)
+	btns.add_child(ok_btn)
+	_animate_popup_in(panel)
 
 
 func _render_morale_penalties_panel(cid: String) -> void:

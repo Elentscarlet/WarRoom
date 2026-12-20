@@ -148,6 +148,7 @@ def serialize_match_state(
             cid: list(states) for cid, states in state.movement_order_states.items()
         },
         "movement_turn_index": int(state.movement_turn_index),
+        "air_actions": [list(entry) for entry in state.air_actions],
         "carrier_pending_fleets": [[cid, uid] for cid, uid in state.carrier_pending_fleets],
         "round_casualties": {
             cid: {k: int(v) for k, v in cmap.items()}
@@ -166,8 +167,10 @@ def serialize_match_state(
         "round_traded_countries": list(state.round_traded_countries),
         "phase_confirmations": list(state.phase_confirmations),
         "battle_reports": list(state.battle_reports),
+        "casualty_history": state.casualty_history,
         "production_orders": {cid: dict(od) for cid, od in state.production_orders.items()},
         "production_assigning": bool(state.production_assigning),
+        "mobilized_infantry": dict(state.mobilized_infantry),
         "production_pool": {
             cid: {k: int(v) for k, v in pmap.items()}
             for cid, pmap in state.production_pool.items()
@@ -365,6 +368,7 @@ def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]
             for cid, states in (raw.get("movement_order_states") or {}).items()
         },
         movement_turn_index=int(raw.get("movement_turn_index", 0)),
+        air_actions=tuple((str(cid), str(uid), str(origin)) for cid, uid, origin in raw.get("air_actions", [])),
         carrier_pending_fleets=tuple(
             (str(pair[0]), str(pair[1]))
             for pair in (raw.get("carrier_pending_fleets") or ())
@@ -392,10 +396,15 @@ def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]
         round_traded_countries=tuple(str(x) for x in (raw.get("round_traded_countries") or ())),
         phase_confirmations=tuple(str(x) for x in (raw.get("phase_confirmations") or ())),
         battle_reports=tuple(dict(x) for x in (raw.get("battle_reports") or ())),
+        casualty_history={
+            str(int(number)): {side: int(totals[side]) for side in ("axis", "allies")}
+            for number, totals in raw.get("casualty_history", {}).items()
+        },
         production_orders={
             str(cid): dict(od) for cid, od in (raw.get("production_orders") or {}).items()
         },
         production_assigning=bool(raw.get("production_assigning", False)),
+        mobilized_infantry=dict(raw.get("mobilized_infantry", {})),
         production_pool={
             str(cid): {str(k): int(v) for k, v in pmap.items()}
             for cid, pmap in (raw.get("production_pool") or {}).items()
@@ -449,6 +458,26 @@ def _validate_state(state: MatchState) -> None:
     if state.round_state.round_number < 1 or any(t.id != tid for tid, t in state.tiles.items()):
         raise ValueError("存档轮次或地块编号无效。")
     claimed = set()
+    recorded_air = set()
+    unavailable_fleets = set(state.carrier_pending_fleets)
+    for cid, uid, origin in state.air_actions:
+        air = state.units.get((cid, uid))
+        if air is None or air.unit_type != UnitType.AIR_FORCE or (cid, uid) in recorded_air:
+            raise ValueError("存档空军撤回记录无效。")
+        recorded_air.add((cid, uid))
+        if phase == Phase.CARRIER_AIRCRAFT:
+            fleet = state.units.get((cid, origin))
+            if (not air.is_carrier_air or fleet is None or not fleet.strength.get("CV")
+                    or (cid, origin) in unavailable_fleets):
+                raise ValueError("存档舰载机派遣记录无效。")
+            unavailable_fleets.add((cid, origin))
+        elif phase != Phase.REFIT_DEPLOY or air.used or air.is_carrier_air or origin not in state.tiles:
+            raise ValueError("存档空军着陆记录无效。")
+    for tid, uid in state.mobilized_infantry.items():
+        unit = state.units.get(("CHN", uid))
+        if (phase != Phase.PRODUCTION or not state.production_assigning or unit is None
+                or unit.tile_id != tid or set(unit.strength) != {"inf"}):
+            raise ValueError("存档中国动员部队数据不一致。")
     for tid, tile in state.tiles.items():
         if tile.original_country_id is not None and tile.original_country_id not in countries:
             raise ValueError(f"存档地块 {tid} 的原始所属国家不存在。")

@@ -27,6 +27,10 @@ var _loaded_drafts: Dictionary = {}
 var is_room_host := true
 var my_player_id := ""
 var owned_country_ids: Array[String] = []
+var available_countries: Array = []
+var mobilized_infantry: Dictionary = {}
+var casualty_totals: Dictionary = {}
+var _requested_country := ""
 var combat_sessions: Dictionary = {}
 var game_winner := ""
 var game_over_reason := ""
@@ -42,6 +46,7 @@ var server_planning_orders: Dictionary = {}
 var movement_order_states: Dictionary = {}
 var movement_pin_info: Dictionary = {}
 var carrier_pending_fleets: Array = []
+var air_actions: Array = []
 var refit_pending_air: Array = []
 var round_casualties: Dictionary = {}
 var phase_confirmations: Array = []
@@ -345,6 +350,8 @@ func _enter_tree() -> void:
 	if tree != null and tree.has_meta("multiplayer_client"):
 		var shared_client: Variant = tree.get_meta("multiplayer_client")
 		if shared_client is Node and is_instance_valid(shared_client):
+			if _game_client != shared_client and _game_client.get_parent() == null:
+				_game_client.free()
 			_game_client = shared_client
 			is_solo_mode = false
 			is_multiplayer_match = true
@@ -616,9 +623,9 @@ func combat_repair_unit(
 		_game_client.combat_repair_unit(country_id, tile_id, troop, stance, resource)
 
 
-func combat_finalize(tile_id: String, country_id: String = "") -> void:
+func combat_finalize(tile_id: String, country_id: String = "", controller: String = "") -> void:
 	if _game_client != null:
-		_game_client.combat_finalize(tile_id, country_id)
+		_game_client.combat_finalize(tile_id, country_id, controller)
 
 
 func resolve_tile_battle(tile_id: String, surviving_units: Array) -> void:
@@ -697,6 +704,16 @@ const COUNTRY_FOCUS_TILES := {
 	"CHN": "C1",
 }
 
+func claim_active_country(cid: String) -> void:
+	if not is_multiplayer_match or not available_countries.has(cid):
+		return
+	if owned_country_ids.has(cid):
+		switch_solo_country(cid)
+	else:
+		_requested_country = cid
+		_game_client.select_room_country(cid, true)
+
+
 func switch_solo_country(country_id: String) -> bool:
 	if selected_country_id.is_empty():
 		return false
@@ -753,6 +770,10 @@ func _focus_country(country_id: String, focus_tile_id: String) -> bool:
 
 func _on_match_state_received(state: Dictionary) -> void:
 	var initial_snapshot := match_version == 0
+	var previous_owned := owned_country_ids.duplicate()
+	available_countries = state.get("available_countries", [])
+	mobilized_infantry = state.get("mobilized_infantry", {})
+	casualty_totals = state.get("casualty_totals", {})
 	var prev_round := current_round
 	var prev_phase := current_phase
 	match_version = int(state.get("version", 0))
@@ -803,6 +824,7 @@ func _on_match_state_received(state: Dictionary) -> void:
 	active_movement_country = str(active_mv) if active_mv != null else ""
 	var raw_carrier: Variant = state.get("carrier_pending_fleets", [])
 	carrier_pending_fleets = raw_carrier if raw_carrier is Array else []
+	air_actions = state.get("air_actions", [])
 	var raw_refit: Variant = state.get("refit_pending_air", [])
 	refit_pending_air = raw_refit if raw_refit is Array else []
 	var raw_cas: Variant = state.get("round_casualties", {})
@@ -849,6 +871,18 @@ func _on_match_state_received(state: Dictionary) -> void:
 					owned_country_ids.append(str(cid_k))
 		if not owned_country_ids.is_empty() and not owned_country_ids.has(selected_country_id):
 			selected_country_id = owned_country_ids[0]
+		if owned_country_ids.is_empty():
+			selected_country_id = ""
+		if owned_country_ids.has(_requested_country):
+			selected_country_id = _requested_country
+			_requested_country = ""
+		if previous_owned != owned_country_ids and not initial_snapshot:
+			state["ownership_changed"] = true
+			for cid in owned_country_ids:
+				if not previous_owned.has(cid):
+					var restored: Array[Dictionary] = []
+					restored.assign(server_planning_orders.get(cid, []))
+					_planning_orders_by_country[cid] = restored
 	elif is_loading_solo_save:
 		is_loading_solo_save = false
 		var raw_c_solo: Variant = state.get("countries", {})
@@ -959,6 +993,8 @@ func _on_match_state_received(state: Dictionary) -> void:
 					_refresh_tile_style(tid_s)
 			queue_redraw()
 			_screen_labels.queue_redraw()
+	if state.get("ownership_changed", false) and not selected_country_id.is_empty():
+		country_selected.emit(selected_country_id)
 	match_state_updated.emit(state)
 
 
@@ -1025,6 +1061,7 @@ func _sync_units_from_server(raw_units: Dictionary) -> void:
 
 
 func _on_match_request_failed(message: String) -> void:
+	_requested_country = ""
 	push_error("Match request failed: %s" % message)
 	match_error.emit(message)
 
@@ -1991,6 +2028,11 @@ func get_refit_pending_air_entry(country_id: String, unit_id: String) -> Diction
 	return {}
 
 
+func undo_air_action(unit_id: String) -> void:
+	if current_phase in ["CARRIER_AIRCRAFT", "REFIT_DEPLOY"] and not selected_country_id.is_empty():
+		_game_client.undo_air_action(selected_country_id, unit_id)
+
+
 func land_air_unit(unit_id: String, to_tile_id: String) -> void:
 	if current_phase == "REFIT_DEPLOY" and not selected_country_id.is_empty():
 		_game_client.land_air_unit(selected_country_id, unit_id, to_tile_id)
@@ -2087,6 +2129,11 @@ func assign_production_unit(tile_id: String, troop: String, count: int = 1) -> v
 func unassign_production_unit(tile_id: String, troop: String, count: int = 1) -> void:
 	if current_phase == "PRODUCTION" and not selected_country_id.is_empty():
 		_game_client.unassign_production_unit(selected_country_id, tile_id, troop, count)
+
+
+func discard_production_unit(troop: String, count: int = 1) -> void:
+	if current_phase == "PRODUCTION" and not selected_country_id.is_empty():
+		_game_client.discard_production_unit(selected_country_id, troop, count)
 
 
 func finish_production_assignment() -> void:

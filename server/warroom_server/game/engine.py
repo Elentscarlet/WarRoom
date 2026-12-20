@@ -19,7 +19,7 @@ from .combat_session import (
     tally_surviving_units as _tally_surviving_units,
 )
 from .economy import settle_economy as _settle_economy
-from .models import CountryStatus, Resources, UnitType
+from .models import CountryStatus, Resources, Unit, UnitType
 from .movement import (
     activate_neutral_if_invaded as _activate_neutral_if_invaded,
     are_enemies as _are_enemies,
@@ -27,6 +27,7 @@ from .movement import (
     execute_movement_order as _execute_movement_order,
     finish_carrier_phase as _finish_carrier_phase,
     next_active_movement_index as _next_active_movement_index,
+    _next_unit_id,
     pending_carrier_fleets as _pending_carrier_fleets,
     resolve_movement as _resolve_movement,
     skip_movement_order as _skip_movement_order,
@@ -47,6 +48,7 @@ from .morale import (
 from .production import (
     apply_production_orders as _apply_production_orders,
     assign_production_unit as _assign_production_unit,
+    discard_production_unit as _discard_production_unit,
     execute_trade as _execute_trade,
     unassign_production_unit as _unassign_production_unit,
     validate_production_order as _validate_production_order,
@@ -63,6 +65,12 @@ from .refit import (
 from .state import MatchState
 
 
+class TerritoryChoiceRequired(ValueError):
+    def __init__(self, candidates: list[str]):
+        self.candidates = candidates
+        super().__init__("请选择控制该地块的国家：" + "、".join(candidates))
+
+
 class GameEngine:
     """Authoritative single-match state machine."""
 
@@ -72,6 +80,11 @@ class GameEngine:
     @property
     def state(self) -> MatchState:
         return self._state
+
+    def transfer_country(self, cid: str, player_id: str) -> None:
+        countries = dict(self._state.countries)
+        countries[cid] = replace(countries[cid], player_id=player_id)
+        self._state = replace(self._state, countries=countries, version=self._state.version + 1)
 
     @classmethod
     def from_scenario(
@@ -155,6 +168,16 @@ class GameEngine:
             pact_active=self._state.pact_active,
             scenario_id=self._state.scenario_id,
         )
+        pending_carrier = (
+            _pending_carrier_fleets(result.units)
+            if result.round_state.phase == Phase.CARRIER_AIRCRAFT
+            else ()
+        )
+        next_confs = (
+            self._auto_carrier_confirmations(result.round_state.phase, pending_carrier)
+            if result.round_state.phase == Phase.CARRIER_AIRCRAFT
+            else ()
+        )
         self._state = replace(
             self._state,
             version=self._state.version + 1,
@@ -164,11 +187,8 @@ class GameEngine:
             units=result.units,
             movement_log=result.movement_log,
             movement_turn_index=len(self._state.turn_order),
-            carrier_pending_fleets=(
-                _pending_carrier_fleets(result.units)
-                if result.round_state.phase == Phase.CARRIER_AIRCRAFT
-                else ()
-            ),
+            carrier_pending_fleets=pending_carrier,
+            phase_confirmations=next_confs,
         )
         return self._state
 
@@ -391,7 +411,7 @@ class GameEngine:
                     )
 
     def resolve_tile_battle(
-        self, tile_id: str, surviving_units: list[dict]
+        self, tile_id: str, surviving_units: list[dict], *, controller: str | None = None
     ) -> MatchState:
         tile = self._state.tiles.get(tile_id)
         if tile is None:
@@ -478,7 +498,7 @@ class GameEngine:
             for i in range(len(present))
             for j in range(i + 1, len(present))
         )
-        army_present = list({
+        army_present = sorted({
             cid
             for (cid, _), u in next_units.items()
             if u.tile_id == tile_id
@@ -496,6 +516,7 @@ class GameEngine:
             for cid, t_map in self._state.pending_deployments.items()
         }
         next_pact_active = self._state.pact_active
+        captured_by = None
         if not tile.is_sea and not has_ground_conflict and army_present:
             current_owner = next(
                 (cid for cid, c in next_countries.items() if tile_id in c.tile_ids),
@@ -519,10 +540,15 @@ class GameEngine:
                 )
                 if can_restore_orig:
                     new_owner = orig_cid
-                elif orig_cid in army_present:
-                    new_owner = orig_cid
-                else:
+                elif len(army_present) == 1:
                     new_owner = army_present[0]
+                elif controller is None:
+                    raise TerritoryChoiceRequired(army_present)
+                elif controller not in army_present:
+                    raise ValueError("只有拥有存活陆军的胜方国家可以接管地块。")
+                else:
+                    new_owner = controller
+                captured_by = new_owner
 
                 for cid, country in list(next_countries.items()):
                     if cid != new_owner and tile_id in country.tile_ids:
@@ -604,6 +630,7 @@ class GameEngine:
                 "participating_units": battle_participating_units,
                 "casualties": battle_casualties,
                 "remaining_units": battle_remaining_units,
+                "captured_by": captured_by,
                 "summary": ("伤亡 " + "；".join(cas_summary_parts)) if cas_summary_parts else "双方无伤亡",
             }
             next_reports = (*next_reports, battle_report)
@@ -832,6 +859,41 @@ class GameEngine:
         )
         return self._state
 
+    def _without_air_actions(self, country_id: str, *unit_ids: str) -> tuple[tuple[str, str, str], ...]:
+        return tuple(a for a in self._state.air_actions if a[0] != country_id or a[1] not in unit_ids)
+
+    def undo_air_action(self, country_id: str, unit_id: str) -> MatchState:
+        state = self._state
+        key = country_id, unit_id
+        origin = next((src for cid, uid, src in state.air_actions if (cid, uid) == key), None)
+        unit = state.units.get(key)
+        if origin is None or unit is None or unit.unit_type != UnitType.AIR_FORCE:
+            raise ValueError("该空军没有可撤回的操作。")
+        units, countries = dict(state.units), dict(state.countries)
+        tiles, pending = state.tiles, state.carrier_pending_fleets
+        if state.round_state.phase == Phase.REFIT_DEPLOY and not unit.used and origin in tiles:
+            units[key] = replace(unit, tile_id=origin, used=True)
+            tiles = _update_conflict_markers(
+                tiles, units, countries, pact_active=state.pact_active, ignore_used_air=True
+            )
+        elif state.round_state.phase == Phase.CARRIER_AIRCRAFT and unit.is_carrier_air:
+            fleet_key = country_id, origin
+            if fleet_key not in units or fleet_key in pending or not units[fleet_key].strength.get("CV"):
+                raise ValueError("找不到对应的航母舰队。")
+            del units[key]
+            country = countries[country_id]
+            countries[country_id] = replace(country, unit_ids=[u for u in country.unit_ids if u != unit_id])
+            pending = (*pending, fleet_key)
+        else:
+            raise ValueError("当前阶段无法撤回该操作。")
+        self._state = replace(
+            state, version=state.version + 1, units=units, countries=countries,
+            tiles=tiles, carrier_pending_fleets=pending,
+            air_actions=self._without_air_actions(country_id, unit_id),
+            phase_confirmations=tuple(c for c in state.phase_confirmations if c != country_id),
+        )
+        return self._state
+
     def land_air_unit(
         self, country_id: str, unit_id: str, to_tile_id: str
     ) -> MatchState:
@@ -854,6 +916,8 @@ class GameEngine:
         )
         self._state = replace(
             self._state,
+            air_actions=(*self._state.air_actions, (country_id, unit_id, self._state.units[country_id, unit_id].tile_id)),
+            phase_confirmations=tuple(c for c in self._state.phase_confirmations if c != country_id),
             version=self._state.version + 1,
             tiles=next_tiles,
             units=next_units,
@@ -877,6 +941,7 @@ class GameEngine:
         )
         self._state = replace(
             self._state,
+            air_actions=self._without_air_actions(country_id, source_unit_id, target_unit_id),
             version=self._state.version + 1,
             countries=next_countries,
             units=next_units,
@@ -900,6 +965,7 @@ class GameEngine:
         )
         self._state = replace(
             self._state,
+            air_actions=self._without_air_actions(country_id, source_unit_id),
             version=self._state.version + 1,
             countries=next_countries,
             units=next_units,
@@ -968,6 +1034,7 @@ class GameEngine:
         )
         self._state = replace(
             self._state,
+            air_actions=self._without_air_actions(country_id, target_unit_id),
             version=self._state.version + 1,
             units=next_units,
             pending_deployments=next_deps,
@@ -988,11 +1055,16 @@ class GameEngine:
         )
         self._state = replace(
             self._state,
+            air_actions=(),
             version=self._state.version + 1,
             round_state=next_round,
             countries=next_countries,
             units=next_units,
             round_casualties={},
+            casualty_history={
+                **self._state.casualty_history,
+                str(self._state.round_state.round_number): self._state.casualty_totals(),
+            },
             round_lost_tile_vp={},
             round_extra_stress={},
             round_neutral_defense_units=(),
@@ -1253,6 +1325,46 @@ class GameEngine:
             player_id, next_round, next_countries
         )
 
+    def _production_allocations(self, country_id: str, tile_id: str) -> dict:
+        if not self._state.production_assigning:
+            raise ValueError("Not currently assigning produced units.")
+        # Include already mobilized infantry when checking capacity and undoing an assignment.
+        deps = dict(self._state.pending_deployments)
+        uid = self._state.mobilized_infantry.get(tile_id)
+        if country_id == "CHN" and uid is not None:
+            china = dict(deps.get("CHN", {}))
+            china[tile_id] = {**china.get(tile_id, {}), "inf": self._state.units["CHN", uid].strength["inf"]}
+            deps["CHN"] = china
+        return deps
+
+    def _commit_allocations(self, pool: dict, deps: dict, country_id: str, tile_id: str) -> MatchState:
+        state = self._state
+        countries, units = dict(state.countries), dict(state.units)
+        mobilized = dict(state.mobilized_infantry)
+        if country_id == "CHN":
+            china = countries["CHN"]
+            allocation = deps["CHN"].get(tile_id, {})
+            count = allocation.pop("inf", 0)
+            if not allocation:
+                deps["CHN"].pop(tile_id, None)
+            uid = mobilized.get(tile_id)
+            if count:
+                if uid is None:
+                    uid = _next_unit_id(china)
+                    mobilized[tile_id] = uid
+                    china = replace(china, unit_ids=[*china.unit_ids, uid])
+                units["CHN", uid] = Unit(uid, tile_id, UnitType.ARMY, {"inf": count}, False)
+            elif uid is not None:
+                del units["CHN", uid], mobilized[tile_id]
+                china = replace(china, unit_ids=[u for u in china.unit_ids if u != uid])
+            countries["CHN"] = china
+        self._state = replace(
+            state, version=state.version + 1, production_pool=pool, pending_deployments=deps,
+            countries=countries, units=units, mobilized_infantry=mobilized,
+            phase_confirmations=tuple(c for c in state.phase_confirmations if c != country_id),
+        )
+        return self._state
+
     def assign_production_unit(
         self, country_id: str, tile_id: str, troop: str, count: int = 1
     ) -> MatchState:
@@ -1261,19 +1373,13 @@ class GameEngine:
             self._state.countries,
             self._state.tiles,
             self._state.production_pool,
-            self._state.pending_deployments,
+            self._production_allocations(country_id, tile_id),
             country_id,
             tile_id,
             troop,
             count,
         )
-        self._state = replace(
-            self._state,
-            version=self._state.version + 1,
-            production_pool=next_pool,
-            pending_deployments=next_deps,
-        )
-        return self._state
+        return self._commit_allocations(next_pool, next_deps, country_id, tile_id)
 
     def unassign_production_unit(
         self, country_id: str, tile_id: str, troop: str, count: int = 1
@@ -1281,9 +1387,23 @@ class GameEngine:
         next_pool, next_deps = _unassign_production_unit(
             self._state.round_state,
             self._state.production_pool,
-            self._state.pending_deployments,
+            self._production_allocations(country_id, tile_id),
             country_id,
             tile_id,
+            troop,
+            count,
+        )
+        return self._commit_allocations(next_pool, next_deps, country_id, tile_id)
+
+    def discard_production_unit(
+        self, country_id: str, troop: str, count: int = 1
+    ) -> MatchState:
+        if not self._state.production_assigning:
+            raise ValueError("Not currently assigning produced units.")
+        next_pool = _discard_production_unit(
+            self._state.round_state,
+            self._state.production_pool,
+            country_id,
             troop,
             count,
         )
@@ -1291,7 +1411,6 @@ class GameEngine:
             self._state,
             version=self._state.version + 1,
             production_pool=next_pool,
-            pending_deployments=next_deps,
         )
         return self._state
 
@@ -1356,6 +1475,7 @@ class GameEngine:
             tiles=refreshed_tiles,
             production_orders={},
             production_assigning=False,
+            mobilized_infantry={},
             production_pool={},
             round_traded_countries=(),
             phase_confirmations=(),
@@ -1535,6 +1655,8 @@ class GameEngine:
         session = self._state.combat_sessions.get(tile_id)
         if session is None:
             raise ValueError(f"No active combat session on {tile_id!r}.")
+        if session.get("controller_candidates"):
+            raise ValueError("战斗已进入归属选择阶段，不能再修理。")
         next_session, next_countries = _repair_combat_unit(
             session,
             country_id,
@@ -1554,7 +1676,9 @@ class GameEngine:
         )
         return self._state
 
-    def combat_finalize(self, tile_id: str, country_id: str | None = None) -> MatchState:
+    def combat_finalize(
+        self, tile_id: str, country_id: str | None = None, *, controller: str | None = None
+    ) -> MatchState:
         session = self._state.combat_sessions.get(tile_id)
         if session is None:
             raise ValueError(f"No active combat session on {tile_id!r}.")
@@ -1585,8 +1709,23 @@ class GameEngine:
                 combat_sessions=next_sessions,
             )
             return self._state
+        candidates = session.get("controller_candidates", ())
+        if controller is not None:
+            if country_id not in candidates or controller not in candidates:
+                raise ValueError("只有胜方参战陆军所属玩家可以选择地块归属。")
+        elif candidates:
+            raise ValueError("等待胜方选择地块归属。")
         surviving = _tally_surviving_units(session)
-        resolved_state = self.resolve_tile_battle(tile_id, surviving)
+        try:
+            resolved_state = self.resolve_tile_battle(tile_id, surviving, controller=controller)
+        except TerritoryChoiceRequired as choice:
+            pending = dict(session, repair_confirmations=rep_confs,
+                           controller_candidates=choice.candidates, note="等待胜方选择地块归属")
+            self._state = replace(
+                self._state, version=self._state.version + 1,
+                combat_sessions={**self._state.combat_sessions, tile_id: pending},
+            )
+            return self._state
         next_sessions = dict(resolved_state.combat_sessions)
         next_sessions.pop(tile_id, None)
         self._state = replace(resolved_state, combat_sessions=next_sessions)
@@ -1672,6 +1811,7 @@ class GameEngine:
             player_id,
             pact_active=self._state.pact_active,
         )
+        air_id = updated_countries[country_id].unit_ids[-1]
         self._state = replace(
             self._state,
             version=self._state.version + 1,
@@ -1680,6 +1820,8 @@ class GameEngine:
             tiles=updated_tiles,
             units=updated_units,
             carrier_pending_fleets=remaining,
+            air_actions=(*self._state.air_actions, (country_id, air_id, fleet_unit_id)),
+            phase_confirmations=tuple(c for c in self._state.phase_confirmations if c != country_id),
         )
         return self._state
 
@@ -1707,13 +1849,18 @@ class GameEngine:
             self._state.countries,
             pact_active=self._state.pact_active,
         )
+        contested_sea = tuple(
+            sorted(tid for tid, t in updated_tiles.items() if t.is_sea and t.in_conflict)
+        )
         self._state = replace(
             self._state,
+            air_actions=(),
             version=self._state.version + 1,
             round_state=next_round_state,
             tiles=updated_tiles,
             carrier_pending_fleets=(),
             phase_confirmations=(),
+            combat_start_contested_sea_tiles=contested_sea,
         )
         return self._state
 

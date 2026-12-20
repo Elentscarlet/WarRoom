@@ -197,3 +197,85 @@ class WebSocketServerTests(unittest.TestCase):
         self.assertEqual(reply["state"]["phase"], "PLANNING")
         self.assertEqual(reply["state"]["countries"]["GER"]["stockpile"], {"oil": 4, "iron": 8, "osr": 13})
         self.assertEqual(reply["state"]["countries"]["SOV"]["stockpile"], {"oil": 6, "iron": 6, "osr": 11})
+
+    def test_http_health_endpoint(self):
+        async def _run():
+            server = await start_ws_server("127.0.0.1", 0)
+            try:
+                port = server.sockets[0].getsockname()[1]
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.write(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                await writer.drain()
+                raw = await reader.read()
+                writer.close()
+                await writer.wait_closed()
+                return raw.decode("utf-8")
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        raw_resp = asyncio.run(_run())
+        self.assertIn("200 OK", raw_resp)
+        body = json.loads(raw_resp.split("\r\n\r\n", 1)[1])
+        self.assertEqual(body["status"], "ok")
+        self.assertIn("version", body)
+
+    def test_ping_pong_and_reconnect_token_recovery(self):
+        from server.warroom_server.transport import ClientSession, RoomManager
+
+        class _DummyWriter:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        rm = RoomManager()
+        w1 = _DummyWriter()
+        w2 = _DummyWriter()
+        s1 = ClientSession(player_id="p_host", room_manager=rm, writer=w1)
+        s2 = ClientSession(player_id="p_guest", room_manager=rm, writer=w2)
+
+        self.assertEqual(s1.handle_message({"type": "ping"}), {"type": "pong"})
+
+        lobby1 = s1.handle_message({"type": "create_room", "player_name": "Host", "scenario_id": "eastern_front"})
+        room_id = lobby1["lobby"]["room_id"]
+        host_token = lobby1["lobby"]["reconnect_token"]
+        self.assertTrue(host_token)
+
+        lobby2 = s2.handle_message({"type": "join_room", "room_id": room_id, "player_name": "Guest"})
+        guest_token = lobby2["lobby"]["reconnect_token"]
+        self.assertTrue(guest_token)
+        self.assertNotEqual(host_token, guest_token)
+
+        s1.handle_message({"type": "select_room_country", "country_id": "GER"})
+        s2.handle_message({"type": "select_room_country", "country_id": "SOV"})
+        snap = s1.handle_message({"type": "start_room_match"})
+        self.assertEqual(snap["room_id"], room_id)
+        self.assertEqual(snap["reconnect_token"], host_token)
+
+        # Spoofing without token is rejected
+        attacker = ClientSession(player_id="p_evil", room_manager=rm, writer=_DummyWriter())
+        with self.assertRaises(PermissionError):
+            attacker.handle_message({
+                "type": "join_room",
+                "room_id": room_id,
+                "player_id": "p_host",
+                "reconnect_token": "wrong_token",
+            })
+
+        # Legitimate reconnect with token evicts stale half-open socket and restores active match
+        w1_new = _DummyWriter()
+        s1_reconnected = ClientSession(player_id="p_new_conn", room_manager=rm, writer=w1_new)
+        re_snap = s1_reconnected.handle_message({
+            "type": "join_room",
+            "room_id": room_id,
+            "player_id": "p_host",
+            "player_name": "Host",
+            "reconnect_token": host_token,
+        })
+        self.assertTrue(w1.closed)
+        self.assertEqual(s1_reconnected.player_id, "p_host")
+        self.assertEqual(re_snap["type"], "state_snapshot")
+        self.assertEqual(re_snap["my_player_id"], "p_host")
+        self.assertIsNotNone(s1_reconnected.active_engine)

@@ -5,7 +5,7 @@ from dataclasses import replace
 from server.warroom_server.game.economy import settle_economy
 from server.warroom_server.game.models import Resources
 from server.warroom_server.game.phases import OfficerAssignments, Phase
-from server.warroom_server.game.production import assign_production_unit
+from server.warroom_server.game.production import assign_production_unit, discard_production_unit
 from server.warroom_server.game.refit import deploy_create_unit
 from server.warroom_server.scenarios import DATA_DIR, load_setup
 
@@ -41,6 +41,19 @@ class NavalProductionTests(unittest.TestCase):
         new_key, = units.keys() - setup.units.keys()
         self.assertEqual(units[new_key].tile_id, "A-5")
         self.assertFalse(remaining["GER"])
+
+    def test_discard_production_unit_clears_unassignable_pool(self):
+        setup = load_setup({"GER": "p1", "SOV": "p2"}, OfficerAssignments("p1"))
+        prod_round = replace(setup.round_state, phase=Phase.PRODUCTION)
+        pool = {"GER": {"CR": 2, "inf": 1}}
+        pool1 = discard_production_unit(prod_round, pool, "GER", "CR", 1)
+        self.assertEqual(pool1["GER"], {"CR": 1, "inf": 1})
+        pool2 = discard_production_unit(prod_round, pool1, "GER", "CR", 1)
+        self.assertEqual(pool2["GER"], {"inf": 1})
+        with self.assertRaises(ValueError):
+            discard_production_unit(prod_round, pool2, "GER", "CR", 1)
+        with self.assertRaises(ValueError):
+            discard_production_unit(setup.round_state, pool2, "GER", "inf", 1)
 
 
 class EasternFrontTests(unittest.TestCase):

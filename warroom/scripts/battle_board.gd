@@ -216,6 +216,7 @@ class BattleSlotControl extends Control:
 var _title_label: Label
 var _owner_label: Label
 var _power_label: Label
+var _total_power_label: RichTextLabel
 var _stage_label: Label
 var _hits_box: HBoxContainer
 var _dice_bar: VBoxContainer
@@ -336,6 +337,14 @@ func _ready() -> void:
 	var cb_box := VBoxContainer.new()
 	cb_box.add_theme_constant_override("separation", 6)
 	combat_panel.add_child(cb_box)
+
+	_total_power_label = RichTextLabel.new()
+	_total_power_label.bbcode_enabled = true
+	_total_power_label.fit_content = true
+	_total_power_label.scroll_active = false
+	_total_power_label.custom_minimum_size = Vector2(0.0, 40.0)
+	_total_power_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	cb_box.add_child(_total_power_label)
 
 	var cb_top := HBoxContainer.new()
 	cb_top.add_theme_constant_override("separation", 12)
@@ -784,6 +793,16 @@ func _refresh_all() -> void:
 			ax_air, ax_bmb, srf_lbl, ax_srf, ax_p_txt, al_air, al_bmb, srf_lbl, al_srf, al_p_txt, adv_text
 		]
 
+	if _total_power_label != null:
+		var ax_total := ax_air + ax_bmb + ax_srf
+		var al_total := al_air + al_bmb + al_srf
+		var head := "总战斗力"
+		if bool(st_dict.get("rolled", false)) and locked_tot is Dictionary:
+			ax_total = int((locked_tot as Dictionary).get("axis", 0))
+			al_total = int((locked_tot as Dictionary).get("allies", 0))
+			head = "本阶段战斗力"
+		_total_power_label.text = "[center][font_size=16][color=#9fb3c2]%s[/color][/font_size]   [font_size=30][color=#ff7b6b][b]轴心 %d[/b][/color]  [color=#8aa0ad]VS[/color]  [color=#6bb8ff][b]同盟 %d[/b][/color][/font_size][/center]" % [head, ax_total, al_total]
+
 	var my_side := "axis" if AXIS_COUNTRIES.has(_my_country_id) else "allies"
 	var enemy_side := "allies" if my_side == "axis" else "axis"
 	var pending_hits: Dictionary = st_dict.get("pending_hits", {"axis": {}, "allies": {}})
@@ -801,6 +820,10 @@ func _refresh_all() -> void:
 			_roll_btn.visible = true
 			_roll_btn.disabled = true
 			_roll_btn.text = "观战中（非参战方）"
+		elif stage == "done" and not st_dict.get("controller_candidates", []).is_empty():
+			_roll_btn.visible = true
+			_roll_btn.disabled = true
+			_roll_btn.text = "等待胜方选择地块归属"
 		elif stage == "done":
 			_roll_btn.visible = true
 			var rep_confs: Array = st_dict.get("repair_confirmations", [])
@@ -1955,6 +1978,7 @@ func sync_server_sessions(sessions: Dictionary) -> void:
 			"pending_black_bombing": s.get("pending_bombing_black", {"axis": 0, "allies": 0}),
 			"pending_escort_target": s.get("pending_escort_target", null),
 			"repair_confirmations": s.get("repair_confirmations", []),
+			"controller_candidates": s.get("controller_candidates", []),
 			"remaining_dice": s.get("remaining_dice", {"axis": 0, "allies": 0}),
 			"stage_total_dice": s.get("stage_total_dice", null),
 			"batch_index": int(s.get("batch_index", 0)),

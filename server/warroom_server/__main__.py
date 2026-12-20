@@ -29,10 +29,12 @@ async def _serve(host: str, port: int) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     _, version = _load_server_components()
+    default_host = os.environ.get("WARROOM_HOST", "127.0.0.1")
+    default_port = int(os.environ.get("WARROOM_PORT") or os.environ.get("PORT") or "8765")
     parser = argparse.ArgumentParser(description="Warroom WebSocket game server")
     parser.add_argument("--version", action="version", version=f"Warroom server v{version}")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--host", default=default_host)
+    parser.add_argument("--port", type=int, default=default_port)
     parser.add_argument("--data-dir", default="", help="Override path to Warroom JSON data directory")
     args = parser.parse_args(argv)
     if args.data_dir:

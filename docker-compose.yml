@@ -1,0 +1,14 @@
+services:
+  warroom-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: warroom-server:latest
+    container_name: warroom-server
+    restart: unless-stopped
+    environment:
+      WARROOM_HOST: "0.0.0.0"
+      WARROOM_PORT: "${WARROOM_PORT:-8765}"
+      WARROOM_DATA_DIR: "/app/warroom/data"
+    ports:
+      - "${WARROOM_PORT:-8765}:${WARROOM_PORT:-8765}"

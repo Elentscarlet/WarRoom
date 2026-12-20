@@ -244,9 +244,10 @@ func _add_multi_connect_page(parent: VBoxContainer) -> void:
 	addr_row.add_theme_constant_override("separation", 8)
 	_multi_connect_page.add_child(addr_row)
 	_host_input = LineEdit.new()
-	_host_input.placeholder_text = "房主 IP (默认 127.0.0.1)"
+	_host_input.placeholder_text = "服务器 IP/域名 (127.0.0.1 为本机开服)"
 	_host_input.text = "127.0.0.1"
 	_host_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_host_input.text_changed.connect(func(_new_text: String) -> void: _refresh_multi_create_labels())
 	addr_row.add_child(_host_input)
 	_port_input = LineEdit.new()
 	_port_input.placeholder_text = "端口"
@@ -270,10 +271,17 @@ func _add_multi_connect_page(parent: VBoxContainer) -> void:
 		var pname: String = _name_input.text.strip_edges()
 		if pname.is_empty():
 			pname = "房主"
-		var port_num: int = int(_port_input.text.strip_edges()) if _port_input.text.strip_edges().is_valid_int() else 8765
+		var target := _resolve_multi_target()
+		var host_str: String = str(target["host"])
+		var port_num: int = int(target["port"])
+		var is_local: bool = bool(target["is_local"])
 		var client := _ensure_net_client()
-		client.configure_remote("127.0.0.1", port_num, true, "0.0.0.0")
-		_begin_busy(_multi_status, "正在启动本机服务并创建房间")
+		if is_local:
+			client.configure_remote("127.0.0.1", port_num, true, "0.0.0.0")
+			_begin_busy(_multi_status, "正在启动本机服务并创建房间")
+		else:
+			client.configure_remote(host_str, port_num, false, "", target["url"])
+			_begin_busy(_multi_status, "正在连接 %s:%d 创建房间" % [host_str, port_num])
 		client.create_room(pname, "eastern_front")
 	)
 	_create_btn = create_btn
@@ -289,12 +297,11 @@ func _add_multi_connect_page(parent: VBoxContainer) -> void:
 		var pname: String = _name_input.text.strip_edges()
 		if pname.is_empty():
 			pname = "玩家"
-		var host_str: String = _host_input.text.strip_edges()
-		if host_str.is_empty():
-			host_str = "127.0.0.1"
-		var port_num: int = int(_port_input.text.strip_edges()) if _port_input.text.strip_edges().is_valid_int() else 8765
+		var target := _resolve_multi_target()
+		var host_str: String = str(target["host"])
+		var port_num: int = int(target["port"])
 		var client := _ensure_net_client()
-		client.configure_remote(host_str, port_num, false)
+		client.configure_remote(host_str, port_num, false, "", target["url"])
 		_begin_busy(_multi_status, "正在连接 %s:%d 加入房间 %s" % [host_str, port_num, code])
 		client.join_room(code, pname)
 	)
@@ -305,6 +312,7 @@ func _add_multi_connect_page(parent: VBoxContainer) -> void:
 	save_room_btn.pressed.connect(func() -> void: _show_saves("multiplayer"))
 	_save_room_btn = save_room_btn
 	_multi_connect_page.add_child(save_room_btn)
+	_refresh_multi_create_labels()
 
 	var back := _button("返回", &"MultiBack")
 	back.pressed.connect(func() -> void:
@@ -844,10 +852,17 @@ func _on_save_chosen(save_path: String) -> void:
 		var pname: String = _name_input.text.strip_edges()
 		if pname.is_empty():
 			pname = "房主"
-		var port_num: int = int(_port_input.text.strip_edges()) if _port_input.text.strip_edges().is_valid_int() else 8765
+		var target := _resolve_multi_target()
+		var host_str: String = str(target["host"])
+		var port_num: int = int(target["port"])
+		var is_local: bool = bool(target["is_local"])
 		var client := _ensure_net_client()
-		client.configure_remote("127.0.0.1", port_num, true, "0.0.0.0")
-		_begin_busy(_saves_status, "正在启动本机服务并从存档创建房间")
+		if is_local:
+			client.configure_remote("127.0.0.1", port_num, true, "0.0.0.0")
+			_begin_busy(_saves_status, "正在启动本机服务并从存档创建房间")
+		else:
+			client.configure_remote(host_str, port_num, false, "", target["url"])
+			_begin_busy(_saves_status, "正在连接 %s:%d 从存档创建房间" % [host_str, port_num])
 		client.create_room_from_save(pname, save_data)
 	else:
 		var tree := get_tree()
@@ -856,6 +871,53 @@ func _on_save_chosen(save_path: String) -> void:
 		tree.set_meta("selected_scenario_id", sc_id)
 		tree.set_meta("solo_save_data", save_data)
 		tree.change_scene_to_file(BOARD_SCENE)
+
+
+func _resolve_multi_target() -> Dictionary:
+	var host_str: String = _host_input.text.strip_edges() if _host_input != null else ""
+	var scheme := ""
+	for prefix in ["ws://", "wss://", "http://", "https://"]:
+		if host_str.to_lower().begins_with(prefix):
+			scheme = "wss" if prefix in ["wss://", "https://"] else "ws"
+			host_str = host_str.substr(prefix.length())
+			break
+	var path := ""
+	var suffix := host_str.length()
+	for sep in ["/", "?"]:
+		var pos := host_str.find(sep)
+		if pos >= 0:
+			suffix = mini(suffix, pos)
+	path = host_str.substr(suffix)
+	host_str = host_str.left(suffix).strip_edges()
+	var port_text: String = _port_input.text.strip_edges() if _port_input != null else ""
+	var port_num: int = int(port_text) if port_text.is_valid_int() else 8765
+	if not scheme.is_empty():
+		port_num = 443 if scheme == "wss" else 80
+	var colon := host_str.rfind(":")
+	if colon > host_str.rfind("]") and (host_str.count(":") == 1 or host_str.begins_with("[")):
+		var embedded := host_str.substr(colon + 1)
+		if embedded.is_valid_int():
+			port_num = int(embedded)
+			host_str = host_str.left(colon)
+	elif host_str.count(":") > 1 and not host_str.begins_with("["):
+		host_str = "[" + host_str + "]"
+	var is_local := scheme.is_empty() and path.is_empty() and host_str.to_lower() in ["", "127.0.0.1", "localhost", "0.0.0.0"]
+	if is_local:
+		host_str = "127.0.0.1"
+	return {
+		"host": host_str,
+		"url": "%s://%s:%d%s" % ["ws" if scheme.is_empty() else scheme, host_str, port_num, path],
+		"port": port_num,
+		"is_local": is_local,
+	}
+
+
+func _refresh_multi_create_labels() -> void:
+	var is_local: bool = bool(_resolve_multi_target().get("is_local", true))
+	if _create_btn != null:
+		_create_btn.text = "创建房间(本机开服)" if is_local else "创建房间(云服务器)"
+	if _save_room_btn != null:
+		_save_room_btn.text = "从存档创建房间(本机开服)" if is_local else "从存档创建房间(云服务器)"
 
 
 func _start_game() -> void:
