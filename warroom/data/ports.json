@@ -260,7 +260,11 @@
         "oil": 0,
         "iron": 0,
         "osr": 1
-      }
+      },
+      "position": [
+        72.8082,
+        18.9353
+      ]
     },
     {
       "land_tile": "G1",
@@ -333,6 +337,84 @@
         "iron": 1,
         "osr": 0
       }
+    },
+    {
+      "land_tile": "N11",
+      "sea_tile": "M-1",
+      "resources": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "position": [
+        -0.3255,
+        39.1893
+      ]
+    },
+    {
+      "land_tile": "B3",
+      "sea_tile": "M-1",
+      "resources": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "position": [
+        -3.8414,
+        36.4078
+      ]
+    },
+    {
+      "land_tile": "G3",
+      "sea_tile": "M-1",
+      "resources": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "position": [
+        5.2116,
+        43.149
+      ]
+    },
+    {
+      "land_tile": "N15",
+      "sea_tile": "I-1",
+      "resources": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "position": [
+        58.5739,
+        23.2268
+      ]
+    },
+    {
+      "land_tile": "T1",
+      "sea_tile": "M-2",
+      "resources": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "position": [
+        14.2888,
+        40.517
+      ]
+    },
+    {
+      "land_tile": "G5",
+      "sea_tile": "M-4",
+      "resources": {
+        "oil": 0,
+        "iron": 0,
+        "osr": 0
+      },
+      "position": [
+        28.7383,
+        44.1864
+      ]
     }
   ]
 }

@@ -5,13 +5,19 @@ import json
 import secrets
 import socket
 import struct
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import __version__
+from .ai import llm_client
+from .ai.billing import Meter
+from .ai.decision import Decision
+from .ai.io_log import DecisionLog
+from .ai.manager import advance as advance_ai
 from .game.engine import GameEngine
 from .game.movement import AXIS_COUNTRIES, ALLIED_COUNTRIES, PinChoiceRequired
-from .game.phases import OfficerAssignments
+from .game.phases import OfficerAssignments, Phase
 from .game.save_load import deserialize_match_state, remap_state_players, serialize_match_state
 from .game.state import MatchState
 from .scenarios import DEFAULT_SCENARIO, _read_config, get_data_dir
@@ -221,9 +227,197 @@ class ClientSession:
     ) -> None:
         self.player_id = player_id
         self.engine: GameEngine | None = None
+        self._solo_ai = False
+        self.allow_deepseek = False
+        self._deepseek = False
+        self.meter = Meter()
+        self._ai_task: asyncio.Task | None = None
+        self._ai_state: MatchState | None = None
+        self._ai_tile_id: str | None = None
+        self._attempted = None
+        self._battle_attempts: set[tuple[int, str]] = set()
+        self._ai_status = ""
+        self._pending_offline_logs: list[tuple[DecisionLog, dict]] | None = None
         self.room: Room | None = None
         self._room_manager = room_manager or _GLOBAL_ROOMS
         self._writer = writer
+
+    @property
+    def solo_ai(self) -> bool:
+        return self.room is None and self._solo_ai
+
+    def cancel_ai(self):
+        if self._ai_task is not None:
+            self._ai_task.cancel()
+            self.meter.finish("stale")
+        self._ai_task = None
+        self._ai_state = None
+        self._ai_tile_id = None
+
+    @staticmethod
+    def _ai_still_valid(state: MatchState, ai_state: MatchState | None, tid: str | None) -> bool:
+        if ai_state is None:
+            return False
+        if tid is None:
+            return state is ai_state
+        return (
+            state.match_id == ai_state.match_id
+            and state.round_state == ai_state.round_state
+            and state.combat_sessions.get(tid) == ai_state.combat_sessions.get(tid)
+        )
+
+    def _set_ai(self, enabled=False, deepseek=False, attempted=False, meter=None):
+        self.cancel_ai()
+        self.meter = meter or Meter()
+        self._solo_ai = enabled
+        self._deepseek = enabled and deepseek
+        self._ai_status = ""
+        self._battle_attempts = set()
+        self._attempted = self.engine.state.round_state if attempted else None
+        if self._deepseek:
+            if not self.allow_deepseek:
+                self._ai_status = "local_only"
+            else:
+                try:
+                    self.meter.limit = llm_client.load_settings().budget
+                    self._ai_status = "restored" if attempted else "ready"
+                except llm_client.ModelError as exc:
+                    self._ai_status = str(exc)
+
+    def _log_offline(self, state, cid, decision, answer, selected):
+        if self.allow_deepseek and llm_client.offline_logging_enabled():
+            log = DecisionLog(state, cid, "offline")
+            fields = dict(
+                status="applied", fallback_reason=self._ai_status or None,
+                input=decision.payload(), answer=answer, selected=selected,
+            )
+            if self._pending_offline_logs is not None:
+                self._pending_offline_logs.append((log, fields))
+            else:
+                log.write("decision", **fields)
+
+    def _defer_ai(self, engine, cid, tid=None):
+        if not self._deepseek or self._ai_status in ("missing_key", "bad_config", "local_only"):
+            return False
+        state = engine.state
+        if self._ai_task is not None:
+            if self._ai_still_valid(state, self._ai_state, self._ai_tile_id):
+                return True
+            self.cancel_ai()
+            self._ai_status = "stale"
+        if tid is not None:
+            key = (state.round_state.round_number, tid)
+            already_attempted = key in self._battle_attempts
+            confirmed = state.combat_sessions[tid]["confirmed_countries"]
+        else:
+            already_attempted = self._attempted == state.round_state
+            confirmed = state.planning_bids if state.round_state.phase == Phase.PLANNING else state.phase_confirmations
+        if "GER" not in confirmed:
+            if not already_attempted:
+                self._ai_status = "ready"
+            return True
+        if already_attempted:
+            return False
+        if tid is None:
+            self._attempted = state.round_state
+        else:
+            self._battle_attempts.add(key)
+        try:
+            cfg = llm_client.load_settings()
+            decision = Decision(state, cid, tid)
+            messages = decision.messages()
+        except llm_client.ModelError as exc:
+            self._ai_status = str(exc)
+            return False
+        except OSError:
+            self._ai_status = "unavailable"
+            return False
+        if not self.meter.within_budget(cfg, state, cid):
+            self._ai_status = "budget"
+            return False
+        self._ai_state = state
+        self._ai_tile_id = tid
+        self._ai_status = "thinking"
+        self._ai_task = asyncio.create_task(self._request_ai(engine, state, cid, decision, messages, cfg, tid))
+        return True
+
+    async def _request_ai(self, engine, state, cid, decision, messages, cfg, tid=None):
+        status = "applied"
+        trace = None
+        details = {}
+        answer = selected = usage = None
+        meter = self.meter
+        meter.synced = False
+        try:
+            amount, available = await llm_client.balance(cfg)
+            if self._ai_task is not asyncio.current_task() or self.engine is not engine:
+                return
+            meter.update_balance(amount)
+            if not available:
+                raise llm_client.ModelError("balance")
+            if not meter.within_budget(cfg, state, cid):
+                raise llm_client.ModelError("budget")
+            if not self._ai_still_valid(engine.state, state, tid):
+                raise llm_client.ModelError("stale")
+            meter.begin(cfg, state, cid)
+            try:
+                if cfg.log_ai_io:
+                    trace = DecisionLog(state, cid, "deepseek")
+                    await trace.write_async(
+                        "input", model=cfg.model, messages=messages, thinking=cfg.thinking,
+                        max_tokens=cfg.output_limit, reasoning_effort=cfg.reasoning_effort,
+                    )
+                answer, usage = await llm_client.choose(messages, cfg, details=details)
+                if details.get("finish_reason") == "length":
+                    raise llm_client.ModelError("output_limit")
+            finally:
+                if self._ai_task is asyncio.current_task():
+                    try:
+                        amount, _ = await llm_client.balance(cfg)
+                        meter.update_balance(amount)
+                    except llm_client.ModelError:
+                        # A paid decision remains usable. Reconcile before the next call.
+                        meter.synced = False
+            if self._ai_task is not asyncio.current_task() or self.engine is not engine:
+                return
+            # MatchState is immutable. Identity also guards against loading a
+            # different save at the same round, phase and numeric version.
+            if self._ai_still_valid(engine.state, state, tid):
+                selected = decision.submit(engine, answer)
+            else:
+                status = "stale"
+        except llm_client.ModelError as exc:
+            status = str(exc)
+        except (ValueError, PermissionError):
+            status = "invalid_reply"
+        except Exception:
+            # No exception text, raw responses or authorization headers go to the UI.
+            status = "unavailable"
+        finally:
+            if trace:
+                current = self._ai_task is asyncio.current_task() and self.engine is engine
+                await trace.result_async(status if current else "stale", details, answer, usage, selected, cfg.key)
+        if self._ai_task is not asyncio.current_task() or self.engine is not engine:
+            return
+        self._ai_status = status
+        self.meter.finish(status, usage)
+        self._ai_task = None
+        self._ai_state = None
+        self._ai_tile_id = None
+        pending_logs: list[tuple[DecisionLog, dict]] = []
+        self._pending_offline_logs = pending_logs
+        try:
+            # If submission failed, _attempted forces the normal offline strategy.
+            reply = self._snapshot_reply()
+        finally:
+            self._pending_offline_logs = None
+        for log, fields in pending_logs:
+            await log.write_async("decision", **fields)
+        if self._writer is not None and not self._writer.is_closing():
+            try:
+                await _send_ws_json(self._writer, reply)
+            except OSError:
+                pass
 
     @property
     def active_engine(self) -> GameEngine | None:
@@ -239,7 +433,7 @@ class ClientSession:
 
     def _require_country_owner(self, country_id: str) -> GameEngine:
         eng = self._require_engine()
-        if self.room is not None:
+        if self.room is not None or self.solo_ai:
             country = eng.state.countries.get(country_id)
             if country is None:
                 raise ValueError(f"Unknown country {country_id!r}.")
@@ -253,6 +447,8 @@ class ClientSession:
         return self.player_id
 
     def _require_room_host_if_multiplayer(self) -> None:
+        if self.solo_ai:
+            raise PermissionError("AI 对局请以本国身份操作。")
         if self.room is not None and self.player_id != self.room.host_player_id:
             raise PermissionError("Only the room host can perform this action.")
 
@@ -313,6 +509,12 @@ class ClientSession:
 
     def _combat_session_reply(self, tile_id: str) -> dict:
         eng = self._require_engine()
+        if self.solo_ai and self._deepseek:
+            return self._snapshot_reply()
+        if self.solo_ai:
+            advance_ai(eng, "SOV", on_offline=self._log_offline)
+            if tile_id not in eng.state.combat_sessions:
+                return self._snapshot_reply()
         sess = eng.state.combat_sessions.get(tile_id)
         return {
             "type": "combat_session_update",
@@ -341,6 +543,16 @@ class ClientSession:
 
     def _snapshot_reply(self) -> dict:
         eng = self._require_engine()
+        if self.solo_ai:
+            if eng.state.game_winner:
+                self.cancel_ai()
+            advance_ai(eng, "SOV", defer=self._defer_ai, on_offline=self._log_offline)
+            state = eng.state.to_snapshot(viewer_player_id=self.player_id)
+            state.update(solo_ai=True, selected_country_id="GER")
+            if self._deepseek:
+                state["deepseek_status"] = self._ai_status
+                state["deepseek_usage"] = self.meter.summary()
+            return {"type": "state_snapshot", "state": state, "is_room_host": True}
         viewer = self.player_id if self.room is not None else None
         reply: dict = {
             "type": "state_snapshot",
@@ -358,6 +570,10 @@ class ClientSession:
         if not isinstance(payload, dict):
             raise ValueError("Message payload must be a JSON object.")
         msg_type = payload.get("type")
+        if self.solo_ai and msg_type in {
+            "resolve_movement", "append_battle_report", "deduct_country_resources",
+        }:
+            raise PermissionError("AI 对局不允许手动修改结算。")
         if msg_type == "ping":
             return {"type": "pong"}
         if msg_type == "create_room":
@@ -388,6 +604,15 @@ class ClientSession:
             return self._snapshot_reply()
         if self.active_engine is not None and self.active_engine.state.game_winner:
             raise ValueError("对局已结束。")
+        if self.active_engine is not None and self.active_engine.state.neutral_choice:
+            if msg_type != "choose_neutral_defender":
+                raise ValueError("请等待防守方选择中立国指挥国家。")
+            actor = self.active_engine.state.neutral_choice["actor"]
+            eng = self._require_country_owner(actor)
+            if payload.get("version") != eng.state.version:
+                raise ValueError("中立国指挥选择已过期。")
+            eng.choose_neutral_defender(self._advance_actor(eng), actor, payload.get("defender"))
+            return self._snapshot_reply()
         if msg_type == "vote_surrender":
             cid = payload.get("country_id")
             vote_id = payload.get("vote_id", "")
@@ -526,6 +751,7 @@ class ClientSession:
             saved_state=saved_state,
             save_meta=save_meta,
         )
+        self._set_ai()
         self.room = room
         self.engine = None
         if self._writer is not None:
@@ -574,6 +800,7 @@ class ClientSession:
         room.offline.discard(self.player_id)
         if room.host_player_id in room.offline and not room.clients:
             room.host_player_id = self.player_id
+        self._set_ai()
         self.room = room
         self.engine = None
         if self._writer is not None:
@@ -670,6 +897,9 @@ class ClientSession:
 
     def _handle_start_solo(self, payload: dict) -> dict:
         scenario_id = payload.get("scenario_id", "eastern_front")
+        ai = payload.get("solo_ai") is True
+        if ai and (scenario_id != "eastern_front" or payload.get("country_id") != "GER"):
+            raise ValueError("AI 对局目前仅支持东线战场德国。")
         if scenario_id not in _SCENARIO_FILES:
             raise ValueError(f"Unknown scenario {scenario_id!r}.")
         scenario_path = _scenario_path(scenario_id)
@@ -688,14 +918,21 @@ class ClientSession:
         engine = GameEngine.from_scenario(players, officers, scenario_path=scenario_path)
         if payload.get("auto_settle_economy", True):
             engine.settle_economy(self.player_id, expected_round=1)
+        self._leave_current_room()
         self.engine = engine
-        return {"type": "state_snapshot", "state": engine.state.to_snapshot(), "is_room_host": True}
+        self._set_ai(ai, payload.get("deepseek") is True)
+        return self._snapshot_reply()
 
     def _handle_start_solo_from_save(self, payload: dict) -> dict:
         save_data = payload.get("save_data")
         restored, _meta = _load_saved_match(save_data)
         country_ids = list(restored.countries.keys())
         primary_cid = save_data.get("selected_country_id")
+        ai = save_data.get("solo_ai") is True
+        if ai:
+            if restored.scenario_id != "eastern_front" or set(country_ids) != {"GER", "SOV"}:
+                raise ValueError("Invalid AI scenario.")
+            primary_cid = "GER"
         if primary_cid not in country_ids:
             primary_cid = next(
                 (cid for cid, c in restored.countries.items()
@@ -707,15 +944,22 @@ class ClientSession:
             for cid in country_ids
         }
         remapped = remap_state_players(restored, players, scheduler_player_id=self.player_id)
-        snapshot = remapped.to_snapshot()
-        snapshot["selected_country_id"] = primary_cid
+        try:
+            meter = Meter(save_data.get("deepseek_usage")) if ai else None
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise ValueError("存档中的 AI 用量记录无效。") from None
         self._leave_current_room()
         self.engine = GameEngine(remapped)
-        return {
-            "type": "state_snapshot",
-            "state": snapshot,
-            "is_room_host": True,
-        }
+        self._set_ai(ai, payload.get("deepseek") is True, save_data.get("deepseek_attempted") is True, meter)
+        attempted = save_data.get("deepseek_combat_attempted", [])
+        if self._deepseek and isinstance(attempted, list):
+            self._battle_attempts = {(remapped.round_state.round_number, t) for t in attempted
+                                     if isinstance(t, str) and t in remapped.combat_sessions}
+            if self._battle_attempts and self._ai_status == "ready":
+                self._ai_status = "restored"
+        reply = self._snapshot_reply()
+        reply["state"]["selected_country_id"] = primary_cid
+        return reply
 
     def _handle_export_save(self, payload: dict) -> dict:
         eng = self._require_engine()
@@ -724,6 +968,24 @@ class ClientSession:
         save_name = str(payload.get("name", "")).strip()
         mode = "multiplayer" if self.room is not None else "solo"
         save_data = serialize_match_state(eng.state, mode=mode, name=save_name)
+        if self.solo_ai:
+            save_data.update(solo_ai=True, selected_country_id="GER")
+            if self._deepseek:
+                save_data.update(deepseek=True, deepseek_attempted=self._attempted == eng.state.round_state)
+                save_data["deepseek_combat_attempted"] = [
+                    t for t in eng.state.combat_sessions
+                    if (eng.state.round_state.round_number, t) in self._battle_attempts
+                ]
+            if self._deepseek or self.meter.rows or self.meter.blocked:
+                save_data["deepseek_usage"] = self.meter.export()
+            # Regenerate unrevealed offline decisions on load.
+            raw = save_data["state"]
+            if eng.state.round_state.phase.name == "PLANNING" and not eng.state.turn_order_picker_queue:
+                raw["planning_bids"].pop("SOV", None)
+                raw["planning_orders"].pop("SOV", None)
+            if eng.state.round_state.phase.name == "PRODUCTION" and not eng.state.production_assigning:
+                raw["production_orders"].pop("SOV", None)
+                raw["phase_confirmations"] = [c for c in raw["phase_confirmations"] if c != "SOV"]
         return {"type": "save_exported", "save_data": save_data}
 
     def _handle_settle_economy(self, payload: dict) -> dict:
@@ -899,7 +1161,7 @@ class ClientSession:
         sea_tid = payload.get("sea_tile_id")
         if not isinstance(sea_tid, str):
             raise ValueError("Invalid execute_sea_raid payload.")
-        if self.room is not None:
+        if self.room is not None or self.solo_ai:
             raids = eng.state._compute_pending_sea_raids()
             target_raid = next((r for r in raids if r["sea_tile_id"] == sea_tid), None)
             if target_raid is None:
@@ -1082,7 +1344,7 @@ class ClientSession:
             raise ValueError("Invalid combat_confirm payload.")
         eng = self._require_country_owner(cid)
         eng.combat_confirm(cid, tid, confirmed)
-        if confirmed and self.room is None:
+        if confirmed and self.room is None and not self.solo_ai:
             sess = eng.state.combat_sessions.get(tid)
             if sess is not None:
                 for p in list(sess.get("participants", [])):
@@ -1294,7 +1556,7 @@ async def read_ws_frame(reader: asyncio.StreamReader) -> tuple[bool, int, bytes]
 
 
 async def _perform_handshake(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, session: ClientSession
 ) -> bool:
     raw_headers = await reader.readuntil(b"\r\n\r\n")
     lines = raw_headers.decode("latin-1").split("\r\n")
@@ -1325,6 +1587,8 @@ async def _perform_handshake(
         await writer.drain()
         return False
 
+    peer = writer.get_extra_info("peername")
+    session.allow_deepseek = bool(peer and peer[0] in ("127.0.0.1", "::1") and "origin" not in headers)
     accept = base64.b64encode(
         hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
     ).decode("ascii")
@@ -1339,14 +1603,27 @@ async def _perform_handshake(
     return True
 
 
-async def _send_ws_json(writer: asyncio.StreamWriter, obj: dict) -> None:
-    writer.write(encode_ws_frame(0x1, json.dumps(obj).encode("utf-8")))
-    await writer.drain()
+_WRITER_LOCKS: weakref.WeakKeyDictionary[asyncio.StreamWriter, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _writer_lock(writer: asyncio.StreamWriter) -> asyncio.Lock:
+    lock = _WRITER_LOCKS.get(writer)
+    if lock is None:
+        lock = asyncio.Lock()
+        _WRITER_LOCKS[writer] = lock
+    return lock
 
 
 async def _send_ws_frame(writer: asyncio.StreamWriter, frame: bytes) -> None:
-    writer.write(frame)
-    await writer.drain()
+    async with _writer_lock(writer):
+        if writer.is_closing():
+            return
+        writer.write(frame)
+        await writer.drain()
+
+
+async def _send_ws_json(writer: asyncio.StreamWriter, obj: dict) -> None:
+    await _send_ws_frame(writer, encode_ws_frame(0x1, json.dumps(obj).encode("utf-8")))
 
 
 async def _broadcast_room(
@@ -1402,8 +1679,7 @@ async def _ws_keepalive_loop(writer: asyncio.StreamWriter) -> None:
             await asyncio.sleep(_WS_KEEPALIVE_INTERVAL_SEC)
             if writer.is_closing():
                 break
-            writer.write(encode_ws_frame(0x9, b"hb"))
-            await writer.drain()
+            await _send_ws_frame(writer, encode_ws_frame(0x9, b"hb"))
     except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, OSError):
         pass
 
@@ -1421,7 +1697,7 @@ async def _handle_client(
     session = ClientSession(player_id=conn_player_id, room_manager=_GLOBAL_ROOMS, writer=writer)
     keepalive_task: asyncio.Task | None = None
     try:
-        if not await _perform_handshake(reader, writer):
+        if not await _perform_handshake(reader, writer, session):
             return
         keepalive_task = asyncio.create_task(_ws_keepalive_loop(writer))
 
@@ -1431,19 +1707,16 @@ async def _handle_client(
                 opcode_info = await read_ws_frame(reader)
             except ValueError as exc:
                 await _send_ws_json(writer, {"type": "error", "code": "invalid_frame", "message": str(exc)})
-                writer.write(encode_ws_frame(0x8, b""))
-                await writer.drain()
+                await _send_ws_frame(writer, encode_ws_frame(0x8, b""))
                 break
             if opcode_info is None:
                 break
             fin, opcode, payload = opcode_info
             if opcode == 0x8:  # Close
-                writer.write(encode_ws_frame(0x8, b""))
-                await writer.drain()
+                await _send_ws_frame(writer, encode_ws_frame(0x8, b""))
                 break
             if opcode == 0x9:  # Ping
-                writer.write(encode_ws_frame(0xA, payload))
-                await writer.drain()
+                await _send_ws_frame(writer, encode_ws_frame(0xA, payload))
                 continue
             if opcode == 0xA:  # Pong
                 continue
@@ -1455,8 +1728,7 @@ async def _handle_client(
                         writer,
                         {"type": "error", "code": "invalid_frame", "message": "WebSocket message exceeds maximum allowed size."},
                     )
-                    writer.write(encode_ws_frame(0x8, b""))
-                    await writer.drain()
+                    await _send_ws_frame(writer, encode_ws_frame(0x8, b""))
                     break
                 fragments.extend(payload)
                 if not fin:
@@ -1496,6 +1768,7 @@ async def _handle_client(
     except (asyncio.IncompleteReadError, ConnectionError):
         pass
     finally:
+        session.cancel_ai()
         if keepalive_task is not None:
             keepalive_task.cancel()
         old_room = session._leave_current_room(reconnecting=True)

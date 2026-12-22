@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
+from ..scenarios import get_data_dir, _read_config, _load_railways
 from .engine import GameEngine
 from .models import Convoy, Country, CountryStatus, Port, Resources, Tile, Unit, UnitType
 from .phases import OfficerAssignments, Phase, RoundState
@@ -87,6 +88,7 @@ def serialize_match_state(
                 "tile_ids": list(c.tile_ids),
                 "pressure_limit": int(c.pressure_limit),
                 "stress": int(c.stress),
+                "reached_red_zone": c.reached_red_zone,
                 "medals": int(c.medals),
                 "max_planning_orders": int(c.max_planning_orders),
                 "base_max_orders": int(c.base_max_orders),
@@ -145,6 +147,7 @@ def serialize_match_state(
         "turn_order": list(state.turn_order),
         "railways": {tid: list(dests) for tid, dests in state.railways.items()},
         "movement_log": list(state.movement_log),
+        "previous_operations": {cid: [dict(op) for op in ops] for cid, ops in state.previous_operations.items()},
         "movement_order_states": {
             cid: list(states) for cid, states in state.movement_order_states.items()
         },
@@ -183,6 +186,7 @@ def serialize_match_state(
             }
             for cid, tmap in state.pending_deployments.items()
         },
+        "neutral_choice": dict(state.neutral_choice),
         "pact_active": bool(state.pact_active),
         "pact_broken_by": state.pact_broken_by,
         "pact_broken_round": (
@@ -274,6 +278,9 @@ def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]
             tile_ids=[str(t) for t in c_raw.get("tile_ids", [])],
             pressure_limit=int(c_raw.get("pressure_limit", 12)),
             stress=int(c_raw.get("stress", 0)),
+            reached_red_zone=bool(c_raw.get("reached_red_zone", c_raw.get("status") in (
+                CountryStatus.ECONOMIC_COLLAPSE.value, CountryStatus.MASS_DESERTIONS.value
+            ))),
             medals=int(c_raw.get("medals", 0)),
             max_planning_orders=int(c_raw.get("max_planning_orders", 9)),
             base_max_orders=int(c_raw.get("base_max_orders", 9)),
@@ -325,13 +332,31 @@ def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]
 
     # Older saves embed the board from before the Pacific adjacency corrections.
     if raw["scenario_id"] in ("war_in_the_pacific", "global_war"):
-        for a, b in (("J5", "J6"), ("P-13", "P-17")):
+        for a, b in (("J5", "J6"), ("P-13", "P-17"), ("P-4", "P-9")):
             if a in tiles and b in tiles:
                 for src, dst in ((a, b), (b, a)):
                     neighbors = tiles[src].neighbor_ids
                     if dst not in neighbors:
                         neighbors.append(dst)
                         neighbors.sort()
+
+    raw_railways = raw.get("railways") or {}
+    if not isinstance(raw_railways, dict) or any(
+        not isinstance(dests, (list, tuple)) for dests in raw_railways.values()
+    ):
+        raise ValueError("存档铁路数据无效。")
+    railways = {str(tid): tuple(str(d) for d in dests) for tid, dests in raw_railways.items()}
+    if raw["scenario_id"] in ("global_war", "war_in_the_pacific", "war_in_europe", "eastern_front"):
+        data = get_data_dir()
+        current = _load_railways(data / "railways.json", set(tiles))
+        for tid in ("J5", "J6", "J7", "J8", "J9"):
+            if tid in current:
+                railways[tid] = current[tid]
+        for port in _read_config(data / "ports.json")["ports"]:
+            tile = tiles.get(port["land_tile"])
+            sea = port["sea_tile"]
+            if tile and sea in tiles and not any(p.sea_tile == sea for p in tile.ports):
+                tile.ports += (Port(sea, _res_from_dict(port["resources"])),)
 
     units: dict[tuple[str, str], Unit] = {}
     for u_raw in raw.get("units") or []:
@@ -349,8 +374,14 @@ def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]
         )
 
     match_id = save_data.get("match_id")
+    previous = raw.get("previous_operations", {})
+    if not isinstance(previous, dict):
+        raise ValueError("Invalid previous operations")
     if match_id is not None and (not isinstance(match_id, str) or not match_id.strip()):
         raise ValueError("存档对局编号无效。")
+    raw_neutral = raw.get("neutral_choice")
+    if raw_neutral is not None and not isinstance(raw_neutral, dict):
+        raise ValueError("存档中立国指挥选择无效。")
     state = MatchState(
         match_id=match_id or uuid4().hex,
         version=int(raw.get("version", 1)),
@@ -369,11 +400,15 @@ def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]
         turn_order=tuple(
             (str(x) if x is not None else None) for x in (raw.get("turn_order") or ())
         ),
-        railways={
-            str(tid): tuple(str(d) for d in dests)
-            for tid, dests in (raw.get("railways") or {}).items()
-        },
+        railways=railways,
         movement_log=tuple(dict(x) for x in (raw.get("movement_log") or ())),
+        previous_operations={
+            cid: [{"target": op["target"], "result": op["result"]} for op in ops[:9]
+                  if isinstance(op, dict) and isinstance(op.get("target"), str)
+                  and op["target"] in tiles and op.get("result") in ("moved", "skipped", "invalid")]
+            for cid, ops in previous.items()
+            if cid in countries and isinstance(ops, list)
+        },
         movement_order_states={
             str(cid): tuple(str(s) for s in states)
             for cid, states in (raw.get("movement_order_states") or {}).items()
@@ -427,6 +462,7 @@ def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]
             }
             for cid, tmap in (raw.get("pending_deployments") or {}).items()
         },
+        neutral_choice=dict(raw_neutral or {}),
         pact_active=bool(raw.get("pact_active", False)),
         pact_broken_by=(
             str(raw["pact_broken_by"]) if raw.get("pact_broken_by") is not None else None
@@ -534,6 +570,20 @@ def _validate_state(state: MatchState) -> None:
                 or any(len(state.movement_order_states.get(cid, ())) != len(state.planning_orders.get(cid, ()))
                        for cid in countries)):
             raise ValueError("存档移动进度无效。")
+    choice = state.neutral_choice
+    if choice:
+        idx = choice.get("order_index")
+        options = choice.get("options")
+        invader = choice.get("invader")
+        if (phase != Phase.MOVEMENT or invader != slots[state.movement_turn_index]
+                or type(idx) is not int or not 0 <= idx < len(state.planning_orders[invader])
+                or state.movement_order_states[invader][idx] != "pending"
+                or not isinstance(options, list) or not options
+                or not all(isinstance(c, str) for c in options) or not countries.issuperset(options)
+                or choice.get("actor") != options[0] or choice.get("tile_id") not in state.tiles
+                or any(key not in choice or (choice[key] is not None and not isinstance(choice[key], dict))
+                       for key in ("leave_strength", "leave_by_tile"))):
+            raise ValueError("存档中立国指挥选择无效。")
     if any(not isinstance(order, dict) for orders in state.planning_orders.values() for order in orders):
         raise ValueError("存档战略指令格式无效。")
     if any(key not in state.units for key in state.carrier_pending_fleets):

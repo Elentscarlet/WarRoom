@@ -16,7 +16,7 @@ class PacificAdjacencyTests(unittest.TestCase):
             path = DATA_DIR / f"{scenario}.json"
             players = dict.fromkeys(json.loads(path.read_text(encoding="utf-8-sig"))["countries"], "p1")
             tiles = load_setup(players, OfficerAssignments("p1"), scenario_path=path).tiles
-            for a, b in (("J5", "J6"), ("P-13", "P-17")):
+            for a, b in (("J5", "J6"), ("P-13", "P-17"), ("P-4", "P-9")):
                 with self.subTest(scenario=scenario, edge=(a, b)):
                     self.assertEqual(tiles[a].neighbor_ids.count(b), 1)
                     self.assertEqual(tiles[b].neighbor_ids.count(a), 1)

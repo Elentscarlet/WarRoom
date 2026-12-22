@@ -325,6 +325,7 @@ var _dice_bar: VBoxContainer
 var _repair_box: HBoxContainer
 var _sfx: Node
 var _reset_btn: Button
+var awaiting_ai_stances := false
 var _confirm_btn: Button
 var _roll_btn: Button
 var _rows_box: VBoxContainer
@@ -1451,6 +1452,8 @@ func _update_owner_hint() -> void:
 	var stage := str(_combat_by_tile.get(_current_tile_id, {}).get("stage", "setup"))
 	if stage != "setup":
 		_owner_label.text = "当前操作国家：%s（战斗结算中）" % cname
+	elif _is_my_locked() and awaiting_ai_stances:
+		_owner_label.text = "已确认，等待 DeepSeek 分配苏军姿态…"
 	elif _is_my_locked():
 		_owner_label.text = "当前操作国家：%s（已确认锁定，等待另一方确认）" % cname
 	else:

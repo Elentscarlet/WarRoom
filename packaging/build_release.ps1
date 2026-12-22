@@ -24,6 +24,17 @@ if ([string]::IsNullOrWhiteSpace($OutputDir)) {
 }
 $DistRoot = Split-Path -Parent $OutputDir
 $ServerOutDir = Join-Path $OutputDir "server"
+$ConfigPath = Join-Path $ServerOutDir "deepseek.ini"
+$BlankConfig = [IO.File]::ReadAllText((Join-Path $Root "server\deepseek.example.ini")).Trim()
+$BlankConfigLf = $BlankConfig -replace "`r`n", "`n"
+if ($BlankConfig -notmatch '(?m)^api_key[ \t]*=[ \t]*\r?$' -or
+    $BlankConfig -match '(?m)^[ \t]*api_key[ \t]*=[ \t]*\S') {
+    throw "The release template must have a blank api_key."
+}
+if ((Test-Path -LiteralPath $ConfigPath) -and
+    (([IO.File]::ReadAllText($ConfigPath).Trim() -replace "`r`n", "`n") -notin @($BlankConfigLf, "[deepseek]`napi_key ="))) {
+    throw "Existing server/deepseek.ini is not the blank template. Use a fresh -OutputDir to preserve it."
+}
 $PyWorkDir = Join-Path $Root "build\pyinstaller-work"
 $PyDistDir = Join-Path $Root "build\pyinstaller-dist"
 $SpecFile = Join-Path $Root "packaging\warroom-server.spec"
@@ -84,6 +95,7 @@ if (Test-Path $ServerOutDir) {
     Remove-Item -Recurse -Force $ServerOutDir
 }
 Copy-Item -Recurse -Force (Join-Path $PyDistDir "warroom-server") $ServerOutDir
+[IO.File]::WriteAllText($ConfigPath, $BlankConfig)
 Copy-Item -Force (Join-Path $Root "packaging\README_RELEASE.txt") (Join-Path $OutputDir "README.txt")
 Copy-Item -Force (Join-Path $Root "VERSION") (Join-Path $OutputDir "VERSION.txt")
 Write-Host "    Bundled server copied to: $ServerOutDir"

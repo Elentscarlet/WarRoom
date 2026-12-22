@@ -44,17 +44,20 @@ var _heartbeat_timer := 0.0
 var _joining_room := false
 
 
-func start_solo_match(country_id: String, scenario_id: String = "eastern_front") -> void:
+func start_solo_match(country_id: String, scenario_id: String = "eastern_front", solo_ai: bool = false, deepseek: bool = false) -> void:
 	_send_or_queue({
 		"type": "start_solo",
+		"solo_ai": solo_ai,
+		"deepseek": deepseek,
 		"scenario_id": scenario_id,
 		"country_id": country_id,
 	})
 
 
-func start_solo_from_save(save_data: Dictionary) -> void:
+func start_solo_from_save(save_data: Dictionary, deepseek: bool = false) -> void:
 	_send_or_queue({
 		"type": "start_solo_from_save",
+		"deepseek": deepseek,
 		"save_data": save_data,
 	})
 
@@ -310,6 +313,10 @@ func execute_movement_order(country_id: String, order_index: int, leave_strength
 		msg["leave_by_tile"] = leave_by_tile
 		msg["version"] = version
 	_send_or_queue(msg)
+
+
+func choose_neutral_defender(defender: String, version: int) -> void:
+	_send_or_queue({"type": "choose_neutral_defender", "defender": defender, "version": version})
 
 
 func skip_movement_order(country_id: String, order_index: int) -> void:

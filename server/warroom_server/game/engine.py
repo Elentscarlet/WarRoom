@@ -22,7 +22,9 @@ from .combat_session import (
 from .economy import settle_economy as _settle_economy
 from .models import CountryStatus, Resources, Unit, UnitType
 from .movement import (
-    activate_neutral_if_invaded as _activate_neutral_if_invaded,
+    RESTORE_TO,
+    apply_neutral_entry,
+    neutral_candidates,
     are_enemies as _are_enemies,
     dispatch_carrier_aircraft as _dispatch_carrier_aircraft,
     execute_movement_order as _execute_movement_order,
@@ -65,10 +67,6 @@ from .refit import (
     split_unit as _split_unit,
 )
 from .state import MatchState
-
-
-# The map starts with these territories occupied, not controlled by their original nations.
-_RESTORE_TO = {"G6": "SOV", "G7": "SOV", "J3": "CHN", "J4": "CHN", "J5": "CHN"}
 
 
 def _with_report_losses(report: dict) -> dict:
@@ -223,6 +221,8 @@ class GameEngine:
         return self._state
 
     def resolve_movement(self, player_id: str, *, expected_round: int) -> MatchState:
+        if self._state.neutral_choice:
+            raise ValueError("请先由防守方选择指挥国家。")
         result = _resolve_movement(
             self._state.round_state,
             self._state.countries,
@@ -254,11 +254,21 @@ class GameEngine:
             tiles=result.tiles,
             units=result.units,
             movement_log=result.movement_log,
+            round_neutral_defense_units=(*self._state.round_neutral_defense_units, *result.neutral_defense_units),
             movement_turn_index=len(self._state.turn_order),
             carrier_pending_fleets=pending_carrier,
             phase_confirmations=next_confs,
         )
         return self._state
+
+    def choose_neutral_defender(self, player_id: str, actor: str, defender: str) -> MatchState:
+        pending = self._state.neutral_choice
+        if not pending or actor != pending["actor"] or defender not in pending["options"]:
+            raise ValueError("无效的中立国指挥选择。")
+        return self.execute_movement_order(
+            player_id, pending["invader"], pending["order_index"],
+            pending["leave_strength"], pending["leave_by_tile"], defender=defender,
+        )
 
     def execute_movement_order(
         self,
@@ -267,7 +277,10 @@ class GameEngine:
         order_index: int,
         leave_strength: Mapping[str, int] | None = None,
         leave_by_tile: Mapping[str, Mapping[str, int]] | None = None,
+        *, defender: str | None = None,
     ) -> MatchState:
+        if self._state.neutral_choice and defender is None:
+            raise ValueError("请先由防守方选择指挥国家。")
         order_states = self._state.movement_order_states
         if not order_states:
             order_states = {
@@ -300,23 +313,20 @@ class GameEngine:
             leave_by_tile=leave_by_tile,
         )
         next_tiles = dict(self._state.tiles)
-        next_extra_stress = dict(self._state.round_extra_stress)
-        next_neutral_def = list(self._state.round_neutral_defense_units)
-        if entry.get("status") in ("moved", "pinned_stopped") and entry.get("to_tile_id"):
-            moved_unit = updated_units.get((country_id, str(entry.get("unit_id", ""))))
-            if moved_unit is not None:
-                invaded, spawned = _activate_neutral_if_invaded(
-                    str(entry["to_tile_id"]),
-                    country_id,
-                    moved_unit.unit_type,
-                    updated_countries,
-                    next_tiles,
-                    updated_units,
-                    self._state.turn_order,
-                )
-                if invaded:
-                    next_extra_stress[country_id] = next_extra_stress.get(country_id, 0) + 1
-                    next_neutral_def.extend(spawned)
+        choices = neutral_candidates(entry, updated_countries, next_tiles, updated_units,
+                                     self._state.turn_order, pact_active=self._state.pact_active)
+        if len(choices) > 1 and defender is None:
+            # Preserve the order, including pin decisions, without committing a partial move.
+            self._state = replace(self._state, version=self._state.version + 1, neutral_choice={
+                "tile_id": entry["to_tile_id"], "actor": choices[0], "options": choices,
+                "invader": country_id, "order_index": order_index,
+                "leave_strength": leave_strength, "leave_by_tile": leave_by_tile,
+            })
+            return self._state
+        spawned = apply_neutral_entry(
+            entry, updated_countries, next_tiles, updated_units, self._state.turn_order,
+            defender=defender, pact_active=self._state.pact_active,
+        )
 
         next_pending_carrier = self._state.carrier_pending_fleets
         next_confs = self._state.phase_confirmations
@@ -350,8 +360,8 @@ class GameEngine:
             carrier_pending_fleets=next_pending_carrier,
             phase_confirmations=next_confs,
             combat_start_contested_sea_tiles=contested_sea,
-            round_extra_stress=next_extra_stress,
-            round_neutral_defense_units=tuple(next_neutral_def),
+            neutral_choice={},
+            round_neutral_defense_units=(*self._state.round_neutral_defense_units, *spawned),
         )
         return self._state
 
@@ -606,7 +616,7 @@ class GameEngine:
                 )
             )
             if not owner_is_friendly:
-                orig_cid = _RESTORE_TO.get(tile_id, tile.original_country_id)
+                orig_cid = RESTORE_TO.get(tile_id, tile.original_country_id)
                 orig_obj = next_countries.get(orig_cid) if orig_cid else None
                 can_restore_orig = (
                     orig_cid is not None
@@ -1317,6 +1327,8 @@ class GameEngine:
         unit_counts: Mapping[str, int],
         relief_count: int = 0,
         relief_payment: Mapping[str, int] | None = None,
+        *,
+        allocations: Mapping[str, Mapping[str, int]] | None = None,
     ) -> MatchState:
         if self._state.round_state.phase != Phase.PRODUCTION:
             raise ValueError("Production can only be submitted during PRODUCTION phase.")
@@ -1337,6 +1349,8 @@ class GameEngine:
                 "osr": max(0, int(payment.get("osr", 0))),
             },
         }
+        if allocations is not None:
+            next_orders[country_id]["allocations"] = {tid: dict(items) for tid, items in allocations.items()}
         confirmed = list(self._state.phase_confirmations)
         if country_id not in confirmed:
             confirmed.append(country_id)
@@ -1396,6 +1410,19 @@ class GameEngine:
             player_id,
         )
         if any(sum(u_map.values()) > 0 for u_map in produced.values()):
+            # Apply preassigned purchases to local copies before committing any charges.
+            pending = self._state.pending_deployments
+            for cid, order in production_orders.items():
+                if "allocations" not in order:
+                    continue
+                for tid, items in order["allocations"].items():
+                    for troop, count in items.items():
+                        produced, pending = _assign_production_unit(
+                            self._state.round_state, next_countries, self._state.tiles,
+                            produced, pending, cid, tid, troop, count,
+                        )
+                if produced.get(cid):
+                    raise ValueError("Incomplete production allocation.")
             self._state = replace(
                 self._state,
                 version=self._state.version + 1,
@@ -1403,6 +1430,7 @@ class GameEngine:
                 production_orders={},
                 production_assigning=True,
                 production_pool=produced,
+                pending_deployments=pending,
                 phase_confirmations=(),
             )
             return self._state
@@ -1552,8 +1580,15 @@ class GameEngine:
             player_id,
             expected_round=next_round.round_number,
         )
+        previous_operations = {
+            cid: [{"target": order.get("to_tile_id"), "result": result}
+                  for order, result in zip(orders, self._state.movement_order_states.get(cid, ()))
+                  if isinstance(order.get("to_tile_id"), str) and order["to_tile_id"] in refreshed_tiles]
+            for cid, orders in self._state.planning_orders.items()
+        }
         self._state = replace(
             self._state,
+            previous_operations=previous_operations,
             version=self._state.version + 1,
             round_state=econ_res.round_state,
             countries=econ_res.countries,
@@ -1856,6 +1891,8 @@ class GameEngine:
     def skip_movement_order(
         self, player_id: str, country_id: str, order_index: int
     ) -> MatchState:
+        if self._state.neutral_choice:
+            raise ValueError("请先由防守方选择指挥国家。")
         order_states = self._state.movement_order_states
         if not order_states:
             order_states = {

@@ -23,6 +23,7 @@ const MAX_PLANNING_ORDERS := 9
 
 var selected_country_id := ""
 var is_solo_mode := true
+var solo_ai := false
 var is_multiplayer_match := false
 var is_loading_solo_save := false
 var _loaded_drafts: Dictionary = {}
@@ -40,6 +41,8 @@ var surrender_votes: Dictionary = {}
 var current_round := 1
 var current_phase := ""
 var pact_active := false
+var restricted_army_tiles: Dictionary = {}
+var neutral_choice: Dictionary = {}
 var match_version := 0
 var player_count := 2
 var turn_order: Array = []
@@ -439,7 +442,22 @@ func _ready() -> void:
 			if save_payload.get("local_drafts") is Dictionary:
 				_loaded_drafts = save_payload["local_drafts"]
 				save_payload.erase("local_drafts")
-			_game_client.start_solo_from_save(save_payload)
+			if save_payload.get("deepseek", false) and save_payload.get("solo_ai", false):
+				var dialog := ConfirmationDialog.new()
+				dialog.title = "恢复苏联 AI"
+				dialog.dialog_text = "继续使用 DeepSeek 将发送苏联视角的战况、地图及规则，按 API 用量计费。"
+				dialog.ok_button_text = "继续使用 DeepSeek"
+				dialog.cancel_button_text = "改用离线 AI"
+				add_child(dialog)
+				dialog.confirmed.connect(func(): _game_client.start_solo_from_save(save_payload, true))
+				dialog.canceled.connect(func(): _game_client.start_solo_from_save(save_payload))
+				dialog.visibility_changed.connect(func():
+					if not dialog.visible:
+						dialog.queue_free()
+				)
+				dialog.popup_centered()
+			else:
+				_game_client.start_solo_from_save(save_payload)
 	if tree != null and tree.has_meta("multiplayer_initial_state"):
 		var init_st: Variant = tree.get_meta("multiplayer_initial_state")
 		tree.remove_meta("multiplayer_initial_state")
@@ -693,12 +711,13 @@ func _on_save_exported(save_data: Dictionary) -> void:
 	save_exported.emit(save_data)
 
 
-func select_country(country_id: String, focus_tile_id: String) -> bool:
+func select_country(country_id: String, focus_tile_id: String, use_ai: bool = false, deepseek: bool = false) -> bool:
 	if not _focus_camera_on_tile(focus_tile_id):
 		return false
+	solo_ai = use_ai
 	selected_country_id = country_id
 	country_selected.emit(country_id)
-	_game_client.start_solo_match(country_id, get_selected_scenario_id())
+	_game_client.start_solo_match(country_id, get_selected_scenario_id(), solo_ai, deepseek)
 	return true
 
 
@@ -730,7 +749,7 @@ func claim_active_country(cid: String) -> void:
 
 
 func switch_solo_country(country_id: String) -> bool:
-	if selected_country_id.is_empty():
+	if selected_country_id.is_empty() or solo_ai:
 		return false
 	if is_multiplayer_match:
 		if not owned_country_ids.has(country_id):
@@ -873,6 +892,8 @@ func _on_match_state_received(state: Dictionary) -> void:
 	current_round = int(state.get("round_number", 1))
 	current_phase = str(state.get("phase", ""))
 	pact_active = bool(state.get("pact_active", false))
+	restricted_army_tiles = state.get("restricted_army_tiles", {})
+	neutral_choice = state.get("neutral_choice", {})
 	if current_round > prev_round or (current_phase == "PLANNING" and prev_phase != "PLANNING"):
 		_planning_orders_by_country.clear()
 		_planning_confirmed_by_country.clear()
@@ -949,6 +970,9 @@ func _on_match_state_received(state: Dictionary) -> void:
 	var raw_traded: Variant = state.get("round_traded_countries", [])
 	round_traded_countries = raw_traded if raw_traded is Array else []
 	is_multiplayer_match = is_multiplayer_match or bool(state.get("is_multiplayer", false))
+	solo_ai = bool(state.get("solo_ai", false))
+	if solo_ai:
+		owned_country_ids.assign(["GER"])
 	if _game_client != null and "is_room_host" in _game_client:
 		is_room_host = bool(_game_client.is_room_host)
 	var raw_cs: Variant = state.get("combat_sessions", {})
@@ -1370,7 +1394,8 @@ func _load_ports() -> void:
 			if not _ports_by_land.has(lid):
 				_ports_by_land[lid] = []
 			_ports_by_land[lid].append(entry)
-			var coast_pt := _compute_port_coast_point(lid, sid)
+			var pos: Array = entry.get("position", [])
+			var coast_pt := lonlat_to_map(float(pos[0]), float(pos[1])) if pos.size() == 2 else _compute_port_coast_point(lid, sid)
 			if coast_pt != Vector2.INF:
 				_port_coast_points.append({
 					"land_tile": lid,
@@ -1938,15 +1963,19 @@ func reorder_planning_order(from_index: int, to_index: int) -> void:
 
 
 func vote_surrender(cid: String, vote_id: String, approve: bool) -> void:
-	if game_winner.is_empty() and (is_solo_mode or owned_country_ids.has(cid)):
+	if game_winner.is_empty() and ((is_solo_mode and not solo_ai) or owned_country_ids.has(cid)):
 		_game_client.vote_surrender(cid, vote_id, approve)
+
+
+func choose_neutral_defender(defender: String) -> void:
+	_game_client.choose_neutral_defender(defender, match_version)
 
 
 func can_break_pact() -> bool:
 	return (
 		pact_active and current_phase == "PLANNING" and game_winner.is_empty()
 		and selected_country_id in ["JPN", "SOV"]
-		and (is_solo_mode or owned_country_ids.has(selected_country_id))
+		and ((is_solo_mode and not solo_ai) or owned_country_ids.has(selected_country_id))
 	)
 
 
@@ -2896,6 +2925,9 @@ func precheck_planning_order(order: Dictionary, order_index: int = -1, all_order
 	var start_sea := str(from_tile.get("kind", "")) == "sea"
 	var dest_sea := str(to_tile.get("kind", "")) == "sea"
 
+	if unit_type == "army" and to_id in restricted_army_tiles.get(cid, []):
+		return "中苏互不侵犯条约禁止陆军进入对方控制的原始领土" if cid in ["CHN", "SOV"] else "斯大林主义禁止进入无轴心国陆军的苏控原始苏联领土"
+
 	if cid == "CHN" and unit_type == "army" and dest_sea:
 		return "中国陆军不可下海"
 
@@ -3002,6 +3034,8 @@ func _precheck_railway_reachable(start_id: String, dest_id: String, country_id: 
 			if nb_tile.is_empty() or not bool(nb_tile.get("scenario_enabled", true)):
 				continue
 			if str(nb_tile.get("kind", "")) == "sea" or bool(_disabled_railways.get(nb, false)):
+				continue
+			if nb in restricted_army_tiles.get(country_id, []):
 				continue
 			if not (str(nb_tile.get("faction", "")) in friendly_factions):
 				continue

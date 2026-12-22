@@ -4,6 +4,7 @@ from dataclasses import replace
 
 from .models import Country, Tile, Unit, UnitType
 from .movement import (
+    allied_restrictions,
     are_enemies,
     update_conflict_markers,
     _has_enemy_units_on_tile,
@@ -56,7 +57,10 @@ def valid_air_landing_tiles(
                 queue.append((nxt, dist + 1))
 
     valid: list[str] = []
+    forbidden = allied_restrictions(countries, tiles, units)[1].get(country_id, ())
     for tid in reachable:
+        if tid in forbidden:
+            continue
         tile = tiles[tid]
         if tile.is_impassable:
             continue

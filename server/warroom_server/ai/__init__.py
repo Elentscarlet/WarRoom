@@ -1,0 +1,1 @@
+"""Offline solo opponents."""

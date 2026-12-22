@@ -1,0 +1,167 @@
+"""Human-readable companion to the local single-player decision log."""
+
+from datetime import datetime
+import json
+import re
+
+
+def _block(text, language="text"):
+    # Treat model replies as literal data even if they contain Markdown or HTML.
+    fence = "`" * max(3, 1 + max((len(s) for s in re.findall(r"`+", text)), default=0))
+    return f"{fence}{language}\n{text}\n{fence}"
+
+
+def _json(value):
+    return _block(json.dumps(value, ensure_ascii=False, indent=2), "json")
+
+
+def _details(label, block):
+    return f"<details>\n<summary>{label}</summary>\n\n{block}\n\n</details>"
+
+
+def _selection(selected):
+    if not selected:
+        return "本次尚无采纳记录。"
+    if "orders" in selected:
+        orders = selected["orders"]
+        summary = f"石油出价 **{selected['oil_bid']}**，共 **{len(orders)}** 条指令。"
+        if not orders:
+            return summary + "全军留守。"
+        lines = [summary, "", "| 顺序 | 部队 | 起点 | 目标 |", "|---:|---|---|---|"]
+        for index, order in enumerate(orders, 1):
+            lines.append(f"| {index} | {order['unit_id']} | {order['from_tile_id']} | {order['to_tile_id']} |")
+        return "\n".join(lines)
+    names = {"inf": "步兵", "art": "炮兵", "arm": "装甲", "ftr": "战斗机", "bmr": "轰炸机",
+             "SS": "潜艇", "CR": "巡洋舰", "CV": "航母", "BB": "战列舰"}
+    if "stances" in selected:
+        lines = [f"战场 **{selected['tile_id']}**", "", "| 兵种 | 姿态 | 数量 |", "|---|---|---:|"]
+        for troop, choices in selected["stances"].items():
+            for stance, count in choices.items():
+                if count:
+                    lines.append(f"| {names.get(troop, troop)} | {stance} | {count} |")
+        return "\n".join(lines)
+    units = "、".join(f"{names.get(k, k)} × {v}" for k, v in selected.get("units", {}).items())
+    relief = selected.get("relief_count", int(bool(selected.get("relief_payment"))))
+    if relief:
+        units = "、".join(filter(None, [units, f"减压物资 × {relief}"]))
+    if not units:
+        units = "保留资源"
+    lines = [f"采购方案 **{units}**", "", "| 资源 | 消耗 | 剩余 |", "|---|---:|---:|"]
+    for k, name in (("oil", "石油"), ("iron", "钢铁"), ("osr", "民用物资")):
+        lines.append(f"| {name} | {selected['cost'][k]} | {selected['remaining'][k]} |")
+    if selected.get("allocations"):
+        lines += ["", "| 工厂 | 生产分配 |", "|---|---|"]
+        for tid, troops in selected["allocations"].items():
+            items = "、".join(f"{names.get(k, k)} × {n}" for k, n in troops.items())
+            lines.append(f"| {tid} | {items} |")
+    if selected.get("reserve_reason"):
+        lines += ["", "**资源结余说明**", "", _block(selected["reserve_reason"])]
+    return "\n".join(lines)
+
+
+def _briefing(payload):
+    totals = payload.get("on_map_totals")
+    if not totals:
+        return ""
+    lines = ["### 决策前战况", "", "| 国家 | 陆军 | 空军 | 海军 | 油 / 铁 / 民用物资 | 压力 |",
+             "|---|---:|---:|---:|---|---|"]
+    for cid, types in totals.items():
+        nation = payload["nations"][cid]
+        counts = [sum(types.get(k, 0) for k in group)
+                  for group in (("inf", "art", "arm"), ("ftr", "bmr"), ("SS", "CR", "CV", "BB"))]
+        stock = " / ".join(str(nation["stockpile"][k]) for k in ("oil", "iron", "osr"))
+        lines.append(f"| {cid} | {counts[0]} | {counts[1]} | {counts[2]} | {stock} | "
+                     f"{nation['stress']}/{nation['pressure_limit']} |")
+    lines += ["", "| 地块 | 控制国 | 战略价值 | 驻军（陆 / 空 / 海） | 工厂产能 |",
+              "|---|---|---:|---|---:|"]
+    for tid, tile in payload["board"].items():
+        armies = []
+        for cid, branches in tile["stationed"].items():
+            count = " / ".join(str(branches.get(k, 0)) for k in ("army", "air_force", "navy"))
+            armies.append(f"{cid} {count}")
+        owner = tile["owner"] or ("海域" if tile["sea"] else "中立")
+        lines.append(f"| {tid} {tile['name']} | {owner} | {tile['vp']} | "
+                     f"{'、'.join(armies) or '—'} | {tile.get('factory_limit', '—')} |")
+    return "\n".join(lines)
+
+
+def markdown_report(records):
+    if not records:
+        return "# 单人 AI 决策日志\n"
+    outputs = {r["decision_id"]: r for r in records if r["event"] == "output"}
+    # Older logs have no explicit link from an offline decision to its failed request.
+    fallbacks = {}
+    for previous, following in zip(records, records[1:]):
+        if (previous["event"] == "output" and following["event"] == "decision"
+                and following.get("fallback_reason") == previous.get("status")
+                and following.get("status") == "applied"
+                and all(previous[k] == following[k] for k in ("round", "phase", "country"))):
+            fallbacks[previous["decision_id"]] = following
+    parts = ["# 单人 AI 决策日志", f"对局 `{records[0]['match_id']}`",
+             "采纳表示计划已提交。实际移动和战果取决于随后结算。"]
+    for request in records:
+        if request["event"] == "output":
+            continue
+        offline = request["event"] == "decision"
+        result = request if offline else outputs.get(request["decision_id"], {})
+        phase = {"PLANNING": "战略规划", "PRODUCTION": "生产", "COMBAT": "战斗姿态"}[request["phase"]]
+        source = "离线策略" if offline else "DeepSeek"
+        time = datetime.fromisoformat(request["time"]).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+        status = result.get("status", "等待回复")
+        parts += [f"## 第 {request['round']} 轮 · {phase} · {request['country']} · {source}",
+                  f"{time} · {status} · 决策编号 `{request['decision_id']}`"]
+        if offline:
+            if request.get("fallback_reason"):
+                parts.append(f"切换原因 `{request['fallback_reason']}`")
+            payload = request["input"]
+        else:
+            enabled = request["thinking"] == "enabled"
+            limit = request.get("max_tokens")
+            cap = f"{limit} Token" if limit else "由 API 决定"
+            parts.append(f"模型 `{request['model']}` · 思考{'开启' if enabled else '关闭'} · 输出上限{cap}")
+            if enabled and request.get("reasoning_effort"):
+                parts.append(f"思考强度 `{request['reasoning_effort']}`")
+            if result:
+                parts.append(f"耗时 {result['ms']} ms · 结束原因 `{result.get('finish_reason') or '未知'}`")
+            counts = result.get("tokens")
+            if counts:
+                parts.append(f"输入 {counts['hit'] + counts['miss']} Token（缓存命中 {counts['hit']}）"
+                             f" · 输出 {counts['output']} Token（含思考 {counts['reasoning']}）")
+            system, user = request["messages"]
+            payload = json.loads(user["content"])
+            parts.append(_details("系统提示词", _block(system["content"])))
+        if payload.get("on_map_totals"):
+            parts.append(_briefing(payload))
+        parts.append(_details("输入战况与可用行动", _json(payload)))
+        if not result:
+            continue
+        if not offline:
+            reasoning = result.get("reasoning_content")
+            missing = "接口未返回思考内容。" if enabled else "本次请求未开启思考模式。"
+            parts.append(_details("DeepSeek 思考内容", _block(reasoning) if reasoning else missing))
+            content = result.get("content")
+            if result.get("finish_reason") == "length":
+                if counts and counts["reasoning"] == counts["output"] > 0 and not (content or "").strip():
+                    reply = f"**输出已截断。** 全部 {counts['output']} 个输出 Token 都用于思考，未生成决策正文。"
+                elif (content or "").strip():
+                    reply = "**输出已截断，以下内容没有提交。**\n\n" + _block(content)
+                else:
+                    reply = "**输出已截断，未返回可提交的决策正文。**"
+            elif content and result.get("status") == "applied":
+                try:
+                    reply = _json(json.loads(content))
+                except ValueError:
+                    reply = _block(content)
+            else:
+                reply = _block(content) if content else "未收到回复正文。"
+            parts += ["### 模型回复", reply]
+        else:
+            parts.append(_details("离线策略输出", _json(result["answer"])))
+        fallback = fallbacks.get(request["decision_id"])
+        if fallback:
+            parts += ["### 采纳结果 · 离线策略已接管", _selection(fallback["selected"])]
+        elif not result.get("selected"):
+            parts += ["### 采纳结果", "模型回复未采纳，日志中尚未找到对应的接管记录。"]
+        else:
+            parts += ["### 采纳结果", _selection(result["selected"])]
+    return "\n\n".join(parts) + "\n"

@@ -874,7 +874,9 @@ class CombatSessionP0Tests(unittest.TestCase):
             pending_deployments={"GER": {"G7": {"inf": 1}}},
         )
         eng.combat_open_session("G7")
-        eng.combat_confirm("SOV", "G7", True)
+        # Keep the only invading infantry alive for the capture assertion below.
+        with patch.object(cs, "roll_d12_batch", return_value={"red": 2}):
+            eng.combat_confirm("SOV", "G7", True)
         # Skip air -> bombing
         self.assertEqual(eng.state.combat_sessions["G7"]["stage"], "bombing")
         with patch.object(cs, "roll_d12_batch", return_value={"blue": 2, "black": 1, "white": 1}):

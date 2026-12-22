@@ -1,4 +1,6 @@
 # Build & release outputs
+deepseek.ini
+.idea/
 build/
 dist/
 
@@ -9,3 +11,5 @@ __pycache__/
 
 # PowerShell module discovery cache
 /Microsoft/Windows/PowerShell/ModuleAnalysisCache
+
+server/logs/

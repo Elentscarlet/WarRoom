@@ -157,6 +157,9 @@ def resolve_morale(
             country,
             stress=new_stress,
             status=STATUS_ORDER[status_idx],
+            reached_red_zone=country.reached_red_zone or STATUS_ORDER[status_idx] in (
+                CountryStatus.ECONOMIC_COLLAPSE, CountryStatus.MASS_DESERTIONS
+            ),
             pressure_limit=limit,
         )
     return next_countries

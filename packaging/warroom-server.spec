@@ -9,6 +9,10 @@ datas = [
     (str(p), "warroom/data")
     for p in sorted(DATA_DIR.glob("*.json"))
 ]
+datas += [
+    (str(p), "server/warroom_server/ai/rules")
+    for p in sorted((ROOT / "server/warroom_server/ai/rules").glob("*.md"))
+]
 
 a = Analysis(
     [str(ROOT / "packaging" / "server_entry.py")],

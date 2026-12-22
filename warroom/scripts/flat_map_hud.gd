@@ -159,6 +159,9 @@ var _battle_board: Control
 var _sfx: Node
 var _mute_button: Button
 var _last_seen_phase := ""
+var _last_ai_status := ""
+var _ai_usage_button: Button
+var _ai_usage_dialog: AcceptDialog
 var _last_movement_log_len := -1
 var _last_carrier_pending_len := -1
 var _last_turn_order_filled := -1
@@ -415,6 +418,30 @@ func _show_country_picker(picker_theme: Theme) -> void:
 			first_btn = btn
 	if first_btn != null:
 		first_btn.grab_focus()
+	if sc_id == "eastern_front":
+		var ai_button := Button.new()
+		ai_button.text = "德国对阵苏联 AI（离线）"
+		ai_button.custom_minimum_size.y = 42
+		ai_button.tooltip_text = "你指挥德国，苏联由本地程序自动操作。上方国旗保留手动玩法。"
+		ai_button.pressed.connect(func() -> void:
+			if _map.select_country("GER", "G1", true):
+				overlay.hide()
+				overlay.queue_free()
+		)
+		layout.add_child(ai_button)
+		var model_button := Button.new()
+		model_button.text = "德国对阵苏联 · DeepSeek（计费）"
+		model_button.custom_minimum_size.y = 42
+		model_button.tooltip_text = "在 server/deepseek.ini 中填写 api_key。未配置或调用失败时自动使用离线 AI。"
+		model_button.pressed.connect(func() -> void:
+			if _map.select_country("GER", "G1", true, true):
+				overlay.hide()
+				overlay.queue_free()
+		)
+		layout.add_child(model_button)
+		var note := _label("向 DeepSeek 发送苏联视角战况、地图及规则\n规划、生产各一次，每处交战另计一次", 13, MUTED_COLOR)
+		note.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		layout.add_child(note)
 
 
 func _add_country_button(
@@ -565,6 +592,9 @@ func _refresh_switch_country_bar(active_country_id: String) -> void:
 		ch.queue_free()
 
 	var available: Array[String] = []
+	if _map.solo_ai:
+		_switch_country_bar.hide()
+		return
 	if bool(_map.is_multiplayer_match):
 		for owned_v in _map.owned_country_ids:
 			available.append(str(owned_v))
@@ -634,7 +664,55 @@ func _on_combat_session_updated(tile_id: String, session: Dictionary) -> void:
 		_battle_board.sync_server_sessions(_map.combat_sessions)
 
 
+func _update_ai_usage(state: Dictionary, status: String) -> void:
+	if _ai_usage_button == null:
+		return
+	var usage: Dictionary = state.get("deepseek_usage", {})
+	_ai_usage_button.visible = not usage.is_empty()
+	if usage.is_empty():
+		return
+	var limit: Variant = usage.get("budget_yuan")
+	var budget := "未设置" if limit == null else "¥%.2f" % float(limit)
+	var cost := "¥%.5f" % float(usage.get("cost_yuan", 0))
+	var reasons := {
+		"missing_key": "请检查 server/deepseek.ini 中的 api_key", "local_only": "仅支持本机单人连接",
+		"authentication": "密钥验证失败", "balance": "账户余额不足", "rate_limit": "请求受限",
+		"balance_query": "未能获取人民币余额",
+		"timeout": "请求超时", "network": "网络连接失败", "provider": "服务异常",
+		"output_limit": "模型输出达到上限，已切换离线策略",
+		"invalid_reply": "回复未通过校验", "stale": "局面已变化", "restored": "跳过读档前已请求的决策",
+		"unavailable": "暂时不可用", "budget": "本局剩余预算不足", "bad_config": "请检查 server/deepseek.ini 配置",
+	}
+	var mode := "待命" if status == "ready" else "决策中" if status == "thinking" else "已采用"
+	if reasons.has(status):
+		mode = "离线"
+	var unknown := int(usage.get("unknown", 0))
+	var synced := bool(usage.get("balance_synced", false))
+	var balance := "尚未查询" if usage.get("balance_yuan") == null else "¥%.5f" % float(usage.get("balance_yuan", 0))
+	_ai_usage_button.text = "苏联 AI · %s  |  本局 %s%s / %s" % [mode, cost, "" if synced else "（待同步）", budget]
+	var detail := "苏联 · DeepSeek · %s" % mode
+	if reasons.has(status):
+		detail += "（%s）" % reasons[status]
+	detail += "\n\nDeepSeek 账户余额 %s%s" % [balance, "" if synced else "（待同步）"]
+	detail += "\n本局余额减少 %s    单局预算 %s" % [cost, budget]
+	detail += "\n请求 %d 次    预算拦截 %d 次    累计等待 %.2f 秒" % [int(usage.get("requests", 0)), int(usage.get("blocked", 0)), float(usage.get("ms", 0)) / 1000.0]
+	detail += "\n\n输入 %d Token（缓存命中 %d，未命中 %d）" % [int(usage.get("hit", 0)) + int(usage.get("miss", 0)), int(usage.get("hit", 0)), int(usage.get("miss", 0))]
+	detail += "\n输出 %d Token（含推理 %d）" % [int(usage.get("output", 0)), int(usage.get("reasoning", 0))]
+	detail += "\n缺少 Token 统计的请求 %d 次" % unknown
+	detail += "\n\n余额为整个账户共享，其他密钥的消费也会影响差值。"
+	detail += "\n达到预算后停止新请求，最后一次扣费可能超出预算。"
+	_ai_usage_dialog.dialog_text = detail
+	if status != _last_ai_status and reasons.has(status):
+		_show_save_toast("DeepSeek · %s，已使用离线 AI" % reasons[status], true)
+
+
 func _on_match_state_updated(state: Dictionary) -> void:
+	var ai_status := str(state.get("deepseek_status", ""))
+	_update_ai_usage(state, ai_status)
+	if ai_status != _last_ai_status:
+		_last_ai_status = ai_status
+		if ai_status == "applied":
+			_show_save_toast("苏联已采用 DeepSeek 方案", false)
 	var new_phase := str(state.get("phase", ""))
 	var new_round := int(state.get("round_number", 1))
 	var drafts: Dictionary = state.get("local_drafts", {})
@@ -688,6 +766,7 @@ func _on_match_state_updated(state: Dictionary) -> void:
 		_edit_button.visible = not _map.is_multiplayer_match
 	_refresh_save_menu_state()
 	if _battle_board != null and _map != null:
+		_battle_board.awaiting_ai_stances = ai_status == "thinking" and new_phase == "COMBAT"
 		if _battle_board.has_method("set_pending_deployments"):
 			_battle_board.set_pending_deployments(_map.pending_deployments)
 		if _battle_board.has_method("sync_server_sessions"):
@@ -702,6 +781,8 @@ func _on_match_state_updated(state: Dictionary) -> void:
 		if _map != null and not _map.game_winner.is_empty():
 			var win_zh := "轴心国胜利" if _map.game_winner == "axis" else ("同盟国胜利" if _map.game_winner == "allies" else "平局")
 			_turn_order_title.text = "对局结束 · %s" % win_zh
+		elif ai_status == "thinking":
+			_turn_order_title.text = "第 %d 轮 · 苏联正在通过 DeepSeek 决策…" % round_number
 		elif _map != null and not _map.pending_turn_order_country.is_empty():
 			var country_id: String = _map.pending_turn_order_country
 			var country_name := str(UNIT_SYMBOLS.COUNTRY_NAMES.get(country_id, country_id))
@@ -724,7 +805,7 @@ func _on_match_state_updated(state: Dictionary) -> void:
 			_bid_round_label.text = "战略出价：轮次 #%d |" % int(state.get("round_number", 1))
 		_refresh_orders_list()
 	if not _map.game_winner.is_empty():
-		for key in ["SurrenderVote", "TerritoryPicker", "BreakPactConfirm", "RejoinPicker"]:
+		for key in ["SurrenderVote", "NeutralPicker", "TerritoryPicker", "BreakPactConfirm", "RejoinPicker"]:
 			_close_choice(key)
 		if _battle_board.visible:
 			_battle_board.close_board()
@@ -846,14 +927,44 @@ func _show_rejoin_picker() -> void:
 	box.add_child(back)
 
 
+func _sync_neutral_picker() -> void:
+	if _map == null or _map.neutral_choice.is_empty() or has_node("RejoinPicker"):
+		_close_choice("NeutralPicker")
+		return
+	var pending: Dictionary = _map.neutral_choice
+	var actor := str(pending["actor"])
+	var tile_id := str(pending["tile_id"])
+	var can_choose := (_map.is_solo_mode and not _map.solo_ai) or _map.owned_country_ids.has(actor)
+	var decision := [tile_id, actor, pending["options"], can_choose]
+	var existing := get_node_or_null("NeutralPicker")
+	if existing != null and existing.get_meta("decision") == decision:
+		return
+	_close_choice("NeutralPicker")
+	var actor_name := str(UNIT_SYMBOLS.COUNTRY_NAMES.get(actor, actor))
+	var box := _choice_panel("NeutralPicker", "%s · 首次入侵，入侵国压力 +1" % tile_id)
+	get_node("NeutralPicker").set_meta("decision", decision)
+	if not can_choose:
+		box.add_child(_label("等待%s玩家指定防守指挥国" % actor_name, 14, TITLE_COLOR))
+		return
+	box.add_child(_label("由%s玩家选择指挥国，推荐最近陆军所属国，同距按顺位。" % actor_name, 13, TITLE_COLOR))
+	for raw in pending["options"]:
+		var cid := str(raw)
+		var btn := Button.new()
+		btn.text = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(cid, cid)) + ("（推荐）" if cid == actor else "")
+		btn.custom_minimum_size.y = 36
+		btn.pressed.connect(func() -> void: _map.choose_neutral_defender(cid))
+		box.add_child(btn)
+
+
 func _sync_territory_picker() -> void:
+	_sync_neutral_picker()
 	if _map == null or has_node("RejoinPicker"):
 		_close_choice("TerritoryPicker")
 		return
 	for tid in _map.combat_sessions:
 		var session: Dictionary = _map.combat_sessions[tid]
 		var actor := str(session.get("allocation_actor", ""))
-		if actor.is_empty() or not (_map.is_solo_mode or _map.owned_country_ids.has(actor)):
+		if actor.is_empty() or not ((_map.is_solo_mode and not _map.solo_ai) or _map.owned_country_ids.has(actor)):
 			continue
 		var existing := get_node_or_null("TerritoryPicker")
 		if existing != null and existing.get_meta("decision") == [tid, actor]:
@@ -1602,7 +1713,7 @@ func _on_conflict_tile_selected(tile_id: String) -> void:
 	if _battle_board.has_method("set_pending_deployments"):
 		_battle_board.set_pending_deployments(_map.pending_deployments)
 	_battle_board.multiplayer_mode = true
-	_battle_board.solo_hotseat = _map.is_solo_mode
+	_battle_board.solo_hotseat = _map.is_solo_mode and not _map.solo_ai
 	_map.combat_open_session(tile_id)
 	_battle_board.open_battle(info["tile"], bool(info["is_sea"]), info["units"], str(_map.selected_country_id))
 
@@ -2399,6 +2510,17 @@ func _add_top_strip(parent: VBoxContainer) -> void:
 			_refresh_battle_reports()
 	)
 	order.add_child(_battle_report_btn)
+
+	_ai_usage_dialog = AcceptDialog.new()
+	_ai_usage_dialog.title = "本局 AI 用量"
+	add_child(_ai_usage_dialog)
+	_ai_usage_button = Button.new()
+	_ai_usage_button.name = "AIUsage"
+	_ai_usage_button.hide()
+	_ai_usage_button.tooltip_text = "点击查看 Token、费用和预算明细"
+	_ai_usage_button.add_theme_font_size_override("font_size", 12)
+	_ai_usage_button.pressed.connect(func() -> void: _ai_usage_dialog.popup_centered())
+	order.add_child(_ai_usage_button)
 
 	var details := VBoxContainer.new()
 	details.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -3721,6 +3843,12 @@ func _emit_state_diff_sfx(state: Dictionary) -> void:
 	if mv_log is Array:
 		if _last_movement_log_len >= 0 and mv_log.size() > _last_movement_log_len:
 			var last_entry: Variant = mv_log[mv_log.size() - 1]
+			if last_entry is Dictionary and last_entry.has("neutral_defender"):
+				var invader := str(last_entry["country_id"])
+				var defender := str(last_entry["neutral_defender"])
+				_show_save_toast("%s 首次入侵 %s，压力 +1。防军由%s指挥。" % [
+					UNIT_SYMBOLS.COUNTRY_NAMES.get(invader, invader), last_entry["to_tile_id"],
+					UNIT_SYMBOLS.COUNTRY_NAMES.get(defender, defender)], false)
 			if last_entry is Dictionary and str(last_entry.get("status", "")) == "skipped":
 				_sfx.play("skip_order")
 			else:

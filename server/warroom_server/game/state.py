@@ -7,6 +7,7 @@ from .movement import (
     ALLIED_COUNTRIES,
     AXIS_COUNTRIES,
     _required_pinned_troops,
+    allied_restrictions,
     are_enemies,
 )
 from .phases import Phase, RoundState
@@ -35,6 +36,8 @@ class MatchState:
     turn_order: tuple[str | None, ...] = ()
     railways: dict[str, tuple[str, ...]] = field(default_factory=dict)
     movement_log: tuple[dict, ...] = ()
+    # One round of targets and execution states, without orders or player data.
+    previous_operations: dict[str, list[dict]] = field(default_factory=dict)
     movement_order_states: dict[str, tuple[str, ...]] = field(default_factory=dict)
     movement_turn_index: int = 0
     # (country, air unit, departure tile during refit or source fleet during dispatch)
@@ -57,6 +60,7 @@ class MatchState:
     production_assigning: bool = False
     production_pool: dict[str, dict[str, int]] = field(default_factory=dict)
     pending_deployments: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
+    neutral_choice: dict = field(default_factory=dict)
     pact_active: bool = False
     pact_broken_by: str | None = None
     pact_broken_round: int | None = None
@@ -230,6 +234,9 @@ class MatchState:
             "bombed_tiles": {
                 tid: tile.bomb_tokens for tid, tile in self.tiles.items() if tile.bomb_tokens > 0
             },
+            "neutral_choice": {k: self.neutral_choice[k] for k in ("tile_id", "actor", "options")
+                               if k in self.neutral_choice},
+            "restricted_army_tiles": allied_restrictions(self.countries, self.tiles, self.units)[0],
             "pact_active": self.pact_active,
             "pact_broken_by": self.pact_broken_by,
             "game_winner": self.game_winner,

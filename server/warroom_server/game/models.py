@@ -50,6 +50,7 @@ class Country:
     stockpile: Resources = field(default_factory=lambda: Resources(0, 0, 0))
     can_gain_oil: bool = True
     is_collapsed: bool = False
+    reached_red_zone: bool = False
 
 
 @dataclass

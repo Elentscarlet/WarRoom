@@ -43,10 +43,10 @@ try {
         Copy-Item -LiteralPath (Join-Path $Root $rel) -Destination (Join-Path $BundleDir $rel) -Force
     }
 
-    # Copy server/warroom_server (pure .py only, excluding __pycache__)
+    # Include phase-specific AI rules alongside the Python package.
     $SrcServer = Join-Path $Root "server\warroom_server"
     $DstServer = Join-Path $BundleDir "server\warroom_server"
-    Get-ChildItem -LiteralPath $SrcServer -Recurse -File -Filter "*.py" | ForEach-Object {
+    Get-ChildItem -LiteralPath $SrcServer -Recurse -File -Include "*.py", "*.md" | ForEach-Object {
         $relPath = $_.FullName.Substring($SrcServer.Length).TrimStart('\', '/')
         $target = Join-Path $DstServer $relPath
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null

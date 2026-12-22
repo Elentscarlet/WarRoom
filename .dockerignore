@@ -1,4 +1,5 @@
 .git/
+**/deepseek.ini
 .idea/
 .vscode/
 build/
@@ -26,3 +27,5 @@ warroom/*.svg
 *.exe
 *.pck
 *.log
+
+server/logs/
