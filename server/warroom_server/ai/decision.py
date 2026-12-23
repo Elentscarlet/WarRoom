@@ -12,26 +12,35 @@ from ..game.movement import _required_pinned_troops, find_movement_route
 from ..game.phases import Phase
 from ..game.production import RELIEF_TOTAL_COST, UNIT_PRODUCTION_COSTS, validate_production_order
 from ..game.refit import naval_deploy_sea_tiles
-from .context import summarize
+from .context import static_map, summarize
 
 
-@lru_cache(maxsize=3)
-def _instructions(phase):
+@lru_cache(maxsize=8)
+def _instructions(phase, map_json, costs_json):
     root = Path(__file__).with_name("rules")
     def read(name):
         return (root / (name + ".md")).read_text(encoding="utf-8").strip()
 
-    stats = [f"战斗参数：每方空战和地面或海面交战各最多 {MAX_DICE_PER_STAGE} 骰。"
-             "下表每行依次是兵种、姿态、对空骰、轰炸或对地/海用途及骰数、耐久。"
-             "同一战场同一兵种的第一行是默认姿态。"]
-    for label, slots in (("陆地战场", LAND_SLOTS), ("海域战场", OCEAN_SLOTS)):
+    stats = [
+        "## 战斗参数",
+        f"每方空战和地面或海面交战各最多 {MAX_DICE_PER_STAGE} 骰。同一战场同一兵种的第一行是默认姿态。",
+    ]
+    for label, slots in (("### 陆地战场", LAND_SLOTS), ("### 海域战场", OCEAN_SLOTS)):
+        stats.append("")
         stats.append(label)
+        stats.append("| 兵种 | 姿态 | 对空骰 | 轰炸/对地海 | 耐久 |")
+        stats.append("|---|---|---:|---|---:|")
         for slot in slots:
-            stats.append(f"{slot['troop']} {slot['stance']} {slot['air']} "
-                         f"{slot['surface_label']}{slot['surface']} {slot['hp']}")
+            stats.append(f"| {slot['troop']} | {slot['stance']} | {slot['air']} | "
+                         f"{slot['surface_label']}{slot['surface']} | {slot['hp']} |")
+    stats.append("")
     stats.append("每枚损失的伤亡分：" + json.dumps(CASUALTY_POINTS, separators=(",", ":")))
+    static_block = "\n\n".join((
+        "## 静态地图 (map)\n" + map_json,
+        "## 单位造价 (unit_costs)\n" + costs_json,
+    ))
     return "\n\n".join((read("core"), read("eastern_front"), read("battle"),
-                        "\n".join(stats), read(phase.name.lower())))
+                        "\n".join(stats), static_block, read(phase.name.lower())))
 
 
 def _planning(state, cid, context):
@@ -45,12 +54,13 @@ def _offline_attacks(state, cid, context):
     groups = {}
     for (owner, uid), unit in state.units.items():
         src = unit.tile_id
-        if owner != cid or unit.unit_type.value != "army" or board[src]["sea"] or state.tiles[src].is_capital:
+        tile = state.tiles[src]
+        if owner != cid or unit.unit_type.value != "army" or tile.is_sea or tile.is_capital:
             continue
-        for dest in board[src]["neighbors"]:
+        for dest in sorted(n for n in tile.neighbor_ids if n in board):
             if board[dest]["owner"] not in (None, cid):
                 moving = sum(unit.strength.values()) - _required_pinned_troops(
-                    unit, cid, state.tiles[src], state.units,
+                    unit, cid, tile, state.units,
                     pact_active=state.pact_active, next_tile=state.tiles[dest], countries=state.countries,
                 )
                 if moving > 0:
@@ -62,7 +72,7 @@ def _offline_attacks(state, cid, context):
         for uid, src, moving in sorted(moves, key=lambda x: -x[2]):
             if len(orders) >= context["max_orders"]:
                 break
-            if src in origins and board[src]["conflict"]:
+            if src in origins and board[src].get("conflict"):
                 continue
             origins.add(src)
             total += moving
@@ -88,7 +98,7 @@ def _production(state, view, cid, context):
     context["can_spend_oil"] = country.can_gain_oil
 
 
-def _offline_production(context, cid):
+def _offline_production(state, context, unit_costs, cid):
     nation = context["nations"][cid]
     stock = dict(nation["stockpile"])
     sites = context["sites"]
@@ -108,14 +118,15 @@ def _offline_production(context, cid):
     # Spend odd steel on armor before pairing the rest for artillery.
     def nearby_armies(tid):
         board = context["board"]
-        return sum(branches.get("army", 0) for nb in board[tid]["neighbors"] if not board[nb]["sea"]
-                   for owner, branches in board[nb]["stationed"].items() if owner != cid)
+        return sum(branches.get("army", 0)
+                   for nb in state.tiles[tid].neighbor_ids if nb in board and not state.tiles[nb].is_sea
+                   for owner, branches in board[nb].get("stationed", {}).items() if owner != cid)
 
     for tid in sorted(sites, key=nearby_armies):
         for _ in range(sites[tid]):
             order = ("arm", "art", "inf") if stock["iron"] % 2 else ("art", "arm", "inf")
             for troop in order:
-                price = context["unit_costs"].get(troop)
+                price = unit_costs.get(troop)
                 if price and all(stock[k] >= v for k, v in price.items()):
                     items = allocations.setdefault(tid, {})
                     items[troop] = items.get(troop, 0) + 1
@@ -131,7 +142,7 @@ def _offline_production(context, cid):
             "reserve_reason": reason if sum(stock.values()) + reserve else ""}
 
 
-def _production_order(state, cid, context, answer):
+def _production_order(state, cid, context, unit_costs, answer):
     if not isinstance(answer, dict) or set(answer) != {"allocations", "relief_payment", "reserve_reason"}:
         raise ValueError("Invalid production response")
     allocations, payment, reason = answer["allocations"], answer["relief_payment"], answer["reserve_reason"]
@@ -148,7 +159,7 @@ def _production_order(state, cid, context, answer):
         if tid not in context["sites"] or not isinstance(items, dict) or not items:
             raise ValueError("Invalid production site")
         for troop, count in items.items():
-            if troop not in context["unit_costs"] or type(count) is not int or count <= 0:
+            if troop not in unit_costs or type(count) is not int or count <= 0:
                 raise ValueError("Invalid troop or count")
             if troop in ("SS", "CR", "CV", "BB") and tid not in context["naval_sites"]:
                 raise ValueError("Naval production needs an active sea region")
@@ -165,15 +176,32 @@ def _production_order(state, cid, context, answer):
                 relief_count=relief_count, cost=cost, remaining=remaining, reserve_reason=reason.strip())
 
 
-def _battle(session, cid):
+def _battle(session, state, cid):
     forces = {country: Counter() for country in session["participants"]}
     for token in session["tokens"]:
         forces[token["country_id"]][token["troop"]] += 1
     slots = OCEAN_SLOTS if session["is_sea"] else LAND_SLOTS
     allowed = {troop: [s["stance"] for s in slots if s["troop"] == troop]
                for troop in forces[cid]}
-    return {"tile_id": session["tile_id"], "is_sea": session["is_sea"],
-            "forces": forces, "allowed": allowed}
+    tid = session["tile_id"]
+    tile = state.tiles[tid]
+    owner = next((k for k, c in state.countries.items() if tid in c.tile_ids), None)
+    info = {
+        "tile_id": tid,
+        "is_sea": session["is_sea"],
+        "owner": owner,
+        "forces": {k: dict(v) for k, v in forces.items()},
+        "allowed": allowed,
+    }
+    if tile.is_capital:
+        info["capital"] = True
+    if tile.victory_points:
+        info["vp"] = tile.victory_points
+    if tile.can_produce_units:
+        info["factory_limit"] = tile.production_unit_limit
+    if tile.bomb_tokens:
+        info["bombs"] = tile.bomb_tokens
+    return info
 
 
 def _submit_battle(engine, cid, battle, answer):
@@ -219,7 +247,7 @@ class Decision:
             if (not session or session["stage"] != "setup" or cid not in session["participants"]
                     or cid in session["confirmed_countries"]):
                 raise ValueError("No pending stance decision")
-            self._battle = _battle(session, cid)
+            self._battle = _battle(session, state, cid)
             planning = False
         elif phase == Phase.PLANNING and cid not in state.planning_bids and not state.turn_order_picker_queue:
             planning = True
@@ -231,11 +259,12 @@ class Decision:
         self._cid = cid
         view = state.to_snapshot(viewer_player_id=state.countries[cid].player_id)
         view["previous_operations"] = state.previous_operations.get(cid, [])
-        self._context = summarize(view, state, cid)
-        self._context["unit_costs"] = {
+        self._static_map = static_map(state)
+        self._unit_costs = {
             troop: asdict(price) for troop, price in UNIT_PRODUCTION_COSTS.items()
             if state.countries[cid].can_gain_oil or troop in ("inf", "art")
         }
+        self._context = summarize(view, state, cid)
         self._planning = planning
         if self._battle:
             self._context.update(battle=self._battle, task="为本国在当前战场的全部参战棋子分配姿态。")
@@ -259,7 +288,9 @@ class Decision:
 
     def messages(self):
         payload = self.payload()
-        return [{"role": "system", "content": _instructions(self._state.round_state.phase)},
+        map_json = json.dumps(self._static_map, ensure_ascii=False, separators=(",", ":"))
+        costs_json = json.dumps(self._unit_costs, ensure_ascii=False, separators=(",", ":"))
+        return [{"role": "system", "content": _instructions(self._state.round_state.phase, map_json, costs_json)},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}]
 
     def offline(self):
@@ -267,12 +298,12 @@ class Decision:
             counts = self._battle["forces"][self._cid]
             return {"stances": {t: {options[0]: counts[t]} for t, options in self._battle["allowed"].items()}}
         if not self._planning:
-            return _offline_production(self._context, self._cid)
+            return _offline_production(self._state, self._context, self._unit_costs, self._cid)
         best, selected = -1, []
         for dest, orders, moving in _offline_attacks(self._state, self._cid, self._context):
             defense = sum(sum(u.strength.values()) for (owner, _), u in self._state.units.items()
                           if owner != self._cid and u.tile_id == dest)
-            score = moving - defense + self._context["board"][dest]["vp"]
+            score = moving - defense + self._state.tiles[dest].victory_points
             if score > best:
                 selected, best = orders, score
         return {"orders": selected, "oil_bid": min(int(best >= 0), self._context["max_bid"])}
@@ -323,7 +354,7 @@ class Decision:
             raise ValueError("Stale decision")
         if self._planning:
             return self._submit_plan(engine, answer)
-        choice = _production_order(self._state, self._cid, self._context, answer)
+        choice = _production_order(self._state, self._cid, self._context, self._unit_costs, answer)
         engine.submit_production(
             self._state.round_state.officers.scheduler, self._cid, choice["units"],
             choice["relief_count"], choice["relief_payment"], allocations=choice["allocations"],

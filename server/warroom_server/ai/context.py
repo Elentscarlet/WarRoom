@@ -34,13 +34,42 @@ def previous_round(view, cid, board):
         "round": number,
         "targets": list(results),
         "results": results,
-        "unresolved": [tid for tid in results if board[tid]["conflict"] or board[tid]["owner"] != cid],
+        "unresolved": [tid for tid in results if board[tid].get("conflict") or board[tid]["owner"] != cid],
     }
+
+
+def static_map(state):
+    tiles = state.tiles
+    names = _tile_names(get_data_dir() / "board_tiles.json")
+    result = {}
+    for tid, tile in sorted(tiles.items()):
+        if tile.is_impassable:
+            continue
+        info = {"name": names.get(tid, tid)}
+        if tile.is_sea:
+            info["sea"] = True
+        if tile.is_capital:
+            info["capital"] = True
+        if tile.victory_points:
+            info["vp"] = tile.victory_points
+        info["neighbors"] = sorted(n for n in tile.neighbor_ids if n in tiles and not tiles[n].is_impassable)
+        if not tile.is_sea:
+            if tid in state.railways:
+                rail = sorted(t for t in state.railways[tid] if t in tiles)
+                if rail:
+                    info["rail"] = rail
+            ports = [p.sea_tile for p in tile.ports if p.sea_tile in tiles]
+            if ports:
+                info["ports"] = ports
+            base = {k: v for k, v in asdict(tile.base_production).items() if v}
+            if base:
+                info["base_income"] = base
+        result[tid] = info
+    return result
 
 
 def summarize(view, state, cid):
     tiles = state.tiles
-    names = _tile_names(get_data_dir() / "board_tiles.json")
     countries = view["countries"]
     owners = {tid: key for key, c in countries.items() for tid in c["tile_ids"]}
     units = {}
@@ -57,37 +86,28 @@ def summarize(view, state, cid):
     for tid, tile in sorted(tiles.items()):
         if tile.is_impassable:
             continue
-        neighbors = sorted(n for n in tile.neighbor_ids if n in tiles and not tiles[n].is_impassable)
-        board[tid] = {
-            "name": names.get(tid, tid), "owner": owners.get(tid), "sea": tile.is_sea, "vp": tile.victory_points,
-            "neighbors": neighbors, "conflict": tid in view["conflict_tiles"],
-        }
-        info = board[tid]
-        info["stationed"] = {k: dict(v) for k, v in stationed.get(tid, {}).items()}
-        if tile.is_sea:
-            continue
-        if tile.is_capital:
-            info["capital"] = True
-        if tile.can_produce_units:
-            info["factory_limit"] = tile.production_unit_limit
-        if tile.bomb_tokens:
-            info["bombs"] = tile.bomb_tokens
-        if tid in state.railways:
-            info["rail"] = sorted(t for t in state.railways[tid] if t in tiles)
-            if not tile.railway_usable:
+        info = {"owner": owners.get(tid)}
+        if tid in view["conflict_tiles"]:
+            info["conflict"] = True
+        if tid in stationed:
+            info["stationed"] = {k: dict(v) for k, v in stationed[tid].items()}
+        if not tile.is_sea:
+            if tile.can_produce_units:
+                info["factory_limit"] = tile.production_unit_limit
+            if tile.bomb_tokens:
+                info["bombs"] = tile.bomb_tokens
+            if tid in state.railways and not tile.railway_usable:
                 info["rail_disabled"] = True
-        ports = [p.sea_tile for p in tile.ports if p.sea_tile in tiles]
-        if ports:
-            info["ports"] = ports
-            if not tile.port_usable:
+            ports = [p.sea_tile for p in tile.ports if p.sea_tile in tiles]
+            if ports and not tile.port_usable:
                 info["port_disabled"] = True
-        if owners.get(tid):
-            info["base_income"] = {k: v for k, v in asdict(tile.base_production).items() if v}
-            income = _production(tile, state.countries, strict=False)
-            if income != tile.base_production:
-                info["reduced_income"] = {k: v for k, v in asdict(income).items() if v}
-        else:
-            info["neutral_garrison"] = dict(tile.neutral_garrison) if not tile.neutral_invaded else {}
+            if owners.get(tid):
+                income = _production(tile, state.countries, strict=False)
+                if income != tile.base_production:
+                    info["reduced_income"] = {k: v for k, v in asdict(income).items() if v}
+            elif not tile.neutral_invaded and tile.neutral_garrison:
+                info["neutral_garrison"] = dict(tile.neutral_garrison)
+        board[tid] = info
     fields = ("stockpile", "expected_income", "status", "stress", "pressure_limit",
               "medals", "max_planning_orders")
     return {

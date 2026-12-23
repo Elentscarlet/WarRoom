@@ -78,31 +78,38 @@ class DecisionTests(unittest.TestCase):
         self.assertCountEqual([t["stance"] for t in tokens if t["troop"] == "CR"], ["护航", "进攻"])
 
     def test_briefing_in_both_phases(self):
+        from server.warroom_server.ai.report import _extract_static_map
+        prefixes = []
         for state in self.states.values():
             d = Decision(state, "SOV")
             payload = data(d)
             rules = d.messages()[0]["content"]
-            self.assertIn("ftr 制空 3 对地0 2", rules)
+            prefixes.append(rules.split("\n\n## 当前阶段：")[0])
+            self.assertIn("| ftr | 制空 | 3 | 对地0 | 2 |", rules)
             self.assertIn("兵力优势", rules)
             self.assertEqual(list(payload)[-1], "task")
+            static = _extract_static_map(rules)
             board = payload["board"]
             self.assertEqual(set(board), {k for k, t in state.tiles.items() if not t.is_impassable})
-            self.assertTrue(board["R1"]["capital"])
-            self.assertEqual(board["R1"]["name"], "莫斯科")
+            self.assertEqual(set(static), set(board))
+            self.assertTrue(static["R1"]["capital"])
+            self.assertEqual(static["R1"]["name"], "莫斯科")
             self.assertEqual(board["R1"]["factory_limit"], 5)
-            self.assertIn("R5", board["R1"]["rail"])
-            self.assertEqual(board["R4"]["ports"], ["A-5"])
+            self.assertIn("R5", static["R1"]["rail"])
+            self.assertEqual(static["R4"]["ports"], ["A-5"])
             self.assertEqual(board["N14"]["neutral_garrison"]["inf"], 6)
             self.assertEqual(board["R6"]["stationed"], {"SOV": {"army": 5}})
             self.assertNotIn("moves", payload)
             self.assertNotIn("candidates", payload)
+            self.assertNotIn("unit_costs", payload)
             for tile in board.values():
                 self.assertNotIn("enemy_reach", tile)
                 self.assertNotIn("adjacent_enemy_army", tile)
-            self.assertEqual(board["R6"]["base_income"], {"oil": 2})
+            self.assertEqual(static["R6"]["base_income"], {"oil": 2})
             self.assertEqual(sum(payload["on_map_totals"]["SOV"].values()), 52)
             self.assertEqual(sum(payload["on_map_totals"]["GER"].values()), 46)
-            self.assertEqual(payload["unit_costs"]["inf"]["osr"], 2)
+            self.assertIn('"inf":{"oil":0,"iron":0,"osr":2}', rules)
+        self.assertEqual(prefixes[0], prefixes[1])
 
     def test_briefing_updates_after_moves_and_damage(self):
         s = self.states["production"]
@@ -126,7 +133,7 @@ class DecisionTests(unittest.TestCase):
         payload = data(decision)
         self.assertNotIn("candidates", payload)
         self.assertEqual(payload["max_orders"], 9)
-        self.assertIn("G7", payload["board"]["R4"]["neighbors"])
+        self.assertIn("G7", state.tiles["R4"].neighbor_ids)
         for uid, target in (("29", "A-5"), ("57", "N14")):
             decision.submit(GameEngine(state), {"orders": [{"unit_id": uid, "to_tile_id": target}], "oil_bid": 0})
         engine = GameEngine(state)

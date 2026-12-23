@@ -215,8 +215,10 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "output_limit")
         self.assertEqual(fallback["source"], "offline")
         self.assertEqual(fallback["fallback_reason"], "output_limit")
+        from server.warroom_server.ai.report import _extract_static_map
+        static = _extract_static_map(sent["messages"][0]["content"])
         for order in fallback["selected"]["orders"]:
-            self.assertIn(order["to_tile_id"], fallback["input"]["board"][order["from_tile_id"]]["neighbors"])
+            self.assertIn(order["to_tile_id"], static[order["from_tile_id"]]["neighbors"])
         self.assertEqual(result["reasoning_content"], "test-trace [REDACTED]")
         report = self.read_report()
         self.assertIn("test-trace [REDACTED]", report)

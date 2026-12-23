@@ -59,7 +59,20 @@ def _selection(selected):
     return "\n".join(lines)
 
 
-def _briefing(payload):
+def _extract_static_map(system_text):
+    marker = "## 静态地图 (map)\n"
+    idx = system_text.find(marker)
+    if idx < 0:
+        return {}
+    line = system_text[idx + len(marker):].splitlines()[0]
+    try:
+        data = json.loads(line)
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _briefing(payload, static_map=None):
     totals = payload.get("on_map_totals")
     if not totals:
         return ""
@@ -75,12 +88,17 @@ def _briefing(payload):
     lines += ["", "| 地块 | 控制国 | 战略价值 | 驻军（陆 / 空 / 海） | 工厂产能 |",
               "|---|---|---:|---|---:|"]
     for tid, tile in payload["board"].items():
+        meta = (static_map or {}).get(tid, {})
         armies = []
-        for cid, branches in tile["stationed"].items():
+        for cid, branches in tile.get("stationed", {}).items():
             count = " / ".join(str(branches.get(k, 0)) for k in ("army", "air_force", "navy"))
             armies.append(f"{cid} {count}")
-        owner = tile["owner"] or ("海域" if tile["sea"] else "中立")
-        lines.append(f"| {tid} {tile['name']} | {owner} | {tile['vp']} | "
+        is_sea = tile.get("sea", meta.get("sea", False))
+        name = tile.get("name", meta.get("name", ""))
+        vp = tile.get("vp", meta.get("vp", 0))
+        owner = tile["owner"] or ("海域" if is_sea else "中立")
+        label = f"{tid} {name}".strip()
+        lines.append(f"| {label} | {owner} | {vp} | "
                      f"{'、'.join(armies) or '—'} | {tile.get('factory_limit', '—')} |")
     return "\n".join(lines)
 
@@ -110,6 +128,7 @@ def markdown_report(records):
         status = result.get("status", "等待回复")
         parts += [f"## 第 {request['round']} 轮 · {phase} · {request['country']} · {source}",
                   f"{time} · {status} · 决策编号 `{request['decision_id']}`"]
+        static_map = None
         if offline:
             if request.get("fallback_reason"):
                 parts.append(f"切换原因 `{request['fallback_reason']}`")
@@ -128,10 +147,11 @@ def markdown_report(records):
                 parts.append(f"输入 {counts['hit'] + counts['miss']} Token（缓存命中 {counts['hit']}）"
                              f" · 输出 {counts['output']} Token（含思考 {counts['reasoning']}）")
             system, user = request["messages"]
+            static_map = _extract_static_map(system["content"])
             payload = json.loads(user["content"])
             parts.append(_details("系统提示词", _block(system["content"])))
         if payload.get("on_map_totals"):
-            parts.append(_briefing(payload))
+            parts.append(_briefing(payload, static_map))
         parts.append(_details("输入战况与可用行动", _json(payload)))
         if not result:
             continue
