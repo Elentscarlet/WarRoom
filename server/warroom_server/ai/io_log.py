@@ -222,3 +222,56 @@ def write_match_summary(
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, LookupError):
         logging.getLogger(__name__).warning("Cannot write local AI match summary")
         return False
+
+
+def write_match_review(
+    *,
+    match_id: str,
+    scenario: str,
+    ai_country: str,
+    round_number: int,
+    ai_outcome: str,
+    end_reason: str,
+    status: str,
+    model: str = "",
+    review: dict | None = None,
+    added_lessons: list[dict] | None = None,
+    dropped_lesson_ids: list[str] | None = None,
+    added_tendencies: list[dict] | None = None,
+    dropped_tendency_ids: list[str] | None = None,
+    player_profile_id: str | None = None,
+    usage: dict | None = None,
+    ms: int = 0,
+    finish_reason: str | None = None,
+) -> bool:
+    try:
+        name = UUID(match_id).hex + ".json"
+        folder = llm_client.CONFIG_PATH.parent / "logs" / "ai"
+        counts = tokens(usage)
+        row = {
+            "time": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "event": "match_review",
+            "match_id": match_id,
+            "scenario": scenario,
+            "country": ai_country,
+            "round": round_number,
+            "ai_outcome": ai_outcome,
+            "end_reason": end_reason,
+            "status": status,
+            "model": model,
+            "finish_reason": finish_reason,
+            "tokens": dict(zip(("hit", "miss", "output", "reasoning"), counts)) if counts else None,
+            "ms": ms,
+            "review": review,
+            "added_lessons": added_lessons or [],
+            "dropped_lesson_ids": dropped_lesson_ids or [],
+            "added_tendencies": added_tendencies or [],
+            "dropped_tendency_ids": dropped_tendency_ids or [],
+            "player_profile_id": player_profile_id or "",
+        }
+        folder.mkdir(parents=True, exist_ok=True)
+        _append_record(folder / name, row)
+        return True
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError, LookupError):
+        logging.getLogger(__name__).warning("Cannot write local AI match review")
+        return False

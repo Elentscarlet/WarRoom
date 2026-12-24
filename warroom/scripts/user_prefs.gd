@@ -5,7 +5,7 @@ const PREFS_PATH := "user://user_prefs.cfg"
 const SECTION_PLAYER := "player"
 const SECTION_SERVER := "server"
 const SECTION_AI := "ai"
-const DEFAULT_PLAYER_NAME := "指挥官"
+const DEFAULT_PLAYER_NAME := ""
 
 
 static func _load_cfg() -> ConfigFile:

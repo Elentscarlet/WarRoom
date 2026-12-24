@@ -1,23 +1,26 @@
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import json
 import secrets
 import socket
 import struct
+from time import monotonic
 import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import __version__
-from .ai import access_keys, llm_client
+from .ai import access_keys, experience, llm_client
 from .ai.billing import DAILY_BUDGET, Meter
 from .ai.decision import Decision
-from .ai.io_log import DecisionLog, write_match_summary
+from .ai.io_log import DecisionLog, write_match_review, write_match_summary
 from .ai.manager import advance as advance_ai
 from .game.engine import GameEngine
 from .game.movement import AXIS_COUNTRIES, ALLIED_COUNTRIES, PinChoiceRequired
 from .game.phases import OfficerAssignments, Phase
+from .game.refit import deployment_excess, valid_air_landing_tiles
 from .game.save_load import deserialize_match_state, remap_state_players, serialize_match_state
 from .game.state import MatchState
 from .scenarios import DEFAULT_SCENARIO, _read_config, get_data_dir
@@ -63,6 +66,7 @@ class SurrenderVote:
 
 
 _AI_SEMAPHORE: tuple[asyncio.AbstractEventLoop, int, asyncio.Semaphore] | None = None
+_BACKGROUND_SUMMARY_TASKS: set[asyncio.Task] = set()
 
 
 def _ai_semaphore(limit: int) -> asyncio.Semaphore:
@@ -71,6 +75,143 @@ def _ai_semaphore(limit: int) -> asyncio.Semaphore:
     if _AI_SEMAPHORE is None or _AI_SEMAPHORE[0] is not loop or _AI_SEMAPHORE[1] != limit:
         _AI_SEMAPHORE = (loop, limit, asyncio.Semaphore(limit))
     return _AI_SEMAPHORE[2]
+
+
+def _normalize_ip_addr(raw: str | None) -> str:
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if text.lower().startswith("::ffff:"):
+        text = text[7:]
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return ""
+
+
+def _extract_client_ip(writer: asyncio.StreamWriter, headers: dict[str, str]) -> str:
+    peer = writer.get_extra_info("peername")
+    peer_ip = _normalize_ip_addr(peer[0] if peer and len(peer) >= 1 else "")
+    if peer_ip:
+        try:
+            addr = ipaddress.ip_address(peer_ip)
+            trusted_proxy = addr.is_loopback or addr.is_private
+        except ValueError:
+            trusted_proxy = False
+        if trusted_proxy:
+            for header_name in ("x-real-ip", "x-forwarded-for"):
+                raw_hdr = headers.get(header_name, "")
+                if not raw_hdr:
+                    continue
+                first = raw_hdr.split(",", 1)[0].strip()
+                forwarded = _normalize_ip_addr(first)
+                if forwarded:
+                    return forwarded
+    return peer_ip
+
+
+async def _run_experience_summary(
+    *,
+    match_id: str,
+    scenario: str,
+    ai_country: str,
+    round_number: int,
+    ai_outcome: str,
+    end_reason: str,
+    messages: list[dict],
+    existing_ids: set[str],
+    existing_tendency_ids: set[str],
+    client_ip: str,
+    player_name: str,
+    cfg,
+    write_log: bool,
+) -> dict | None:
+    started = monotonic()
+    details: dict = {}
+    usage = None
+    review = None
+    added_lessons: list[dict] = []
+    dropped_lesson_ids: list[str] = []
+    added_tendencies: list[dict] = []
+    dropped_tendency_ids: list[str] = []
+    player_profile_id = ""
+    status = "applied"
+    before_balance = None
+    try:
+        if not DAILY_BUDGET.within(cfg.daily_budget):
+            raise llm_client.ModelError("budget")
+        before_balance, available = await llm_client.balance(cfg)
+        if not available:
+            raise llm_client.ModelError("balance")
+        try:
+            async with _ai_semaphore(cfg.max_concurrent_ai):
+                answer, usage = await llm_client.choose(messages, cfg, details=details)
+            if details.get("finish_reason") == "length":
+                raise llm_client.ModelError("output_limit")
+        finally:
+            try:
+                after_balance, _ = await llm_client.balance(cfg)
+                if before_balance is not None and after_balance is not None:
+                    DAILY_BUDGET.record(max(0, before_balance - after_balance))
+            except llm_client.ModelError:
+                pass
+        if answer is None:
+            raise ValueError("Response is not valid JSON")
+        review = experience.validate_review(
+            answer,
+            existing_ids,
+            existing_tendency_ids,
+            redact_key=cfg.key,
+        )
+        applied = await asyncio.to_thread(
+            experience.apply_review,
+            match_id=match_id,
+            scenario=scenario,
+            country=ai_country,
+            round_number=round_number,
+            ai_outcome=ai_outcome,
+            end_reason=end_reason,
+            review=review,
+            client_ip=client_ip,
+            player_name=player_name,
+        )
+        added_lessons = applied.get("added") or []
+        dropped_lesson_ids = applied.get("dropped") or []
+        added_tendencies = applied.get("added_tendencies") or []
+        dropped_tendency_ids = applied.get("dropped_tendencies") or []
+        player_profile_id = str(applied.get("player_profile_id") or "")
+        if applied.get("duplicate"):
+            status = "duplicate"
+    except asyncio.CancelledError:
+        raise
+    except llm_client.ModelError as exc:
+        status = str(exc)
+    except ValueError:
+        status = "invalid_reply"
+    except Exception:
+        status = "unavailable"
+    if write_log:
+        await asyncio.to_thread(
+            write_match_review,
+            match_id=match_id,
+            scenario=scenario,
+            ai_country=ai_country,
+            round_number=round_number,
+            ai_outcome=ai_outcome,
+            end_reason=end_reason,
+            status=status,
+            model=cfg.model,
+            review=review,
+            added_lessons=added_lessons,
+            dropped_lesson_ids=dropped_lesson_ids,
+            added_tendencies=added_tendencies,
+            dropped_tendency_ids=dropped_tendency_ids,
+            player_profile_id=player_profile_id,
+            usage=usage,
+            ms=round((monotonic() - started) * 1000),
+            finish_reason=details.get("finish_reason"),
+        )
+    return review
 
 
 @dataclass
@@ -241,6 +382,8 @@ class ClientSession:
         self._solo_ai = False
         self._human_cid = "GER"
         self._ai_cid = "SOV"
+        self._client_ip = ""
+        self._human_player_name = ""
         self.allow_deepseek = False
         self._authorized_ai_key = ""
         self._deepseek = False
@@ -253,6 +396,7 @@ class ClientSession:
         self._prepared_stances: dict[tuple[int, str], tuple[Decision, dict]] = {}
         self._ai_memory: dict = {}
         self._summary_logged_match_id = ""
+        self._summary_task: asyncio.Task | None = None
         self._ai_status = ""
         self._pending_offline_logs: list[tuple[DecisionLog, dict]] | None = None
         self.room: Room | None = None
@@ -288,7 +432,71 @@ class ClientSession:
         )
         if written:
             self._summary_logged_match_id = state.match_id
+            if self._deepseek and self.allow_deepseek:
+                self._schedule_experience_summary(state, end_reason=end_reason)
         return written
+
+    def _schedule_experience_summary(self, state: MatchState, *, end_reason: str) -> asyncio.Task | None:
+        try:
+            cfg = llm_client.load_settings().for_phase("review")
+        except llm_client.ModelError:
+            return None
+        if not cfg.auto_experience_summary or cfg.budget <= 0:
+            return None
+        if self.meter.spent >= cfg.budget or not DAILY_BUDGET.within(cfg.daily_budget):
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        ai_memory_copy = {
+            k: (list(v) if isinstance(v, list) else v)
+            for k, v in self._ai_memory.items()
+        }
+        client_ip = self._client_ip
+        player_name = self._human_player_name
+        log_records = experience.read_match_log_records(state.match_id)
+        digest = experience.build_match_digest(
+            state,
+            human_country=self._human_cid,
+            ai_country=self._ai_cid,
+            ai_mode="deepseek",
+            end_reason=end_reason,
+            ai_memory=ai_memory_copy,
+            log_records=log_records,
+            client_ip=client_ip,
+            player_name=player_name,
+        )
+        existing_ids = {
+            item["id"] for item in digest.get("existing_lessons", [])
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
+        existing_tendency_ids = {
+            item["id"] for item in digest.get("existing_opponent_tendencies", [])
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
+        messages = experience.build_review_messages(digest)
+        task = loop.create_task(
+            _run_experience_summary(
+                match_id=state.match_id,
+                scenario=state.scenario_id,
+                ai_country=self._ai_cid,
+                round_number=state.round_state.round_number,
+                ai_outcome=digest["ai_outcome"],
+                end_reason=end_reason,
+                messages=messages,
+                existing_ids=existing_ids,
+                existing_tendency_ids=existing_tendency_ids,
+                client_ip=client_ip,
+                player_name=player_name,
+                cfg=cfg,
+                write_log=cfg.log_ai_io,
+            )
+        )
+        _BACKGROUND_SUMMARY_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_SUMMARY_TASKS.discard)
+        self._summary_task = task
+        return task
 
     def cancel_ai(self):
         if self._ai_task is not None:
@@ -378,7 +586,7 @@ class ClientSession:
         if not isinstance(selected, dict):
             return
         rd = state.round_state.round_number
-        if "orders" in selected:
+        if "orders" in selected or selected.get("surrender"):
             note = selected.get("plan_note")
             if isinstance(note, str) and note.strip():
                 self._ai_memory["last_note"] = f"R{rd}: {note.strip()[:80]}"
@@ -458,7 +666,25 @@ class ClientSession:
         try:
             self._update_ai_memory(state)
             cfg = llm_client.load_settings().for_phase(state.round_state.phase.name)
-            decision = Decision(state, cid, tid, memory=self._ai_memory if tid is None else None)
+            lessons = experience.load_lessons(
+                state.scenario_id, cid, phase=state.round_state.phase.name,
+            )
+            tendencies = (
+                experience.load_opponent_tendencies(
+                    state.scenario_id,
+                    cid,
+                    client_ip=self._client_ip,
+                    player_name=self._human_player_name,
+                )
+                if tid is None
+                else []
+            )
+            decision = Decision(
+                state, cid, tid,
+                memory=self._ai_memory if tid is None else None,
+                experience=lessons or None,
+                opponent_tendencies=tendencies or None,
+            )
             messages = decision.messages()
         except llm_client.ModelError as exc:
             self._ai_status = str(exc)
@@ -738,14 +964,8 @@ class ClientSession:
         self.room = None
         return room
 
-    def _combat_session_reply(self, tile_id: str) -> dict:
+    def _combat_session_update_reply(self, tile_id: str) -> dict:
         eng = self._require_engine()
-        if self.solo_ai and self._deepseek:
-            return self._snapshot_reply()
-        if self.solo_ai:
-            advance_ai(eng, self._ai_cid, on_offline=self._log_offline)
-            if tile_id not in eng.state.combat_sessions:
-                return self._snapshot_reply()
         sess = eng.state.combat_sessions.get(tile_id)
         return {
             "type": "combat_session_update",
@@ -753,6 +973,24 @@ class ClientSession:
             "version": eng.state.version,
             "session": eng.state.combat_snapshot(sess) if isinstance(sess, dict) else sess,
         }
+
+    def _combat_session_reply(self, tile_id: str, *, allow_incremental: bool = False) -> dict:
+        eng = self._require_engine()
+        if self.solo_ai and self._deepseek:
+            if allow_incremental:
+                advance_ai(eng, self._ai_cid, defer=self._defer_ai, on_offline=self._log_offline)
+                sess = eng.state.combat_sessions.get(tile_id)
+                if (isinstance(sess, dict)
+                        and sess.get("stage") in ("air", "surface")
+                        and not eng.state.game_winner
+                        and self._ai_task is None):
+                    return self._combat_session_update_reply(tile_id)
+            return self._snapshot_reply()
+        if self.solo_ai:
+            advance_ai(eng, self._ai_cid, on_offline=self._log_offline)
+            if tile_id not in eng.state.combat_sessions:
+                return self._snapshot_reply()
+        return self._combat_session_update_reply(tile_id)
 
     def _production_assignment_reply(self) -> dict:
         eng = self._require_engine()
@@ -773,6 +1011,55 @@ class ClientSession:
             },
             "phase_confirmations": list(st.phase_confirmations),
         }
+
+    def _units_update_reply(self) -> dict:
+        eng = self._require_engine()
+        st = eng.state
+        reply: dict = {
+            "type": "units_update",
+            "version": st.version,
+            "units": {
+                f"{country_id}:{unit_id}": {
+                    "country_id": country_id,
+                    "id": unit.id,
+                    "tile_id": unit.tile_id,
+                    "unit_type": unit.unit_type.value,
+                    "strength": dict(unit.strength),
+                    "used": unit.used,
+                    "is_carrier_air": unit.is_carrier_air,
+                }
+                for (country_id, unit_id), unit in st.units.items()
+            },
+            "pending_deployments": {
+                cid: {tid: dict(u_d) for tid, u_d in t_map.items()}
+                for cid, t_map in st.pending_deployments.items()
+            },
+            "deployment_excess": {
+                cid: {
+                    tid: excess
+                    for tid, troops in sites.items()
+                    if (excess := deployment_excess(st.tiles.get(tid), troops))
+                }
+                for cid, sites in st.pending_deployments.items()
+            },
+        }
+        if st.round_state.phase == Phase.REFIT_DEPLOY:
+            reply["refit_pending_air"] = [
+                {
+                    "country_id": cid,
+                    "unit_id": uid,
+                    "tile_id": u.tile_id,
+                    "valid_tiles": valid_air_landing_tiles(
+                        u, cid, st.countries, st.tiles, st.units, pact_active=st.pact_active
+                    ),
+                }
+                for (cid, uid), u in st.units.items()
+                if u.unit_type.value == "air_force"
+                and not u.is_carrier_air
+                and u.used
+                and sum(u.strength.values()) > 0
+            ]
+        return reply
 
     def _snapshot_reply(self) -> dict:
         eng = self._require_engine()
@@ -970,7 +1257,12 @@ class ClientSession:
         raise ValueError(f"Unsupported message type: {msg_type!r}.")
 
     def _handle_create_room(self, payload: dict) -> dict:
-        player_name = str(payload.get("player_name", "房主")).strip() or "房主"
+        if "player_name" in payload and payload["player_name"] is not None:
+            player_name = str(payload["player_name"]).strip()[:40]
+            if not player_name:
+                raise ValueError("玩家 ID 不能为空。")
+        else:
+            player_name = "房主"
         scenario_id = str(payload.get("scenario_id", "eastern_front"))
         save_data = payload.get("save_data")
         saved_state: MatchState | None = None
@@ -1002,7 +1294,9 @@ class ClientSession:
 
     def _handle_join_room(self, payload: dict) -> dict:
         room_id = str(payload.get("room_id", ""))
-        player_name = str(payload.get("player_name", "玩家")).strip() or "玩家"
+        has_explicit_name = "player_name" in payload and payload["player_name"] is not None
+        explicit_name = str(payload["player_name"]).strip()[:40] if has_explicit_name else ""
+        player_name = explicit_name or "玩家"
         reconnect_token = str(payload.get("reconnect_token") or "").strip()
         self._leave_current_room()
         room = self._room_manager.get_room(room_id)
@@ -1037,6 +1331,8 @@ class ClientSession:
         if reconnected and self.player_id in room.players and payload.get("player_name") in (None, ""):
             pass
         else:
+            if has_explicit_name and not explicit_name:
+                raise ValueError("玩家 ID 不能为空。")
             room.players[self.player_id] = player_name
         room.issue_reconnect_token(self.player_id)
         room.offline.discard(self.player_id)
@@ -1053,6 +1349,7 @@ class ClientSession:
         return {"type": "lobby_state", "lobby": room.to_lobby_dict(self.player_id)}
 
     def _handle_leave_room(self) -> dict:
+        self.finalize_match(reason="player_left")
         self._leave_current_room()
         return {"type": "left_room"}
 
@@ -1142,6 +1439,12 @@ class ClientSession:
         scenario_id = payload.get("scenario_id", "eastern_front")
         ai = payload.get("solo_ai") is True
         use_deepseek = ai and payload.get("deepseek") is True
+        if "player_name" in payload and payload["player_name"] is not None:
+            player_name = str(payload["player_name"]).strip()[:40]
+            if not player_name:
+                raise ValueError("玩家 ID 不能为空。")
+        else:
+            player_name = ""
         if ai and (scenario_id != "eastern_front" or payload.get("country_id") not in ("GER", "SOV")):
             raise ValueError("AI 对局目前仅支持东线战场德国或苏联。")
         if scenario_id not in _SCENARIO_FILES:
@@ -1166,14 +1469,25 @@ class ClientSession:
             engine.settle_economy(self.player_id, expected_round=1)
         self.finalize_match(reason="player_left")
         self._leave_current_room()
+        self._human_player_name = player_name
         self.engine = engine
         ai_cid = "SOV" if country_id == "GER" else "GER"
         self._set_ai(ai, payload.get("deepseek") is True, human_cid=country_id, ai_cid=ai_cid)
         return self._snapshot_reply()
 
     def _handle_start_solo_from_save(self, payload: dict) -> dict:
+        if "player_name" in payload and payload["player_name"] is not None:
+            player_name = str(payload["player_name"]).strip()[:40]
+            if not player_name:
+                raise ValueError("玩家 ID 不能为空。")
+        else:
+            player_name = ""
         save_data = payload.get("save_data")
         restored, _meta = _load_saved_match(save_data)
+        if not player_name and isinstance(save_data, dict):
+            saved_name = save_data.get("human_player_name")
+            if isinstance(saved_name, str):
+                player_name = saved_name.strip()[:40]
         country_ids = list(restored.countries.keys())
         primary_cid = save_data.get("selected_country_id")
         ai = save_data.get("solo_ai") is True
@@ -1201,6 +1515,7 @@ class ClientSession:
             self._authorize_deepseek(payload, consume=False)
         self.finalize_match(reason="player_left")
         self._leave_current_room()
+        self._human_player_name = player_name
         self.engine = GameEngine(remapped)
         ai_cid = "SOV" if primary_cid == "GER" else "GER"
         self._set_ai(
@@ -1227,6 +1542,8 @@ class ClientSession:
         if self.solo_ai:
             self._update_ai_memory(eng.state)
             save_data.update(solo_ai=True, selected_country_id=self._human_cid, ai_country_id=self._ai_cid)
+            if self._human_player_name:
+                save_data["human_player_name"] = self._human_player_name
             if self._ai_memory:
                 save_data["ai_memory"] = {
                     k: (list(v) if isinstance(v, list) else v) for k, v in self._ai_memory.items()
@@ -1455,7 +1772,7 @@ class ClientSession:
             raise ValueError("Invalid merge_units payload.")
         eng = self._require_country_owner(country_id)
         eng.merge_units(country_id, source_unit_id, target_unit_id)
-        return self._snapshot_reply()
+        return self._units_update_reply()
 
     def _handle_split_unit(self, payload: dict) -> dict:
         country_id = payload.get("country_id")
@@ -1465,7 +1782,7 @@ class ClientSession:
             raise ValueError("Invalid split_unit payload.")
         eng = self._require_country_owner(country_id)
         eng.split_unit(country_id, source_unit_id, split_strength)
-        return self._snapshot_reply()
+        return self._units_update_reply()
 
     def _handle_finish_refit_phase(self, payload: dict | None = None) -> dict:
         cid = payload.get("country_id") if isinstance(payload, dict) else None
@@ -1595,7 +1912,7 @@ class ClientSession:
             raise ValueError("Invalid combat_set_stance payload.")
         eng = self._require_country_owner(cid)
         eng.combat_set_stance(cid, tid, updates)
-        return self._combat_session_reply(tid)
+        return self._combat_session_update_reply(tid)
 
     def _handle_combat_confirm(self, payload: dict) -> dict:
         cid = payload.get("country_id")
@@ -1656,7 +1973,7 @@ class ClientSession:
         eng = self._require_country_owner(actor_cid)
         eng.combat_assign_hit(cid, tid, color, troop, stance, actor_country_id=actor_cid, unit_id=unit_id)
         eng.combat_auto_roll(tid)
-        return self._combat_session_reply(tid)
+        return self._combat_session_reply(tid, allow_incremental=True)
 
     def _handle_combat_decline_escort(self, payload: dict) -> dict:
         cid = payload.get("country_id")
@@ -1666,7 +1983,7 @@ class ClientSession:
         eng = self._require_country_owner(cid)
         eng.combat_decline_escort(cid, tid)
         eng.combat_auto_roll(tid)
-        return self._combat_session_reply(tid)
+        return self._combat_session_reply(tid, allow_incremental=True)
 
     def _handle_combat_assign_bombing_die(self, payload: dict) -> dict:
         cid = payload.get("country_id")
@@ -1760,7 +2077,7 @@ class ClientSession:
             raise ValueError("Invalid deploy_create_unit payload.")
         eng = self._require_country_owner(cid)
         eng.deploy_create_unit(cid, tid, strength)
-        return self._snapshot_reply()
+        return self._units_update_reply()
 
     def _handle_deploy_add_to_unit(self, payload: dict) -> dict:
         cid = payload.get("country_id")
@@ -1771,7 +2088,7 @@ class ClientSession:
             raise ValueError("Invalid deploy_add_to_unit payload.")
         eng = self._require_country_owner(cid)
         eng.deploy_add_to_unit(cid, tid, target_uid, strength)
-        return self._snapshot_reply()
+        return self._units_update_reply()
 
 
 def encode_ws_frame(opcode: int, data: bytes) -> bytes:
@@ -1850,6 +2167,7 @@ async def _perform_handshake(
 
     peer = writer.get_extra_info("peername")
     session.allow_deepseek = bool(peer and peer[0] in ("127.0.0.1", "::1") and "origin" not in headers)
+    session._client_ip = _extract_client_ip(writer, headers)
     accept = base64.b64encode(
         hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
     ).decode("ascii")
@@ -2018,7 +2336,7 @@ async def _handle_client(
                 rtype = reply.get("type")
                 if prev_room is not None and prev_room is not session.room and prev_room.clients:
                     await _broadcast_room(prev_room, "state_snapshot" if prev_room.engine else "lobby_state")
-                if rtype in ("combat_session_update", "production_assignment_update") and session.room is not None:
+                if rtype in ("combat_session_update", "production_assignment_update", "units_update") and session.room is not None:
                     await _broadcast_room(session.room, rtype, shared_payload=reply)
                 elif rtype in ("state_snapshot", "lobby_state") and session.room is not None:
                     await _broadcast_room(session.room, rtype, cached_sender=(writer, reply))

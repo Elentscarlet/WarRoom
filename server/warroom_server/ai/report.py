@@ -22,6 +22,9 @@ def _details(label, block):
 def _selection(selected):
     if not selected:
         return "本次尚无采纳记录。"
+    if selected.get("surrender"):
+        note = selected.get("plan_note")
+        return f"**AI 主动投降**（{note}）" if note else "**AI 主动投降**"
     if "orders" in selected:
         orders = selected["orders"]
         reorg = selected.get("reorg") or []
@@ -190,6 +193,53 @@ def _match_summary_md(record):
     return "\n".join(lines)
 
 
+def _match_review_md(record):
+    time = datetime.fromisoformat(record["time"]).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+    status = record.get("status", "unknown")
+    meta = [f"{time}", f"状态 `{status}`"]
+    if record.get("model"):
+        meta.append(f"模型 `{record['model']}`")
+    if record.get("ms"):
+        meta.append(f"耗时 {record['ms']} ms")
+    counts = record.get("tokens")
+    if counts:
+        meta.append(
+            f"输入 {counts['hit'] + counts['miss']} Token（缓存命中 {counts['hit']}）"
+            f" · 输出 {counts['output']} Token"
+        )
+    lines = [
+        f"## 赛后 AI 自动复盘 · {record.get('country', '')}",
+        " · ".join(meta),
+    ]
+    review = record.get("review")
+    if isinstance(review, dict):
+        if review.get("match_summary"):
+            lines += ["", f"**本局总结**：{review['match_summary']}"]
+        if review.get("mistakes"):
+            lines += ["", "**主要失误**"] + [f"- {m}" for m in review["mistakes"]]
+        if review.get("good_plays"):
+            lines += ["", "**有效打法**"] + [f"- {g}" for g in review["good_plays"]]
+    added = record.get("added_lessons") or []
+    if added:
+        lines += ["", "**新增跨局经验**"]
+        for item in added:
+            lines.append(f"- `{item.get('id', '')}` [{item.get('tag', '')}] {item.get('rule', '')}")
+    dropped = record.get("dropped_lesson_ids") or []
+    if dropped:
+        lines += ["", f"**已替换/清理旧经验**：{', '.join(f'`{i}`' for i in dropped)}"]
+    added_t = record.get("added_tendencies") or []
+    if added_t:
+        pid = record.get("player_profile_id") or ""
+        header = f"**新增对手倾向** (`{pid}`)" if pid else "**新增对手倾向**"
+        lines += ["", header]
+        for item in added_t:
+            lines.append(f"- `{item.get('id', '')}` {item.get('rule', '')}")
+    dropped_t = record.get("dropped_tendency_ids") or []
+    if dropped_t:
+        lines += ["", f"**已替换/清理旧对手倾向**：{', '.join(f'`{i}`' for i in dropped_t)}"]
+    return "\n".join(lines)
+
+
 def markdown_report(records):
     if not records:
         return "# 单人 AI 决策日志\n"
@@ -209,6 +259,9 @@ def markdown_report(records):
             continue
         if request["event"] == "match_summary":
             parts.append(_match_summary_md(request))
+            continue
+        if request["event"] == "match_review":
+            parts.append(_match_review_md(request))
             continue
         offline = request["event"] == "decision"
         result = request if offline else outputs.get(request["decision_id"], {})

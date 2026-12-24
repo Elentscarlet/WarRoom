@@ -8,8 +8,9 @@ from pathlib import Path
 
 from ..game.combat_session import LAND_SLOTS, OCEAN_SLOTS, MAX_DICE_PER_STAGE, _has_port_support, _side_of, open_combat_session
 from ..game.engine import GameEngine
+from ..game.models import CountryStatus
 from ..game.morale import CASUALTY_POINTS
-from ..game.movement import _required_pinned_troops, find_movement_route
+from ..game.movement import AXIS_COUNTRIES, _required_pinned_troops, find_movement_route
 from ..game.phases import Phase
 from ..game.production import RELIEF_TOTAL_COST, UNIT_PRODUCTION_COSTS, validate_production_order
 from ..game.refit import naval_deploy_sea_tiles
@@ -44,10 +45,48 @@ def _instructions(phase, map_text, costs_json):
                         "\n".join(stats), static_block, read(phase.name.lower())))
 
 
+_COUNTRY_LABELS_ZH = {"GER": "德国", "SOV": "苏联", "ITA": "意大利", "JPN": "日本", "UK": "英国", "USA": "美国", "CHN": "中国"}
+
+
+def _ai_strength_summary(state, cid):
+    ai_total = 0
+    ai_army = 0
+    enemy_total = 0
+    for (owner, _), unit in state.units.items():
+        cnt = sum(unit.strength.values())
+        if cnt <= 0:
+            continue
+        if owner == cid:
+            ai_total += cnt
+            if unit.unit_type.value == "army":
+                ai_army += cnt
+        else:
+            enemy_total += cnt
+    home_capital = "G1" if cid == "GER" else ("R1" if cid == "SOV" else None)
+    capital_lost = bool(home_capital and home_capital not in state.countries[cid].tile_ids)
+    return ai_total, ai_army, enemy_total, capital_lost
+
+
+def _ai_can_surrender(state, cid) -> bool:
+    if state.round_state.round_number < 3:
+        return False
+    ai_total, _ai_army, enemy_total, capital_lost = _ai_strength_summary(state, cid)
+    if capital_lost:
+        return True
+    if ai_total <= 4 or (enemy_total > 0 and ai_total * 2 <= enemy_total):
+        return True
+    status = state.countries[cid].status
+    if status in (CountryStatus.ECONOMIC_COLLAPSE, CountryStatus.MASS_DESERTIONS) and ai_total < enemy_total:
+        return True
+    return False
+
+
 def _planning(state, cid, context):
     country = context["nations"][cid]
     context["max_orders"] = min(9, country["max_planning_orders"])
     context["max_bid"] = country["stockpile"]["oil"] if state.countries[cid].can_gain_oil else 0
+    if _ai_can_surrender(state, cid):
+        context["can_surrender"] = True
 
 
 def _offline_attacks(state, cid, context):
@@ -251,7 +290,7 @@ def _submit_battle(engine, cid, battle, answer):
 
 
 class Decision:
-    def __init__(self, state, cid, tile_id=None, *, memory=None):
+    def __init__(self, state, cid, tile_id=None, *, memory=None, experience=None, opponent_tendencies=None):
         phase = state.round_state.phase
         if state.scenario_id != "eastern_front" or state.game_winner:
             raise ValueError("No active Eastern Front decision")
@@ -297,6 +336,10 @@ class Decision:
                 "battle": self._battle,
                 "task": "为本国在当前战场的全部参战棋子分配姿态。",
             }
+            if isinstance(experience, list):
+                cleaned_exp = [s.strip() for s in experience if isinstance(s, str) and s.strip()]
+                if cleaned_exp:
+                    self._context["experience"] = cleaned_exp
             return
         self._context = summarize(view, state, cid)
         if isinstance(memory, dict):
@@ -306,6 +349,14 @@ class Decision:
             }
             if cleaned_mem:
                 self._context["memory"] = cleaned_mem
+        if isinstance(experience, list):
+            cleaned_exp = [s.strip() for s in experience if isinstance(s, str) and s.strip()]
+            if cleaned_exp:
+                self._context["experience"] = cleaned_exp
+        if isinstance(opponent_tendencies, list):
+            cleaned_opp = [s.strip() for s in opponent_tendencies if isinstance(s, str) and s.strip()]
+            if cleaned_opp:
+                self._context["opponent_tendencies"] = cleaned_opp
         if planning:
             _planning(state, cid, self._context)
         else:
@@ -336,6 +387,12 @@ class Decision:
             return {"stances": {t: {options[0]: counts[t]} for t, options in self._battle["allowed"].items()}}
         if not self._planning:
             return _offline_production(self._state, self._context, self._unit_costs, self._cid)
+        if self._context.get("can_surrender"):
+            ai_total, ai_army, enemy_total, capital_lost = _ai_strength_summary(self._state, self._cid)
+            if (ai_army == 0
+                    or (ai_total <= 3 and ai_total * 3 <= enemy_total)
+                    or (capital_lost and ai_total * 2 <= enemy_total)):
+                return {"surrender": True, "plan_note": "兵力悬殊，无力再战。"}
         best, selected = -1, []
         for dest, orders, moving in _offline_attacks(self._state, self._cid, self._context):
             defense = sum(sum(u.strength.values()) for (owner, _), u in self._state.units.items()
@@ -346,7 +403,26 @@ class Decision:
         return {"orders": selected, "oil_bid": min(int(best >= 0), self._context["max_bid"])}
 
     def _submit_plan(self, engine, answer):
-        if not isinstance(answer, dict) or not {"orders", "oil_bid"} <= set(answer) <= {"orders", "oil_bid", "reorg", "plan_note"}:
+        if isinstance(answer, dict) and "surrender" in answer and type(answer["surrender"]) is not bool:
+            raise ValueError("Invalid surrender flag")
+        if isinstance(answer, dict) and answer.get("surrender") is True:
+            if not set(answer) <= {"surrender", "plan_note", "orders", "oil_bid", "reorg"}:
+                raise ValueError("Invalid surrender plan")
+            if not self._context.get("can_surrender"):
+                raise ValueError("Surrender is not allowed in current situation")
+            note = answer.get("plan_note", "")
+            if not isinstance(note, str):
+                raise ValueError("Invalid plan_note")
+            note = note.strip()[:80]
+            side = "axis" if self._cid in AXIS_COUNTRIES else "allies"
+            label = _COUNTRY_LABELS_ZH.get(self._cid, self._cid)
+            reason = f"{label}（AI）宣布投降：{note}" if note else f"{label}（AI）评估大势已去，宣布投降。"
+            engine.surrender(side, reason=reason)
+            result = {"surrender": True}
+            if note:
+                result["plan_note"] = note
+            return result
+        if not isinstance(answer, dict) or not {"orders", "oil_bid"} <= set(answer) <= {"orders", "oil_bid", "reorg", "plan_note", "surrender"}:
             raise ValueError("Invalid plan")
         bid, moves = answer["oil_bid"], answer["orders"]
         reorg = answer.get("reorg", [])
