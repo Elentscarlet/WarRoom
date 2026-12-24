@@ -65,8 +65,12 @@ class DecisionTests(unittest.TestCase):
                         round_state=replace(state.round_state, phase=Phase.COMBAT))
         engine = GameEngine(state)
         decision = Decision(state, "SOV", tid)
-        battle = data(decision)["battle"]
+        payload = data(decision)
+        self.assertNotIn("board", payload)
+        self.assertNotIn("units", payload)
+        battle = payload["battle"]
         self.assertTrue(battle["is_sea"])
+        self.assertIn("port_support", battle)
         self.assertEqual(battle["forces"]["SOV"], {"CR": 2, "SS": 1})
         self.assertEqual(battle["allowed"]["SS"], ["潜航"])
         for invalid in ({"防御": 2}, {"进攻": True, "护航": 1}, {"护航": -1, "进攻": 3}):
@@ -201,9 +205,108 @@ class DecisionTests(unittest.TestCase):
                                    production_assigning=False))
         advance(refit, "SOV")
         self.assertFalse(refit.state.pending_deployments.get("SOV"))
+        # R4 inf and R1 art reinforce existing stacks; R4 ftr and A-5 SS create new units.
+        self.assertEqual(refit.state.units["SOV", "29"].strength["inf"], s.units["SOV", "29"].strength["inf"] + 1)
+        self.assertEqual(refit.state.units["SOV", "26"].strength["art"], s.units["SOV", "26"].strength["art"] + 1)
         added = [u for k, u in refit.state.units.items() if k not in s.units]
-        self.assertEqual(len(added), 4)
+        self.assertEqual(len(added), 2)
+        self.assertTrue(any(u.tile_id == "R4" and u.strength == {"ftr": 1} for u in added))
         self.assertTrue(any(u.tile_id == "A-5" and u.strength == {"SS": 1} for u in added))
+
+    def test_refit_consolidates_same_tile_units(self):
+        from server.warroom_server.game.models import Unit
+        s = self.states["planning"]
+        units = {
+            ("SOV", "21"): Unit("21", "R4", "army", {"inf": 3}, False),
+            ("SOV", "22"): Unit("22", "R4", "army", {"inf": 2, "art": 1}, False),
+            ("SOV", "23"): Unit("23", "R4", "army", {"arm": 2}, False),
+            ("SOV", "24"): Unit("24", "R4", "army", {"inf": 2}, False),
+            ("GER", "48"): s.units["GER", "48"],
+        }
+        sov = replace(s.countries["SOV"], unit_ids=["21", "22", "23", "24"])
+        ger = replace(s.countries["GER"], unit_ids=["48"])
+        state = replace(
+            s, units=units, countries={"SOV": sov, "GER": ger},
+            round_state=replace(s.round_state, phase=Phase.REFIT_DEPLOY),
+        )
+        engine = GameEngine(state)
+        advance(engine, "SOV")
+        sov_units = [u for (cid, _), u in engine.state.units.items() if cid == "SOV"]
+        # 3+3+2+2 = 10 pieces consolidate into two stacks (7 + 3) instead of four fragments.
+        self.assertEqual(sorted(sum(u.strength.values()) for u in sov_units), [3, 7])
+
+    def test_planning_reorg_split_merge_and_atomic_rollback(self):
+        from server.warroom_server.game.models import Unit
+        state = self.states["planning"]
+        # Test split with alias + ordering both original and newly split unit.
+        engine = GameEngine(state)
+        decision = Decision(state, "SOV")
+        selected = decision.submit(engine, {
+            "oil_bid": 1,
+            "reorg": [
+                {"op": "split", "unit_id": "23", "strength": {"inf": 2, "arm": 1}, "as": "spear"},
+            ],
+            "orders": [
+                {"unit_id": "spear", "to_tile_id": "G7"},
+                {"unit_id": "23", "to_tile_id": "G6"},
+            ],
+        })
+        new_id = selected["reorg"][0]["new_unit_id"]
+        self.assertEqual(engine.state.units["SOV", new_id].strength, {"inf": 2, "arm": 1})
+        self.assertEqual(engine.state.units["SOV", "23"].strength, {"inf": 2, "art": 1, "arm": 1})
+        self.assertEqual([o["unit_id"] for o in selected["orders"]], [new_id, "23"])
+
+        # Test merge two same-tile units and move the combined stack with one order.
+        merged_units = dict(state.units)
+        merged_units["SOV", "88"] = Unit("88", "R4", "army", {"arm": 2}, False)
+        sov = replace(state.countries["SOV"], unit_ids=[*state.countries["SOV"].unit_ids, "88"])
+        m_state = replace(state, units=merged_units, countries={**state.countries, "SOV": sov})
+        m_engine = GameEngine(m_state)
+        m_sel = Decision(m_state, "SOV").submit(m_engine, {
+            "oil_bid": 0,
+            "reorg": [{"op": "merge", "from_unit_id": "88", "to_unit_id": "29"}],
+            "orders": [{"unit_id": "29", "to_tile_id": "G8"}],
+        })
+        self.assertNotIn(("SOV", "88"), m_engine.state.units)
+        self.assertEqual(m_engine.state.units["SOV", "29"].strength, {"inf": 4, "art": 2, "arm": 2})
+        self.assertEqual(m_sel["reorg"], [{"op": "merge", "from_unit_id": "88", "to_unit_id": "29"}])
+
+        # Test atomic rollback: valid split followed by illegal order must leave engine.state untouched.
+        bad_engine = GameEngine(state)
+        for bad in (
+            {
+                "oil_bid": 0,
+                "reorg": [{"op": "split", "unit_id": "23", "strength": {"inf": 2}, "as": "s1"}],
+                "orders": [{"unit_id": "s1", "to_tile_id": "G1"}],  # illegal route
+            },
+            {
+                "oil_bid": 0,
+                "reorg": [{"op": "split", "unit_id": "23", "strength": {"inf": 2}, "as": "23"}],  # collides
+                "orders": [],
+            },
+            {
+                "oil_bid": 0,
+                "reorg": [{"op": "merge", "from_unit_id": "23", "to_unit_id": "29"}],  # different tiles
+                "orders": [],
+            },
+        ):
+            with self.assertRaises(ValueError):
+                Decision(state, "SOV").submit(bad_engine, bad)
+            self.assertIs(bad_engine.state, state)
+
+    def test_morale_discard_prefers_osr_over_iron(self):
+        s = self.states["planning"]
+        sov = replace(s.countries["SOV"], stockpile=Resources(oil=4, iron=5, osr=10))
+        state = replace(
+            s,
+            countries={**s.countries, "SOV": sov},
+            round_state=replace(s.round_state, phase=Phase.MORALE),
+            morale_resolving_penalties=True,
+            pending_resource_discard={"SOV": 3},
+        )
+        engine = GameEngine(state)
+        advance(engine, "SOV")
+        self.assertEqual(engine.state.countries["SOV"].stockpile, Resources(oil=4, iron=5, osr=7))
 
     def test_bad_production_leaves_no_partial_charges(self):
         s = self.states["production"]

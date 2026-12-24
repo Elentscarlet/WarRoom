@@ -6,24 +6,25 @@ from dataclasses import asdict
 from functools import lru_cache
 from pathlib import Path
 
-from ..game.combat_session import LAND_SLOTS, OCEAN_SLOTS, MAX_DICE_PER_STAGE
+from ..game.combat_session import LAND_SLOTS, OCEAN_SLOTS, MAX_DICE_PER_STAGE, _has_port_support, _side_of, open_combat_session
+from ..game.engine import GameEngine
 from ..game.morale import CASUALTY_POINTS
 from ..game.movement import _required_pinned_troops, find_movement_route
 from ..game.phases import Phase
 from ..game.production import RELIEF_TOTAL_COST, UNIT_PRODUCTION_COSTS, validate_production_order
 from ..game.refit import naval_deploy_sea_tiles
-from .context import static_map, summarize
+from .context import format_static_map, static_map, summarize
 
 
 @lru_cache(maxsize=8)
-def _instructions(phase, map_json, costs_json):
+def _instructions(phase, map_text, costs_json):
     root = Path(__file__).with_name("rules")
     def read(name):
         return (root / (name + ".md")).read_text(encoding="utf-8").strip()
 
     stats = [
         "## 战斗参数",
-        f"每方空战和地面或海面交战各最多 {MAX_DICE_PER_STAGE} 骰。同一战场同一兵种的第一行是默认姿态。",
+        f"每方空战和地/海交战各最多 {MAX_DICE_PER_STAGE} 骰；同一战场同一兵种首行为默认姿态。",
     ]
     for label, slots in (("### 陆地战场", LAND_SLOTS), ("### 海域战场", OCEAN_SLOTS)):
         stats.append("")
@@ -34,9 +35,9 @@ def _instructions(phase, map_json, costs_json):
             stats.append(f"| {slot['troop']} | {slot['stance']} | {slot['air']} | "
                          f"{slot['surface_label']}{slot['surface']} | {slot['hp']} |")
     stats.append("")
-    stats.append("每枚损失的伤亡分：" + json.dumps(CASUALTY_POINTS, separators=(",", ":")))
+    stats.append("每枚伤亡分：" + json.dumps(CASUALTY_POINTS, separators=(",", ":")))
     static_block = "\n\n".join((
-        "## 静态地图 (map)\n" + map_json,
+        "## 静态地图 (map)\n" + map_text,
         "## 单位造价 (unit_costs)\n" + costs_json,
     ))
     return "\n\n".join((read("core"), read("eastern_front"), read("battle"),
@@ -157,15 +158,15 @@ def _production_order(state, cid, context, unit_costs, answer):
     units = Counter()
     for tid, items in allocations.items():
         if tid not in context["sites"] or not isinstance(items, dict) or not items:
-            raise ValueError("Invalid production site")
+            raise ValueError(f"Invalid production site {tid!r}")
         for troop, count in items.items():
             if troop not in unit_costs or type(count) is not int or count <= 0:
-                raise ValueError("Invalid troop or count")
+                raise ValueError(f"Invalid troop {troop!r} or count {count!r} at {tid!r}")
             if troop in ("SS", "CR", "CV", "BB") and tid not in context["naval_sites"]:
-                raise ValueError("Naval production needs an active sea region")
+                raise ValueError(f"Naval production {troop!r} not allowed at {tid!r}")
             units[troop] += count
         if sum(items.values()) > context["sites"][tid]:
-            raise ValueError("Insufficient factory capacity")
+            raise ValueError(f"Factory {tid!r} capacity {context['sites'][tid]} exceeded")
     country = state.countries[cid]
     total, cleaned = validate_production_order(country, units, relief_count, payment)
     cost = asdict(total)
@@ -201,26 +202,39 @@ def _battle(session, state, cid):
         info["factory_limit"] = tile.production_unit_limit
     if tile.bomb_tokens:
         info["bombs"] = tile.bomb_tokens
+    if session["is_sea"]:
+        info["port_support"] = {
+            p: _has_port_support(tid, _side_of(p), state.countries, state.tiles)
+            for p in session["participants"]
+        }
     return info
 
 
-def _submit_battle(engine, cid, battle, answer):
-    tid = battle["tile_id"]
+def _validate_battle_answer(cid, battle, answer):
     allowed = battle["allowed"]
     if not isinstance(answer, dict) or set(answer) != {"stances"}:
         raise ValueError("Expected stance allocations")
     choices = answer["stances"]
     if not isinstance(choices, dict) or choices.keys() != allowed.keys():
         raise ValueError("Expected all participating troop types")
-    session = engine.state.combat_sessions[tid]
-    current = Counter((t["troop"], t["stance"]) for t in session["tokens"] if t["country_id"] == cid)
-    updates = []
     for troop, options in allowed.items():
         allocation = choices[troop]
         if (not isinstance(allocation, dict) or not set(allocation) <= set(options)
                 or any(type(n) is not int or n < 0 for n in allocation.values())
                 or sum(allocation.values()) != battle["forces"][cid][troop]):
             raise ValueError("Invalid stance or troop count")
+    return choices
+
+
+def _submit_battle(engine, cid, battle, answer):
+    tid = battle["tile_id"]
+    allowed = battle["allowed"]
+    choices = _validate_battle_answer(cid, battle, answer)
+    session = engine.state.combat_sessions[tid]
+    current = Counter((t["troop"], t["stance"]) for t in session["tokens"] if t["country_id"] == cid)
+    updates = []
+    for troop, options in allowed.items():
+        allocation = choices[troop]
         delta = {s: allocation.get(s, 0) - current[troop, s] for s in options}
         for source in options:
             for target in options:
@@ -237,14 +251,19 @@ def _submit_battle(engine, cid, battle, answer):
 
 
 class Decision:
-    def __init__(self, state, cid, tile_id=None):
+    def __init__(self, state, cid, tile_id=None, *, memory=None):
         phase = state.round_state.phase
         if state.scenario_id != "eastern_front" or state.game_winner:
             raise ValueError("No active Eastern Front decision")
         self._battle = None
         if phase == Phase.COMBAT:
             session = state.combat_sessions.get(tile_id)
-            if (not session or session["stage"] != "setup" or cid not in session["participants"]
+            if session is None:
+                tile = state.tiles.get(tile_id)
+                if tile is None or not tile.in_conflict or tile.conflict_flipped:
+                    raise ValueError("No pending stance decision")
+                session = open_combat_session(tile_id, tile, state.units)
+            if (session["stage"] != "setup" or cid not in session["participants"]
                     or cid in session["confirmed_countries"]):
                 raise ValueError("No pending stance decision")
             self._battle = _battle(session, state, cid)
@@ -264,11 +283,29 @@ class Decision:
             troop: asdict(price) for troop, price in UNIT_PRODUCTION_COSTS.items()
             if state.countries[cid].can_gain_oil or troop in ("inf", "art")
         }
-        self._context = summarize(view, state, cid)
         self._planning = planning
         if self._battle:
-            self._context.update(battle=self._battle, task="为本国在当前战场的全部参战棋子分配姿态。")
+            self._context = {
+                "scenario": view["scenario_id"],
+                "round": view["round_number"],
+                "phase": view["phase"],
+                "country": cid,
+                "nations": {
+                    k: {f: c[f] for f in ("status", "stress", "pressure_limit")}
+                    for k, c in view["countries"].items()
+                },
+                "battle": self._battle,
+                "task": "为本国在当前战场的全部参战棋子分配姿态。",
+            }
             return
+        self._context = summarize(view, state, cid)
+        if isinstance(memory, dict):
+            cleaned_mem = {
+                k: v for k, v in memory.items()
+                if k in ("bids", "enemy_builds", "last_note", "last_reserve_reason") and v
+            }
+            if cleaned_mem:
+                self._context["memory"] = cleaned_mem
         if planning:
             _planning(state, cid, self._context)
         else:
@@ -288,9 +325,9 @@ class Decision:
 
     def messages(self):
         payload = self.payload()
-        map_json = json.dumps(self._static_map, ensure_ascii=False, separators=(",", ":"))
+        map_text = format_static_map(self._static_map)
         costs_json = json.dumps(self._unit_costs, ensure_ascii=False, separators=(",", ":"))
-        return [{"role": "system", "content": _instructions(self._state.round_state.phase, map_json, costs_json)},
+        return [{"role": "system", "content": _instructions(self._state.round_state.phase, map_text, costs_json)},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}]
 
     def offline(self):
@@ -309,22 +346,81 @@ class Decision:
         return {"orders": selected, "oil_bid": min(int(best >= 0), self._context["max_bid"])}
 
     def _submit_plan(self, engine, answer):
-        if not isinstance(answer, dict) or set(answer) != {"orders", "oil_bid"}:
+        if not isinstance(answer, dict) or not {"orders", "oil_bid"} <= set(answer) <= {"orders", "oil_bid", "reorg", "plan_note"}:
             raise ValueError("Invalid plan")
         bid, moves = answer["oil_bid"], answer["orders"]
+        reorg = answer.get("reorg", [])
+        note = answer.get("plan_note", "")
+        if not isinstance(note, str):
+            raise ValueError("Invalid plan_note")
+        note = note.strip()[:80]
         if type(bid) is not int or not 0 <= bid <= self._context["max_bid"]:
             raise ValueError("Invalid oil bid")
         if not isinstance(moves, list) or len(moves) > self._context["max_orders"]:
             raise ValueError("Invalid number of orders")
+        if not isinstance(reorg, list) or len(reorg) > 16:
+            raise ValueError("Invalid reorg list")
+
+        # Validate reorg + orders atomically on a sandbox copy before mutating the real engine.
+        sandbox = GameEngine(engine.state)
+        aliases: dict[str, str] = {}
+        applied_reorg: list[dict] = []
+        replay_ops: list[tuple] = []
+
+        def resolve(uid):
+            return aliases.get(uid, uid)
+
+        for step in reorg:
+            if not isinstance(step, dict):
+                raise ValueError("Invalid reorg step")
+            op = step.get("op")
+            if op == "merge":
+                if set(step) != {"op", "from_unit_id", "to_unit_id"}:
+                    raise ValueError("Invalid merge step")
+                raw_src, raw_dst = step["from_unit_id"], step["to_unit_id"]
+                if not isinstance(raw_src, str) or not isinstance(raw_dst, str):
+                    raise ValueError("Invalid merge unit IDs")
+                src_uid, dst_uid = resolve(raw_src), resolve(raw_dst)
+                sandbox.merge_units(self._cid, src_uid, dst_uid)
+                replay_ops.append(("merge", src_uid, dst_uid))
+                applied_reorg.append({"op": "merge", "from_unit_id": src_uid, "to_unit_id": dst_uid})
+            elif op == "split":
+                if not {"op", "unit_id", "strength"} <= set(step) <= {"op", "unit_id", "strength", "as"}:
+                    raise ValueError("Invalid split step")
+                raw_uid, strength = step["unit_id"], step["strength"]
+                alias = step.get("as")
+                if not isinstance(raw_uid, str) or not isinstance(strength, dict) or not strength:
+                    raise ValueError("Invalid split fields")
+                if any(not isinstance(k, str) or type(v) is not int or v <= 0 for k, v in strength.items()):
+                    raise ValueError("Invalid split strength")
+                if alias is not None:
+                    if (not isinstance(alias, str) or not alias.strip()
+                            or alias in aliases or (self._cid, alias) in sandbox.state.units):
+                        raise ValueError("Invalid split alias")
+                src_uid = resolve(raw_uid)
+                sandbox.split_unit(self._cid, src_uid, strength)
+                new_id = sandbox.state.countries[self._cid].unit_ids[-1]
+                if alias is not None:
+                    aliases[alias] = new_id
+                replay_ops.append(("split", src_uid, dict(strength)))
+                applied_reorg.append({
+                    "op": "split", "unit_id": src_uid, "strength": dict(strength), "new_unit_id": new_id,
+                })
+            else:
+                raise ValueError("Unknown reorg op")
+
         orders = []
         seen = set()
+        state = sandbox.state
         for move in moves:
             if not isinstance(move, dict) or set(move) != {"unit_id", "to_tile_id"}:
                 raise ValueError("Invalid movement order")
-            uid, dest = move["unit_id"], move["to_tile_id"]
-            if not isinstance(uid, str) or not isinstance(dest, str) or uid in seen:
-                raise ValueError("Invalid or duplicate command")
-            state = self._state
+            raw_uid, dest = move["unit_id"], move["to_tile_id"]
+            if not isinstance(raw_uid, str) or not isinstance(dest, str):
+                raise ValueError("Invalid command field")
+            uid = resolve(raw_uid)
+            if uid in seen:
+                raise ValueError("Duplicate command")
             unit = state.units.get((self._cid, uid))
             if unit is None:
                 raise ValueError("Unknown unit")
@@ -332,31 +428,65 @@ class Decision:
                 self._cid, unit, dest, state.countries, state.tiles, state.units, state.railways,
                 pact_active=state.pact_active, scenario_id=state.scenario_id,
             )
-            if not path or _required_pinned_troops(
+            if not path:
+                raise ValueError(f"Illegal route for unit {raw_uid} ({unit.tile_id} -> {dest})")
+            if _required_pinned_troops(
                 unit, self._cid, state.tiles[unit.tile_id], state.units, pact_active=state.pact_active,
                 next_tile=state.tiles[path[1]], countries=state.countries,
             ) >= sum(unit.strength.values()):
-                raise ValueError("Illegal route or fully pinned unit")
+                raise ValueError(f"Unit {raw_uid} on {unit.tile_id} is fully pinned at start of movement")
             seen.add(uid)
-            orders.append(dict(move, from_tile_id=unit.tile_id))
-        engine.submit_planning(self._cid, bid, orders)
-        return {"orders": orders, "oil_bid": bid}
+            orders.append({"unit_id": uid, "to_tile_id": dest, "from_tile_id": unit.tile_id})
+
+        saved_state = engine.state
+        try:
+            for item in replay_ops:
+                if item[0] == "merge":
+                    engine.merge_units(self._cid, item[1], item[2])
+                else:
+                    engine.split_unit(self._cid, item[1], item[2])
+            engine.submit_planning(self._cid, bid, orders)
+        except Exception:
+            engine._state = saved_state
+            raise
+        result = {"orders": orders, "oil_bid": bid}
+        if applied_reorg:
+            result["reorg"] = applied_reorg
+        if note:
+            result["plan_note"] = note
+        return result
+
+    def validate(self, answer):
+        if self._battle:
+            return {"tile_id": self._battle["tile_id"],
+                    "stances": _validate_battle_answer(self._cid, self._battle, answer)}
+        raise ValueError("Validation only supported for battle decisions")
 
     def submit(self, engine, answer):
+        if (engine.state.match_id != self._state.match_id
+                or engine.state.round_state != self._state.round_state
+                or engine.state.game_winner):
+            raise ValueError("Stale decision")
         if self._battle:
             tid = self._battle["tile_id"]
-            if (engine.state.match_id != self._state.match_id
-                    or engine.state.round_state != self._state.round_state
-                    or engine.state.combat_sessions.get(tid) != self._state.combat_sessions.get(tid)):
+            session = engine.state.combat_sessions.get(tid)
+            if (session is None
+                    or session["stage"] != "setup"
+                    or self._cid not in session["participants"]
+                    or self._cid in session["confirmed_countries"]
+                    or _battle(session, engine.state, self._cid)["forces"][self._cid]
+                    != self._battle["forces"][self._cid]):
                 raise ValueError("Stale decision")
             return _submit_battle(engine, self._cid, self._battle, answer)
-        if engine.state is not self._state:
-            raise ValueError("Stale decision")
         if self._planning:
+            if self._cid in engine.state.planning_bids or engine.state.turn_order_picker_queue:
+                raise ValueError("Stale decision")
             return self._submit_plan(engine, answer)
-        choice = _production_order(self._state, self._cid, self._context, self._unit_costs, answer)
+        if engine.state.production_assigning or self._cid in engine.state.phase_confirmations:
+            raise ValueError("Stale decision")
+        choice = _production_order(engine.state, self._cid, self._context, self._unit_costs, answer)
         engine.submit_production(
-            self._state.round_state.officers.scheduler, self._cid, choice["units"],
+            engine.state.round_state.officers.scheduler, self._cid, choice["units"],
             choice["relief_count"], choice["relief_payment"], allocations=choice["allocations"],
         )
         return choice

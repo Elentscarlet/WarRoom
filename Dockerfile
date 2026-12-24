@@ -4,7 +4,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     WARROOM_HOST=0.0.0.0 \
     WARROOM_PORT=8765 \
-    WARROOM_DATA_DIR=/app/warroom/data
+    WARROOM_DATA_DIR=/app/warroom/data \
+    WARROOM_AI_DIR=/app/runtime
 
 WORKDIR /app
 
@@ -14,6 +15,7 @@ COPY server/warroom_server /app/server/warroom_server
 COPY warroom/data /app/warroom/data
 
 RUN useradd --system --no-create-home --uid 10001 warroom \
+    && mkdir -p /app/runtime/logs/ai \
     && chown -R warroom:warroom /app
 USER warroom
 

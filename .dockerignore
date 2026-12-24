@@ -1,5 +1,7 @@
 .git/
 **/deepseek.ini
+**/ai_keys.json
+runtime/
 .idea/
 .vscode/
 build/
@@ -27,5 +29,4 @@ warroom/*.svg
 *.exe
 *.pck
 *.log
-
 server/logs/

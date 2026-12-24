@@ -24,13 +24,28 @@ def _selection(selected):
         return "本次尚无采纳记录。"
     if "orders" in selected:
         orders = selected["orders"]
+        reorg = selected.get("reorg") or []
         summary = f"石油出价 **{selected['oil_bid']}**，共 **{len(orders)}** 条指令。"
+        parts = []
+        if selected.get("plan_note"):
+            parts.append(f"**战略备忘**：{selected['plan_note']}")
+        if reorg:
+            reorg_lines = ["**战前整编**", ""]
+            for step in reorg:
+                if step.get("op") == "merge":
+                    reorg_lines.append(f"- 合并：`{step['from_unit_id']}` → `{step['to_unit_id']}`")
+                elif step.get("op") == "split":
+                    items = "、".join(f"{k} × {v}" for k, v in step.get("strength", {}).items())
+                    reorg_lines.append(f"- 拆分：`{step['unit_id']}` 拆出 {items} → 新编号 `{step['new_unit_id']}`")
+            parts.append("\n".join(reorg_lines))
         if not orders:
-            return summary + "全军留守。"
+            parts.append(summary + "全军留守。")
+            return "\n\n".join(parts)
         lines = [summary, "", "| 顺序 | 部队 | 起点 | 目标 |", "|---:|---|---|---|"]
         for index, order in enumerate(orders, 1):
             lines.append(f"| {index} | {order['unit_id']} | {order['from_tile_id']} | {order['to_tile_id']} |")
-        return "\n".join(lines)
+        parts.append("\n".join(lines))
+        return "\n\n".join(parts)
     names = {"inf": "步兵", "art": "炮兵", "arm": "装甲", "ftr": "战斗机", "bmr": "轰炸机",
              "SS": "潜艇", "CR": "巡洋舰", "CV": "航母", "BB": "战列舰"}
     if "stances" in selected:
@@ -64,12 +79,44 @@ def _extract_static_map(system_text):
     idx = system_text.find(marker)
     if idx < 0:
         return {}
-    line = system_text[idx + len(marker):].splitlines()[0]
-    try:
-        data = json.loads(line)
-        return data if isinstance(data, dict) else {}
-    except ValueError:
-        return {}
+    block = system_text[idx + len(marker):].split("\n\n## ", 1)[0].strip()
+    if block.startswith("{"):
+        try:
+            data = json.loads(block)
+            return data if isinstance(data, dict) else {}
+        except ValueError:
+            return {}
+    result = {}
+    for line in block.splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if not parts or not parts[0]:
+            continue
+        head = parts[0].split(" ", 1)
+        tid = head[0]
+        info = {"name": head[1] if len(head) > 1 else tid}
+        for part in parts[1:]:
+            if part == "海":
+                info["sea"] = True
+            elif part == "首都":
+                info["capital"] = True
+            elif part.startswith("vp") and part[2:].isdigit():
+                info["vp"] = int(part[2:])
+            elif part.startswith("邻:"):
+                info["neighbors"] = [x for x in part[2:].split(",") if x]
+            elif part.startswith("铁:"):
+                info["rail"] = [x for x in part[2:].split(",") if x]
+            elif part.startswith("港:"):
+                info["ports"] = [x for x in part[2:].split(",") if x]
+            elif part.startswith("产:"):
+                inc = {}
+                for item in part[2:].split(","):
+                    m = re.match(r"([a-z]+)(\d+)$", item)
+                    if m:
+                        inc[m.group(1)] = int(m.group(2))
+                if inc:
+                    info["base_income"] = inc
+        result[tid] = info
+    return result
 
 
 def _briefing(payload, static_map=None):
@@ -103,6 +150,46 @@ def _briefing(payload, static_map=None):
     return "\n".join(lines)
 
 
+def _match_summary_md(record):
+    outcome_zh = {
+        "win": "AI 获胜",
+        "loss": "玩家获胜",
+        "draw": "平局",
+        "incomplete_leave": "玩家离场结束（≥3 回合）",
+    }.get(record.get("ai_outcome"), str(record.get("ai_outcome", "")))
+    time = datetime.fromisoformat(record["time"]).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+    lines = [
+        f"## 对局结算摘要 · 第 {record.get('round')} 轮 · {outcome_zh}",
+        f"{time} · 结束原因 `{record.get('end_reason')}` · AI `{record.get('ai_country')}` ({record.get('ai_mode')}) · "
+        f"版本 `{record.get('game_version') or '-'}` · rules `{record.get('rules_hash')}` · costs `{record.get('unit_costs_hash')}`",
+    ]
+    if record.get("estimated_leader"):
+        lines.append(f"离场时局势评估领先方：`{record['estimated_leader']}`")
+    nations = record.get("nations") or {}
+    if nations:
+        lines += [
+            "",
+            "| 国家 | 棋子数 | 地块 / VP / 首都 | 压力 / 状态 | 油 / 铁 / 民用物资 |",
+            "|---|---:|---|---|---|",
+        ]
+        for cid, info in nations.items():
+            sp = info.get("stockpile", {})
+            stock = f"{sp.get('oil', 0)} / {sp.get('iron', 0)} / {sp.get('osr', 0)}"
+            lines.append(
+                f"| {cid} | {info.get('total_units', 0)} | "
+                f"{info.get('tiles', 0)} / {info.get('vp', 0)} / {info.get('capitals', 0)} | "
+                f"{info.get('stress', 0)}/{info.get('pressure_limit', 0)} ({info.get('status', '')}) | {stock} |"
+            )
+    usage = record.get("usage")
+    if isinstance(usage, dict) and usage.get("requests"):
+        lines += [
+            "",
+            f"累计 DeepSeek 请求 {usage['requests']} 次 · 命中 {usage.get('hit', 0)} / 未命中 {usage.get('miss', 0)} Token · "
+            f"输出 {usage.get('output', 0)} Token · 估算花费 ¥{float(usage.get('cost_yuan', 0)):.5f}",
+        ]
+    return "\n".join(lines)
+
+
 def markdown_report(records):
     if not records:
         return "# 单人 AI 决策日志\n"
@@ -119,6 +206,9 @@ def markdown_report(records):
              "采纳表示计划已提交。实际移动和战果取决于随后结算。"]
     for request in records:
         if request["event"] == "output":
+            continue
+        if request["event"] == "match_summary":
+            parts.append(_match_summary_md(request))
             continue
         offline = request["event"] == "decision"
         result = request if offline else outputs.get(request["decision_id"], {})
@@ -146,10 +236,12 @@ def markdown_report(records):
             if counts:
                 parts.append(f"输入 {counts['hit'] + counts['miss']} Token（缓存命中 {counts['hit']}）"
                              f" · 输出 {counts['output']} Token（含思考 {counts['reasoning']}）")
-            system, user = request["messages"]
+            system, user = request["messages"][0], request["messages"][1]
             static_map = _extract_static_map(system["content"])
             payload = json.loads(user["content"])
             parts.append(_details("系统提示词", _block(system["content"])))
+            if len(request["messages"]) > 2:
+                parts.append(f"**校验失败重试**：{request['messages'][-1]['content']}")
         if payload.get("on_map_totals"):
             parts.append(_briefing(payload, static_map))
         parts.append(_details("输入战况与可用行动", _json(payload)))

@@ -4,6 +4,7 @@ const BOARD_SCENE := "res://scenes/flat_map.tscn"
 const WINDOW_MODE := preload("res://scripts/window_mode.gd")
 const GAME_CLIENT := preload("res://scripts/network/game_client.gd")
 const SAVE_MANAGER := preload("res://scripts/save_manager.gd")
+const USER_PREFS := preload("res://scripts/user_prefs.gd")
 const TERRAIN := preload("res://assets/world_terrain.jpg")
 const TEXT_COLOR := Color("e4edf0")
 const ACCENT := Color("e9d5a8")
@@ -58,8 +59,11 @@ var _start_button: Button
 var _selected_scenario_id := ""
 var _net_client: Node = null
 var _name_input: LineEdit
+var _remember_name_check: CheckBox
 var _host_input: LineEdit
 var _port_input: LineEdit
+var _solo_host_input: LineEdit
+var _solo_port_input: LineEdit
 var _room_input: LineEdit
 var _multi_status: Label
 var _lobby_title: Label
@@ -234,6 +238,20 @@ func _add_scenario_page(parent: VBoxContainer) -> void:
 	_global_button.toggle_mode = true
 	_scenario_page.add_child(_global_button)
 
+	var solo_srv: Dictionary = USER_PREFS.get_solo_server()
+	var solo_srv_row := HBoxContainer.new()
+	solo_srv_row.add_theme_constant_override("separation", 8)
+	_solo_host_input = LineEdit.new()
+	_solo_host_input.placeholder_text = "云端 AI 服务器 IP/域名（留空用本机）"
+	_solo_host_input.text = str(solo_srv.get("host", ""))
+	_solo_host_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	solo_srv_row.add_child(_solo_host_input)
+	_solo_port_input = LineEdit.new()
+	_solo_port_input.text = str(solo_srv.get("port", "8765"))
+	_solo_port_input.custom_minimum_size.x = 76.0
+	solo_srv_row.add_child(_solo_port_input)
+	_scenario_page.add_child(solo_srv_row)
+
 	var actions := HBoxContainer.new()
 	actions.add_theme_constant_override("separation", 10)
 	_scenario_page.add_child(actions)
@@ -268,23 +286,44 @@ func _add_multi_connect_page(parent: VBoxContainer) -> void:
 	parent.add_child(_multi_connect_page)
 	_multi_connect_page.add_child(_heading("多人联机", 23, TEXT_COLOR))
 
+	var name_row := HBoxContainer.new()
+	name_row.add_theme_constant_override("separation", 8)
+	_multi_connect_page.add_child(name_row)
 	_name_input = LineEdit.new()
-	_name_input.placeholder_text = "玩家昵称"
-	_name_input.text = "指挥官"
-	_multi_connect_page.add_child(_name_input)
+	_name_input.placeholder_text = "玩家 ID / 昵称"
+	_name_input.text = USER_PREFS.get_player_name()
+	_name_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_name_input.text_changed.connect(func(new_text: String) -> void: _save_player_name_pref(new_text))
+	name_row.add_child(_name_input)
+	_remember_name_check = CheckBox.new()
+	_remember_name_check.text = "记住ID"
+	_remember_name_check.button_pressed = USER_PREFS.is_remember_player_name()
+	_remember_name_check.tooltip_text = "勾选后自动保存玩家 ID，下次进入无需重新输入"
+	_remember_name_check.add_theme_font_size_override("font_size", 14)
+	_remember_name_check.add_theme_color_override("font_color", TEXT_COLOR)
+	_remember_name_check.add_theme_color_override("font_pressed_color", ACCENT)
+	var cb_empty := StyleBoxEmpty.new()
+	cb_empty.content_margin_left = 4.0
+	cb_empty.content_margin_right = 4.0
+	for st: String in ["normal", "hover", "pressed", "hover_pressed", "focus"]:
+		_remember_name_check.add_theme_stylebox_override(st, cb_empty)
+	_remember_name_check.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_remember_name_check.toggled.connect(func(_pressed: bool) -> void: _save_player_name_pref(_name_input.text))
+	name_row.add_child(_remember_name_check)
 
+	var multi_srv: Dictionary = USER_PREFS.get_multi_server()
 	var addr_row := HBoxContainer.new()
 	addr_row.add_theme_constant_override("separation", 8)
 	_multi_connect_page.add_child(addr_row)
 	_host_input = LineEdit.new()
 	_host_input.placeholder_text = "服务器 IP/域名 (127.0.0.1 为本机开服)"
-	_host_input.text = "127.0.0.1"
+	_host_input.text = str(multi_srv.get("host", "127.0.0.1"))
 	_host_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_host_input.text_changed.connect(func(_new_text: String) -> void: _refresh_multi_create_labels())
 	addr_row.add_child(_host_input)
 	_port_input = LineEdit.new()
 	_port_input.placeholder_text = "端口"
-	_port_input.text = "8765"
+	_port_input.text = str(multi_srv.get("port", "8765"))
 	_port_input.custom_minimum_size.x = 90.0
 	addr_row.add_child(_port_input)
 
@@ -302,6 +341,8 @@ func _add_multi_connect_page(parent: VBoxContainer) -> void:
 	create_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	create_btn.pressed.connect(func() -> void:
 		var pname: String = _name_input.text.strip_edges()
+		_save_player_name_pref(pname)
+		USER_PREFS.set_multi_server(_host_input.text, _port_input.text)
 		if pname.is_empty():
 			pname = "房主"
 		var target := _resolve_multi_target()
@@ -328,6 +369,8 @@ func _add_multi_connect_page(parent: VBoxContainer) -> void:
 			_set_status(_multi_status, "请输入房间号", true)
 			return
 		var pname: String = _name_input.text.strip_edges()
+		_save_player_name_pref(pname)
+		USER_PREFS.set_multi_server(_host_input.text, _port_input.text)
 		if pname.is_empty():
 			pname = "玩家"
 		var target := _resolve_multi_target()
@@ -894,6 +937,8 @@ func _on_save_chosen(save_path: String) -> void:
 	var sc_id: String = str(save_data.get("scenario_id", "eastern_front"))
 	if _saves_mode == "multiplayer":
 		var pname: String = _name_input.text.strip_edges()
+		_save_player_name_pref(pname)
+		USER_PREFS.set_multi_server(_host_input.text, _port_input.text)
 		if pname.is_empty():
 			pname = "房主"
 		var target := _resolve_multi_target()
@@ -912,13 +957,16 @@ func _on_save_chosen(save_path: String) -> void:
 		var tree := get_tree()
 		if tree == null:
 			return
+		var h: String = _solo_host_input.text if _solo_host_input != null else ""
+		var p: String = _solo_port_input.text if _solo_port_input != null else "8765"
+		tree.set_meta("solo_server_target", _resolve_server_target(h, p))
 		tree.set_meta("selected_scenario_id", sc_id)
 		tree.set_meta("solo_save_data", save_data)
 		tree.change_scene_to_file(BOARD_SCENE)
 
 
-func _resolve_multi_target() -> Dictionary:
-	var host_str: String = _host_input.text.strip_edges() if _host_input != null else ""
+func _resolve_server_target(raw_host: String, raw_port: String) -> Dictionary:
+	var host_str: String = raw_host.strip_edges()
 	var scheme := ""
 	for prefix in ["ws://", "wss://", "http://", "https://"]:
 		if host_str.to_lower().begins_with(prefix):
@@ -933,7 +981,7 @@ func _resolve_multi_target() -> Dictionary:
 			suffix = mini(suffix, pos)
 	path = host_str.substr(suffix)
 	host_str = host_str.left(suffix).strip_edges()
-	var port_text: String = _port_input.text.strip_edges() if _port_input != null else ""
+	var port_text: String = raw_port.strip_edges()
 	var port_num: int = int(port_text) if port_text.is_valid_int() else 8765
 	if not scheme.is_empty():
 		port_num = 443 if scheme == "wss" else 80
@@ -956,6 +1004,12 @@ func _resolve_multi_target() -> Dictionary:
 	}
 
 
+func _resolve_multi_target() -> Dictionary:
+	var h: String = _host_input.text if _host_input != null else ""
+	var p: String = _port_input.text if _port_input != null else "8765"
+	return _resolve_server_target(h, p)
+
+
 func _refresh_multi_create_labels() -> void:
 	var is_local: bool = bool(_resolve_multi_target().get("is_local", true))
 	if _create_btn != null:
@@ -964,7 +1018,16 @@ func _refresh_multi_create_labels() -> void:
 		_save_room_btn.text = "从存档创建房间(本机开服)" if is_local else "从存档创建房间(云服务器)"
 
 
+func _save_player_name_pref(raw_name: String) -> void:
+	var remember: bool = _remember_name_check != null and _remember_name_check.button_pressed
+	USER_PREFS.set_player_name(raw_name, remember)
+
+
 func _start_game() -> void:
+	var h: String = _solo_host_input.text if _solo_host_input != null else ""
+	var p: String = _solo_port_input.text if _solo_port_input != null else "8765"
+	USER_PREFS.set_solo_server(h, p)
+	get_tree().set_meta("solo_server_target", _resolve_server_target(h, p))
 	get_tree().set_meta("selected_scenario_id", _selected_scenario_id if not _selected_scenario_id.is_empty() else "eastern_front")
 	get_tree().change_scene_to_file(BOARD_SCENE)
 

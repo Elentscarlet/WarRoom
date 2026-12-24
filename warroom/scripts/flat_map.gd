@@ -20,10 +20,12 @@ signal save_exported(save_data: Dictionary)
 signal pin_leave_choice_requested(order_index: int, pin_info: Dictionary)
 
 const MAX_PLANNING_ORDERS := 9
+const USER_PREFS := preload("res://scripts/user_prefs.gd")
 
 var selected_country_id := ""
 var is_solo_mode := true
 var solo_ai := false
+var _session_ai_key: String = ""
 var is_multiplayer_match := false
 var is_loading_solo_save := false
 var _loaded_drafts: Dictionary = {}
@@ -435,6 +437,16 @@ func _ready() -> void:
 		_game_client.save_exported.connect(_on_save_exported)
 	if _game_client.get_parent() == null:
 		add_child(_game_client)
+	if is_solo_mode and tree != null and tree.has_meta("solo_server_target"):
+		var target: Variant = tree.get_meta("solo_server_target")
+		if target is Dictionary and not bool(target.get("is_local", true)):
+			_game_client.configure_remote(
+				str(target.get("host", "127.0.0.1")),
+				int(target.get("port", 8765)),
+				false,
+				"",
+				str(target.get("url", "")),
+			)
 	if tree != null and tree.has_meta("solo_save_data"):
 		var save_payload: Variant = tree.get_meta("solo_save_data")
 		tree.remove_meta("solo_save_data")
@@ -443,13 +455,36 @@ func _ready() -> void:
 				_loaded_drafts = save_payload["local_drafts"]
 				save_payload.erase("local_drafts")
 			if save_payload.get("deepseek", false) and save_payload.get("solo_ai", false):
+				var ai_cid: String = str(save_payload.get("ai_country_id", "GER" if str(save_payload.get("selected_country_id", "GER")) == "SOV" else "SOV"))
+				var ai_name: String = "德国" if ai_cid == "GER" else "苏联"
 				var dialog := ConfirmationDialog.new()
-				dialog.title = "恢复苏联 AI"
-				dialog.dialog_text = "继续使用 DeepSeek 将发送苏联视角的战况、地图及规则，按 API 用量计费。"
+				dialog.title = "恢复%s AI" % ai_name
 				dialog.ok_button_text = "继续使用 DeepSeek"
 				dialog.cancel_button_text = "改用离线 AI"
+				var box := VBoxContainer.new()
+				box.add_theme_constant_override("separation", 8)
+				var info_lbl := Label.new()
+				info_lbl.text = "继续使用 DeepSeek 将发送%s视角的战况、地图及规则，按 API 用量计费。" % ai_name
+				info_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+				info_lbl.custom_minimum_size.x = 380
+				box.add_child(info_lbl)
+				var key_input := LineEdit.new()
+				key_input.placeholder_text = "若服务端启用了 AI 密钥，请在此输入（未启用可留空）"
+				key_input.text = _session_ai_key if not _session_ai_key.is_empty() else USER_PREFS.get_ai_key()
+				box.add_child(key_input)
+				var remember_check := CheckBox.new()
+				remember_check.text = "记住密钥（下次自动填充）"
+				remember_check.button_pressed = USER_PREFS.is_remember_ai_key()
+				box.add_child(remember_check)
+				dialog.add_child(box)
 				add_child(dialog)
-				dialog.confirmed.connect(func(): _game_client.start_solo_from_save(save_payload, true))
+				dialog.confirmed.connect(func():
+					var entered: String = key_input.text.strip_edges()
+					if not entered.is_empty():
+						_session_ai_key = entered
+					USER_PREFS.set_ai_key(entered, remember_check.button_pressed)
+					_game_client.start_solo_from_save(save_payload, true, entered)
+				)
 				dialog.canceled.connect(func(): _game_client.start_solo_from_save(save_payload))
 				dialog.visibility_changed.connect(func():
 					if not dialog.visible:
@@ -711,13 +746,15 @@ func _on_save_exported(save_data: Dictionary) -> void:
 	save_exported.emit(save_data)
 
 
-func select_country(country_id: String, focus_tile_id: String, use_ai: bool = false, deepseek: bool = false) -> bool:
+func select_country(country_id: String, focus_tile_id: String, use_ai: bool = false, deepseek: bool = false, ai_key: String = "") -> bool:
 	if not _focus_camera_on_tile(focus_tile_id):
 		return false
+	if not ai_key.strip_edges().is_empty():
+		_session_ai_key = ai_key.strip_edges()
 	solo_ai = use_ai
 	selected_country_id = country_id
 	country_selected.emit(country_id)
-	_game_client.start_solo_match(country_id, get_selected_scenario_id(), solo_ai, deepseek)
+	_game_client.start_solo_match(country_id, get_selected_scenario_id(), solo_ai, deepseek, ai_key)
 	return true
 
 
@@ -972,7 +1009,10 @@ func _on_match_state_received(state: Dictionary) -> void:
 	is_multiplayer_match = is_multiplayer_match or bool(state.get("is_multiplayer", false))
 	solo_ai = bool(state.get("solo_ai", false))
 	if solo_ai:
-		owned_country_ids.assign(["GER"])
+		var human_cid: String = str(state.get("selected_country_id", "GER"))
+		if human_cid.is_empty():
+			human_cid = "GER"
+		owned_country_ids.assign([human_cid])
 	if _game_client != null and "is_room_host" in _game_client:
 		is_room_host = bool(_game_client.is_room_host)
 	var raw_cs: Variant = state.get("combat_sessions", {})

@@ -1,5 +1,7 @@
 # Build & release outputs
 deepseek.ini
+ai_keys.json
+runtime/
 .idea/
 build/
 dist/

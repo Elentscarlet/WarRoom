@@ -68,6 +68,28 @@ def static_map(state):
     return result
 
 
+def format_static_map(smap):
+    lines = []
+    for tid, info in smap.items():
+        parts = [f"{tid} {info['name']}"]
+        if info.get("sea"):
+            parts.append("海")
+        if info.get("capital"):
+            parts.append("首都")
+        if info.get("vp"):
+            parts.append(f"vp{info['vp']}")
+        if info.get("neighbors"):
+            parts.append("邻:" + ",".join(info["neighbors"]))
+        if info.get("rail"):
+            parts.append("铁:" + ",".join(info["rail"]))
+        if info.get("ports"):
+            parts.append("港:" + ",".join(info["ports"]))
+        if info.get("base_income"):
+            parts.append("产:" + ",".join(f"{k}{v}" for k, v in info["base_income"].items()))
+        lines.append(" | ".join(parts))
+    return "\n".join(lines)
+
+
 def summarize(view, state, cid):
     tiles = state.tiles
     countries = view["countries"]
@@ -78,7 +100,7 @@ def summarize(view, state, cid):
     for key, unit in view["units"].items():
         if not sum(unit["strength"].values()):
             continue
-        units[key] = {k: unit[k] for k in ("tile_id", "unit_type", "strength")}
+        units[key] = {"tile": unit["tile_id"], "s": unit["strength"]}
         owner, tid = unit["country_id"], unit["tile_id"]
         totals[owner].update(unit["strength"])
         stationed.setdefault(tid, {}).setdefault(owner, Counter())[unit["unit_type"]] += sum(unit["strength"].values())

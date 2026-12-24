@@ -42,6 +42,11 @@ try {
     foreach ($rel in @("Dockerfile", ".dockerignore", "docker-compose.yml", "VERSION")) {
         Copy-Item -LiteralPath (Join-Path $Root $rel) -Destination (Join-Path $BundleDir $rel) -Force
     }
+    $ExampleIni = Join-Path $Root "server\deepseek.example.ini"
+    if (Test-Path -LiteralPath $ExampleIni) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $BundleDir "server") | Out-Null
+        Copy-Item -LiteralPath $ExampleIni -Destination (Join-Path $BundleDir "server\deepseek.example.ini") -Force
+    }
 
     # Include phase-specific AI rules alongside the Python package.
     $SrcServer = Join-Path $Root "server\warroom_server"
@@ -74,19 +79,46 @@ tar -xzf $BundleName.tar.gz
 cd $BundleName
 ``````
 
-## 2. 一键启动（Docker Compose）
+## 2. 准备 AI 运行目录与配置（启用 DeepSeek AI 必做）
+
+``````bash
+mkdir -p runtime/logs/ai
+cp server/deepseek.example.ini runtime/deepseek.ini
+# 填入 DeepSeek api_key，建议同时取消注释 daily_budget_yuan 和 reasoning_effort = low
+nano runtime/deepseek.ini
+chmod 600 runtime/deepseek.ini
+# 容器内以 uid 10001 运行，确保目录归属一致
+sudo chown -R 10001:10001 runtime
+``````
+
+## 3. 一键启动（Docker Compose）
 
 ``````bash
 docker compose up -d --build
 ``````
 
-如需修改端口（例如改为 9000）：
+如需修改端口（例如改为 9000）或仅绑定本机供 Nginx 反代：
 
 ``````bash
 WARROOM_PORT=9000 docker compose up -d --build
+# 配合 Nginx/Caddy 反代时推荐只监听 127.0.0.1：
+WARROOM_BIND_IP=127.0.0.1 docker compose up -d --build
 ``````
 
-## 3. 验证运行状态
+## 4. 生成与管理玩家 AI 访问密钥
+
+``````bash
+# 生成 10 个密钥（每个最多开 5 局，0 表示不限）
+docker compose exec warroom-server python -m server.warroom_server.ai.access_keys generate -n 10 --max-uses 5 --note "公测第1批"
+
+# 查看密钥使用情况
+docker compose exec warroom-server python -m server.warroom_server.ai.access_keys list
+
+# 停用指定密钥（支持完整密钥或前缀 ID 如 WR-AB3D）
+docker compose exec warroom-server python -m server.warroom_server.ai.access_keys revoke WR-AB3D
+``````
+
+## 5. 验证运行状态
 
 ``````bash
 docker compose ps
@@ -95,12 +127,13 @@ curl http://127.0.0.1:8765/health
 # 预期返回: {"status": "ok", "version": "$AppVersion"}
 ``````
 
-## 4. 防火墙与客户端连接
+## 6. 防火墙与客户端连接
 
-- 在云服务器安全组 / 防火墙放行 TCP ``8765``（或自定义端口）。
-- Warroom 客户端进入「多人联机」，服务器地址填 ``<云服务器公网IP>``，端口填 ``8765`` 即可连接。
+- 在云服务器安全组 / 防火墙放行 TCP ``8765``（或 Nginx 443 端口）。
+- **单人 AI**：在客户端「单人模式」剧本页下方填写 VPS IP（或 `wss://你的域名`），点击 DeepSeek 模式并输入服务端生成的 `WR-XXXX-XXXX-XXXX` 密钥。
+- **多人联机**：进入「多人模式」，服务器地址填 VPS IP/域名与端口即可。
 
-## 5. 可选：Nginx 反向代理（WSS/HTTPS）
+## 7. 可选：Nginx 反向代理（WSS/HTTPS）
 
 ``````nginx
 location / {

@@ -4,7 +4,7 @@ from ..game import combat_session as combat
 from ..game.engine import GameEngine
 from ..game.movement import PinChoiceRequired
 from ..game.phases import Phase
-from ..game.refit import MAX_UNIT_SIZE, _unit_type_for_troop, deployment_excess
+from ..game.refit import MAX_UNIT_SIZE, _unit_type_for_troop, deployment_excess, naval_deploy_sea_tiles
 from .decision import Decision
 
 
@@ -133,7 +133,7 @@ def _step(engine, cid, on_offline=None, defer=None):
                         engine.combat_auto_roll(tid)
                         return
                     if defer and defer(engine, cid, tid):
-                        if "GER" not in session["confirmed_countries"]:
+                        if any(p != cid and p not in session["confirmed_countries"] for p in session["participants"]):
                             continue
                         return
                     _offline(engine, cid, on_offline, tid)
@@ -171,14 +171,39 @@ def _step(engine, cid, on_offline=None, defer=None):
                 else:
                     branch = _unit_type_for_troop(next(k for k, n in troops.items() if n))
                     group = {k: n for k, n in troops.items() if _unit_type_for_troop(k) == branch}
-                    engine.deploy_create_unit(cid, tid, _take(group, MAX_UNIT_SIZE))
+                    valid_tiles = set(naval_deploy_sea_tiles(tid, state.tiles)) if branch.value == "navy" else {tid}
+                    candidates = [
+                        (sum(u.strength.values()), uid)
+                        for (owner, uid), u in state.units.items()
+                        if owner == cid and u.unit_type == branch and u.tile_id in valid_tiles
+                        and 0 < sum(u.strength.values()) < MAX_UNIT_SIZE
+                    ]
+                    if candidates:
+                        size, target_uid = max(candidates)
+                        engine.deploy_add_to_unit(cid, tid, target_uid, _take(group, MAX_UNIT_SIZE - size))
+                    else:
+                        engine.deploy_create_unit(cid, tid, _take(group, MAX_UNIT_SIZE))
                 return
+        by_tile_branch: dict[tuple[str, object], list[tuple[int, str]]] = {}
+        for (owner, uid), u in state.units.items():
+            total = sum(u.strength.values())
+            if owner == cid and total > 0 and not u.is_carrier_air:
+                by_tile_branch.setdefault((u.tile_id, u.unit_type), []).append((total, uid))
+        for items in by_tile_branch.values():
+            if len(items) < 2:
+                continue
+            items.sort(key=lambda pair: (-pair[0], pair[1]))
+            for i, (dst_size, dst_uid) in enumerate(items):
+                for src_size, src_uid in reversed(items[i + 1:]):
+                    if dst_size + src_size <= MAX_UNIT_SIZE:
+                        engine.merge_units(cid, src_uid, dst_uid)
+                        return
         engine.finish_refit_phase(actor, cid)
     elif phase == Phase.MORALE:
         if not state.morale_resolving_penalties:
             engine.resolve_morale(actor, cid)
         elif state.pending_resource_discard.get(cid):
-            stock = {k: getattr(country.stockpile, k) for k in ("iron", "osr", "oil")}
+            stock = {k: getattr(country.stockpile, k) for k in ("osr", "iron", "oil")}
             engine.discard_morale_resources(cid, _take(stock, state.pending_resource_discard[cid]))
         elif state.pending_desertions.get(cid):
             for (owner, uid), unit in state.units.items():

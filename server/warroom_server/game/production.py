@@ -9,7 +9,7 @@ from .refit import naval_deploy_sea_tiles
 UNIT_PRODUCTION_COSTS: dict[str, Resources] = {
     "inf": Resources(oil=0, iron=0, osr=2),
     "art": Resources(oil=0, iron=2, osr=1),
-    "arm": Resources(oil=1, iron=1, osr=1),
+    "arm": Resources(oil=1, iron=2, osr=1),
     "ftr": Resources(oil=2, iron=1, osr=1),
     "bmr": Resources(oil=2, iron=2, osr=1),
     "SS": Resources(oil=1, iron=2, osr=1),

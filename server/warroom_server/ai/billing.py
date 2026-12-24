@@ -1,11 +1,54 @@
 """Account balance changes per match. Money is stored in billionths of one yuan."""
 
+from copy import copy
+from datetime import datetime, timezone
 from decimal import Decimal
+import threading
 from time import monotonic
 from urllib.parse import urlsplit
 
 
 YUAN = 10**9
+
+
+class DailyBudget:
+    """Process-wide daily spend tracker across all matches on a shared server."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._day = ""
+        self._spent = 0
+
+    def _today(self) -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    def _rollover(self) -> None:
+        today = self._today()
+        if self._day != today:
+            self._day = today
+            self._spent = 0
+
+    def within(self, limit: int | None) -> bool:
+        if limit is None:
+            return True
+        with self._lock:
+            self._rollover()
+            return self._spent < limit
+
+    def record(self, delta: int) -> None:
+        if delta <= 0:
+            return
+        with self._lock:
+            self._rollover()
+            self._spent += delta
+
+    def reset(self) -> None:
+        with self._lock:
+            self._day = ""
+            self._spent = 0
+
+
+DAILY_BUDGET = DailyBudget()
 
 
 def _amount(raw, scale):
@@ -37,12 +80,41 @@ class Settings:
         self.timeout = int(api["timeout_seconds"])
         self.output_limit = int(api["max_tokens"]) if api.get("max_tokens") else None
         self.budget = _amount(api["budget_yuan"], YUAN)
+        raw_daily = (api.get("daily_budget_yuan") or "").strip()
+        self.daily_budget = _amount(raw_daily, YUAN) if raw_daily else None
+        self.max_concurrent_ai = api.getint("max_concurrent_ai", fallback=4)
         if (self.thinking not in ("enabled", "disabled") or self.timeout <= 0
+                or not 1 <= self.max_concurrent_ai <= 32
                 or (self.output_limit is not None and self.output_limit <= 0)):
             raise ValueError("Invalid model parameters")
         self.balance_path = api["balance_path"]
         if not self.balance_path.startswith("/") or self.balance_path.startswith("//"):
             raise ValueError("Invalid balance path")
+        self.invalid_reply_retries = api.getint("invalid_reply_retries", fallback=1)
+        if not 0 <= self.invalid_reply_retries <= 3:
+            raise ValueError("Invalid retry count")
+        self._phase_thinking = {}
+        self._phase_effort = {}
+        for phase in ("planning", "combat", "production"):
+            raw_t = (api.get(f"{phase}_thinking") or "").strip()
+            t_val = raw_t if raw_t else ("disabled" if phase == "combat" else self.thinking)
+            if t_val not in ("enabled", "disabled"):
+                raise ValueError("Invalid phase thinking mode")
+            raw_e = (api.get(f"{phase}_reasoning_effort") or "").strip()
+            e_val = raw_e if raw_e else (None if t_val == "disabled" else self.reasoning_effort)
+            if e_val not in (None, "low", "high", "max"):
+                raise ValueError("Invalid phase reasoning effort")
+            self._phase_thinking[phase] = t_val
+            self._phase_effort[phase] = e_val if t_val == "enabled" else None
+
+    def for_phase(self, phase_name: str):
+        key = phase_name.lower()
+        if key not in self._phase_thinking:
+            return self
+        cloned = copy(self)
+        cloned.thinking = self._phase_thinking[key]
+        cloned.reasoning_effort = self._phase_effort[key]
+        return cloned
 
 
 def tokens(usage):
@@ -95,13 +167,15 @@ class Meter:
     def update_balance(self, amount):
         if self.balance is not None:
             # A top-up must not refund this match's prior spending.
-            self.spent += max(0, self.balance - amount)
+            delta = max(0, self.balance - amount)
+            self.spent += delta
+            DAILY_BUDGET.record(delta)
         self.balance = amount
         self.synced = True
 
     def within_budget(self, cfg, state, cid):
         self.limit = cfg.budget
-        if self.spent < self.limit:
+        if self.spent < self.limit and DAILY_BUDGET.within(cfg.daily_budget):
             return True
         self.blocked.append(dict(round=state.round_state.round_number, country=cid,
                                  phase=state.round_state.phase.name, status="budget"))

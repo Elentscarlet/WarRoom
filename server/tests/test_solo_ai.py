@@ -62,13 +62,34 @@ class SoloAITests(unittest.TestCase):
 
     def test_reject_unsupported_match_and_phase_bypass(self):
         with self.assertRaises(ValueError):
-            self.send("start_solo", "SOV", solo_ai=True)
+            self.send("start_solo", "USA", solo_ai=True)
         with self.assertRaises(ValueError):
             self.send("start_solo", solo_ai=True, scenario_id="global_war")
         with self.assertRaises(PermissionError):
             self.send("resolve_movement", expected_round=1)
         with self.assertRaises(PermissionError):
             self.send("finish_combat_phase", country_id=None)
+
+    def test_play_ussr_against_germany_ai_and_save_reload(self):
+        sov_client = ClientSession("human-sov")
+        init = sov_client.handle_message({
+            "type": "start_solo", "country_id": "SOV", "solo_ai": True,
+        })["state"]
+        self.assertEqual(init["selected_country_id"], "SOV")
+        self.assertEqual(init["ai_country_id"], "GER")
+        self.assertIn("GER", sov_client.engine.state.planning_bids)
+        self.assertNotIn("GER", init["planning_bids"])
+        self.assertFalse(init["planning_orders"].get("GER"))
+        with self.assertRaises(PermissionError):
+            sov_client.handle_message({"type": "cancel_planning", "country_id": "GER"})
+        saved = sov_client.handle_message({"type": "export_save"})["save_data"]
+        self.assertEqual(saved["selected_country_id"], "SOV")
+        self.assertEqual(saved["ai_country_id"], "GER")
+        self.assertNotIn("GER", saved["state"]["planning_bids"])
+        restored = sov_client.handle_message({"type": "start_solo_from_save", "save_data": saved})["state"]
+        self.assertEqual(restored["selected_country_id"], "SOV")
+        self.assertEqual(restored["ai_country_id"], "GER")
+        self.assertIn("GER", sov_client.engine.state.planning_bids)
 
     def test_ai_waits_for_human_movement(self):
         self.send("submit_planning", oil_bid=2, orders=[{"unit_id": "11", "to_tile_id": "G6"}])

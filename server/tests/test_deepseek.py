@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from server.tests.test_engine_and_server import _encode_client_frame
 from server.warroom_server.ai import llm_client
-from server.warroom_server.ai.billing import Meter
+from server.warroom_server.ai.billing import DAILY_BUDGET, Meter
 from server.warroom_server.transport import ClientSession, read_ws_frame, start_ws_server
 
 
@@ -15,13 +15,17 @@ def answer(messages, cfg, *, details=None):
     data = json.loads(messages[1]["content"])
     if data["phase"] == "PLANNING":
         return {"orders": [], "oil_bid": 2}, None
-    return {"allocations": {"R1": {"arm": 4, "art": 1}, "R7": {"inf": 2}, "R2": {"inf": 1}},
+    if data["phase"] == "COMBAT":
+        b = data["battle"]
+        forces = b["forces"][data["country"]]
+        return {"stances": {t: {opts[0]: forces[t]} for t, opts in b["allowed"].items()}}, None
+    return {"allocations": {"R1": {"arm": 2, "bmr": 1}, "R7": {"inf": 2}, "R2": {"inf": 2}},
             "relief_payment": {}, "reserve_reason": ""}, None
 
 
 class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        temp = TemporaryDirectory()
+        temp = TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(temp.cleanup)
         self.config = Path(temp.name) / "deepseek.ini"
         self.template = Path(__file__).parents[1].joinpath("deepseek.example.ini").read_text(encoding="utf-8")
@@ -41,6 +45,17 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         self.connection = http.start()
         self.addCleanup(http.stop)
         self.addCleanup(self.session.cancel_ai)
+        DAILY_BUDGET.reset()
+        self.addCleanup(DAILY_BUDGET.reset)
+
+    async def asyncTearDown(self):
+        task = self.session._ai_task
+        self.session.cancel_ai()
+        if task is not None:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
 
     def send(self, kind, **data):
         return self.session.handle_message({"type": kind, "country_id": "GER", **data})
@@ -64,29 +79,42 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(private, text)
         return text
 
-    async def open_battle(self):
-        self.start()
+    async def open_battle(self, *, patch_combat=None):
         with patch.object(llm_client, "choose", return_value=(
                 {"oil_bid": 1, "orders": [{"unit_id": "23", "to_tile_id": "G7"}]}, None)):
+            self.start()
             self.send("submit_planning")
             await self.session._ai_task
+        if patch_combat is not None:
+            with patch_combat as provider:
+                self.send("pick_turn_order_slot", slot_index=self.session.engine.state.turn_order.index(None))
+                self.send("combat_open_session", tile_id="G7")
+                return provider
         self.send("pick_turn_order_slot", slot_index=self.session.engine.state.turn_order.index(None))
         self.send("combat_open_session", tile_id="G7")
-        self.assertIsNone(self.session._ai_task)
+        return None
 
     async def test_combat_split_private_and_logged(self):
         from server.warroom_server.ai.decision import Decision
-        await self.open_battle()
-        before = Decision(self.session.engine.state, "SOV", "G7").messages()
-        self.send("combat_set_stance", tile_id="G7", updates=[
-            dict(troop="inf", from_stance="防御", to_stance="进攻", count=2)])
         choice = {"stances": {"inf": {"进攻": 3, "防御": 1}, "arm": {"进攻": 2}, "art": {"防空": 1}}}
         with patch.object(llm_client, "choose", return_value=(choice, None)) as provider:
-            self.send("combat_confirm", tile_id="G7")
-            self.send("get_state")
+            await self.open_battle()
+            # Precomputation starts immediately on entering COMBAT, with thinking disabled.
+            self.assertIsNotNone(self.session._ai_task)
+            before = Decision(self.session.engine.state, "SOV", "G7").messages()
+            self.send("combat_set_stance", tile_id="G7", updates=[
+                dict(troop="inf", from_stance="防御", to_stance="进攻", count=2)])
             await self.session._ai_task
             provider.assert_awaited_once()
             self.assertEqual(provider.call_args.args[0], before)
+            self.assertEqual(provider.call_args.args[1].thinking, "disabled")
+            self.assertIsNone(provider.call_args.args[1].reasoning_effort)
+            # Stances stay cached & hidden until GER confirms, then apply instantly with 0 extra calls.
+            self.assertEqual(self.session.engine.state.combat_sessions["G7"]["stage"], "setup")
+            self.assertNotIn("SOV", self.session.engine.state.combat_sessions["G7"]["confirmed_countries"])
+            self.send("combat_confirm", tile_id="G7")
+            self.assertIsNone(self.session._ai_task)
+            provider.assert_awaited_once()
         battle = json.loads(before[1]["content"])["battle"]
         self.assertEqual(battle["forces"]["GER"]["inf"], 2)
         tokens = self.session.engine.state.combat_sessions["G7"]["tokens"]
@@ -96,35 +124,40 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.read_log()[-1]["selected"]["tile_id"], "G7")
 
     async def test_invalid_combat_falls_back_without_partial_changes(self):
-        await self.open_battle()
         choice = {"stances": {"inf": {"进攻": 4}, "arm": {"进攻": 2}, "art": {"防空": 2}}}
         with patch.object(llm_client, "choose", return_value=(choice, None)) as provider:
-            self.send("combat_confirm", tile_id="G7")
+            await self.open_battle()
             await self.session._ai_task
-            provider.assert_awaited_once()
+            self.send("combat_confirm", tile_id="G7")
+            self.assertEqual(provider.await_count, 2)
         self.assertEqual(self.read_log()[-1]["fallback_reason"], "invalid_reply")
         self.assertEqual(self.read_log()[-1]["selected"]["stances"]["inf"], {"防御": 4})
         self.assertNotEqual(self.session.engine.state.combat_sessions["G7"]["stage"], "setup")
 
     async def test_combat_other_tile_does_not_cancel_inflight_ai(self):
-        self.start()
         with patch.object(llm_client, "choose", return_value=(
                 {"oil_bid": 1, "orders": [
                     {"unit_id": "23", "to_tile_id": "G7"},
                     {"unit_id": "29", "to_tile_id": "G8"},
                 ]}, None)):
+            self.start()
             self.send("submit_planning")
             await self.session._ai_task
-        self.send("pick_turn_order_slot", slot_index=self.session.engine.state.turn_order.index(None))
-        self.send("combat_open_session", tile_id="G7")
         release = asyncio.Event()
-        choice = {"stances": {"inf": {"进攻": 3, "防御": 1}, "arm": {"进攻": 2}, "art": {"防空": 1}}}
+        choices = {
+            "G7": {"stances": {"inf": {"进攻": 3, "防御": 1}, "arm": {"进攻": 2}, "art": {"防空": 1}}},
+            "G8": {"stances": {"inf": {"防御": 4}, "art": {"对地": 2}}},
+        }
 
         async def paused(messages, cfg, *, details=None):
-            await release.wait()
-            return choice, None
+            tid = json.loads(messages[1]["content"])["battle"]["tile_id"]
+            if tid == "G7":
+                await release.wait()
+            return choices[tid], None
 
         with patch.object(llm_client, "choose", side_effect=paused) as provider:
+            self.send("pick_turn_order_slot", slot_index=self.session.engine.state.turn_order.index(None))
+            self.send("combat_open_session", tile_id="G7")
             self.send("combat_confirm", tile_id="G7")
             task = self.session._ai_task
             self.assertIsNotNone(task)
@@ -134,16 +167,19 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(self.session._ai_task, task)
             release.set()
             await task
-            provider.assert_awaited_once()
+            # Next conflict tile (G8) automatically precomputes in background.
+            if self.session._ai_task is not None:
+                await self.session._ai_task
+            self.assertEqual(provider.await_count, 2)
         self.assertEqual(self.session.meter.rows[-1]["status"], "applied")
-        self.assertEqual(self.send("get_state")["state"]["deepseek_status"], "ready")
+        self.assertEqual(self.send("get_state")["state"]["deepseek_status"], "applied")
         tokens = self.session.engine.state.combat_sessions["G7"]["tokens"]
         inf = [t for t in tokens if t["country_id"] == "SOV" and t["troop"] == "inf"]
         self.assertEqual(sum(t["stance"] == "进攻" for t in inf), 3)
 
     async def test_combat_restore_inflight(self):
-        await self.open_battle()
         with patch.object(llm_client, "choose", side_effect=asyncio.Event().wait) as provider:
+            await self.open_battle()
             self.send("combat_confirm", tile_id="G7")
             save = self.send("export_save")["save_data"]
             self.send("start_solo_from_save", save_data=save, deepseek=True)
@@ -334,7 +370,7 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         self.send("submit_production", units={})
         state = self.send("finish_production_assignment")["state"]
         self.assertEqual(state["round_number"], 2)
-        self.assertEqual(state["deepseek_usage"]["blocked"], 2 + battles)
+        self.assertEqual(state["deepseek_usage"]["blocked"], 3 + battles)
         self.connection.assert_not_called()
 
     async def test_charged_invalid_reply_and_reload(self):
@@ -345,7 +381,7 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
             "usage": {"prompt_cache_hit_tokens": 30, "prompt_cache_miss_tokens": 70, "completion_tokens": 10},
             "choices": [{"message": {"content": "not json"}, "finish_reason": "stop"}],
         }).encode()
-        self.balance.side_effect = [(5000000000, True), (4999000000, True)]
+        self.balance.side_effect = [(5000000000, True), (4999500000, True), (4999000000, True)]
         initial = self.send("submit_planning")["state"]["deepseek_usage"]
         self.assertFalse(initial["balance_synced"])
         await self.session._ai_task
@@ -356,7 +392,7 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(save["deepseek_usage"]["spent"], 1000000)
         state = self.send("start_solo_from_save", save_data=save, deepseek=True)["state"]
         self.assertEqual(state["deepseek_usage"]["cost_yuan"], 0.001)
-        self.assertEqual(state["deepseek_usage"]["requests"], 1)
+        self.assertEqual(state["deepseek_usage"]["requests"], 2)
         self.assertIsNone(state["deepseek_usage"]["balance_yuan"])
 
     async def test_custom_model_endpoint_and_prices(self):
@@ -376,11 +412,33 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(raw)["thinking"]["type"], "disabled")
         self.assertNotIn("reasoning_effort", json.loads(raw))
 
+    def test_per_phase_thinking_and_effort_overrides(self):
+        text = self.template.replace("# reasoning_effort = high", "reasoning_effort = low")
+        text += "\nplanning_reasoning_effort = high\ncombat_thinking = enabled\ncombat_reasoning_effort = low\n"
+        self.config.write_text(text, encoding="utf-8")
+        cfg = llm_client.load_settings()
+        self.assertEqual((cfg.for_phase("PLANNING").thinking, cfg.for_phase("PLANNING").reasoning_effort),
+                         ("enabled", "high"))
+        self.assertEqual((cfg.for_phase("COMBAT").thinking, cfg.for_phase("COMBAT").reasoning_effort),
+                         ("enabled", "low"))
+        self.assertEqual((cfg.for_phase("PRODUCTION").thinking, cfg.for_phase("PRODUCTION").reasoning_effort),
+                         ("enabled", "low"))
+        # Default combat thinking is disabled when unspecified.
+        self.config.write_text(self.template.replace("# reasoning_effort = high", "reasoning_effort = low"),
+                               encoding="utf-8")
+        default_cfg = llm_client.load_settings()
+        self.assertEqual((default_cfg.for_phase("COMBAT").thinking, default_cfg.for_phase("COMBAT").reasoning_effort),
+                         ("disabled", None))
+        # Invalid phase override raises bad_config.
+        self.config.write_text(self.template + "\ncombat_reasoning_effort = turbo\n", encoding="utf-8")
+        with self.assertRaises(llm_client.ModelError):
+            llm_client.load_settings()
+
     async def test_ini_key_precedence_reload_and_redaction(self):
         self.config.write_text(self.template.replace("fake-private-key", "file-only-key"), encoding="utf-8-sig")
-        self.assertEqual(self.start()["deepseek_status"], "ready")
         conn = self.connection.return_value
         conn.getresponse.return_value.status = 401
+        self.assertEqual(self.start()["deepseek_status"], "thinking")
         self.send("submit_planning")
         await self.session._ai_task
         self.assertEqual(conn.request.call_args.args[3]["Authorization"], "Bearer file-only-key")
@@ -432,11 +490,11 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
             return answer(messages, cfg)
 
         with patch.object(llm_client, "choose", side_effect=simulate):
-            self.assertEqual(self.start()["deepseek_status"], "ready")
-            self.assertIsNone(self.session._ai_task)
+            self.assertEqual(self.start()["deepseek_status"], "thinking")
+            task = self.session._ai_task
+            self.assertIsNotNone(task)
             reply = self.send("submit_planning", oil_bid=1)
             self.assertEqual(reply["state"]["deepseek_status"], "thinking")
-            task = self.session._ai_task
             self.assertEqual(self.send("ping")["type"], "pong")
             self.send("get_state")
             self.assertIs(task, self.session._ai_task)
@@ -448,19 +506,24 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
             self.send("finish_combat_phase")
             self.send("finish_refit_phase")
             self.send("resolve_morale")
+            # Entering PRODUCTION proactively starts AI thinking before GER submits.
+            prod_task = self.session._ai_task
+            self.assertIsNotNone(prod_task)
             self.send("submit_production", units={})
-            await self.session._ai_task
+            self.assertIs(self.session._ai_task, prod_task)
+            await prod_task
             state = self.send("get_state")["state"]
             self.assertEqual(state["deepseek_status"], "applied")
-            self.assertEqual(sum(row.get("arm", 0) for row in state["pending_deployments"]["SOV"].values()), 4)
+            self.assertEqual(sum(row.get("arm", 0) for row in state["pending_deployments"]["SOV"].values()), 2)
             state = self.send("finish_production_assignment")["state"]
             self.assertEqual(state["round_number"], 2)
+            self.session.cancel_ai()
             self.assertEqual(len(seen), 2)
             rows = self.read_log()
             self.assertEqual([r["event"] for r in rows], ["input", "output"] * 2)
             report = self.read_report()
             self.assertIn("接口未返回思考内容", report)
-            self.assertIn("装甲 × 4", report)
+            self.assertIn("装甲 × 2", report)
             self.assertEqual([r["messages"] for r in rows[::2]], seen)
             self.assertEqual([r["phase"] for r in rows[::2]], ["PLANNING", "PRODUCTION"])
             for request, result in zip(rows[::2], rows[1::2]):
@@ -523,32 +586,257 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.send("get_state")["state"]["deepseek_status"], "timeout")
         self.assertEqual(self.session.meter.summary()["unknown"], 1)
         self.assertTrue(self.session.meter.summary()["balance_synced"])
-        self.start()
         with patch.object(llm_client, "choose", return_value=({"id": "unknown", "oil_bid": 100}, None)) as mock:
+            self.start()
             self.send("submit_planning")
             await self.session._ai_task
             state = self.send("get_state")["state"]
             self.assertEqual(state["deepseek_status"], "invalid_reply")
             self.assertEqual(state["planning_bids"]["SOV"], 1)
-            mock.assert_awaited_once()
+            self.assertEqual(mock.await_count, 2)
+
+    async def test_invalid_reply_retry_recovers_with_error_feedback(self):
+        seen_messages = []
+        replies = iter([
+            ({"oil_bid": 0, "orders": [{"unit_id": "23", "to_tile_id": "G1"}]}, None),
+            ({"oil_bid": 1, "orders": [{"unit_id": "23", "to_tile_id": "G7"}]}, None),
+        ])
+
+        async def mock_choose(messages, cfg, *, details=None):
+            seen_messages.append(messages)
+            return next(replies)
+
+        with patch.object(llm_client, "choose", side_effect=mock_choose):
+            self.start()
+            self.send("submit_planning")
+            await self.session._ai_task
+        state = self.send("get_state")["state"]
+        self.assertEqual(state["deepseek_status"], "applied")
+        self.assertEqual(state["planning_bids"]["SOV"], 1)
+        self.assertEqual(state["planning_orders"]["SOV"][0]["to_tile_id"], "G7")
+        self.assertEqual(len(seen_messages), 2)
+        self.assertEqual(len(seen_messages[1]), 4)
+        self.assertIn("Illegal route", seen_messages[1][-1]["content"])
+        self.assertIn("校验失败重试", self.read_report())
+
+    async def test_germany_deepseek_ai_planning_and_combat(self):
+        seen_countries = []
+
+        async def ger_choose(messages, cfg, *, details=None):
+            data = json.loads(messages[1]["content"])
+            seen_countries.append((data["phase"], data["country"]))
+            if data["phase"] == "PLANNING":
+                return {"oil_bid": 1, "orders": [{"unit_id": "37", "to_tile_id": "R5"}]}, None
+            if data["phase"] == "COMBAT":
+                forces = data["battle"]["forces"]["GER"]
+                allowed = data["battle"]["allowed"]
+                return {"stances": {t: {opts[0]: forces[t]} for t, opts in allowed.items()}}, None
+            return {"allocations": {"G1": {"inf": 1}}, "relief_payment": {}, "reserve_reason": "预留"}, None
+
+        with patch.object(llm_client, "choose", side_effect=ger_choose):
+            st = self.session.handle_message({
+                "type": "start_solo", "country_id": "SOV", "solo_ai": True, "deepseek": True,
+            })["state"]
+            self.assertEqual(st["selected_country_id"], "SOV")
+            self.assertEqual(st["ai_country_id"], "GER")
+            self.assertEqual(st["deepseek_status"], "thinking")
+            await self.session._ai_task
+            self.assertIn("GER", self.session.engine.state.planning_bids)
+            self.session.handle_message({"type": "submit_planning", "country_id": "SOV", "oil_bid": 0, "orders": []})
+            self.session.handle_message({
+                "type": "pick_turn_order_slot", "country_id": "SOV",
+                "slot_index": self.session.engine.state.turn_order.index(None),
+            })
+            # Entering COMBAT proactively precomputes Germany's stance on R5.
+            self.assertIsNotNone(self.session._ai_task)
+            await self.session._ai_task
+            self.session.handle_message({"type": "combat_open_session", "country_id": "SOV", "tile_id": "R5"})
+            self.assertNotIn("GER", self.session.engine.state.combat_sessions["R5"]["confirmed_countries"])
+            self.session.handle_message({"type": "combat_confirm", "country_id": "SOV", "tile_id": "R5"})
+            self.assertNotEqual(self.session.engine.state.combat_sessions["R5"]["stage"], "setup")
+        self.assertEqual(seen_countries, [("PLANNING", "GER"), ("COMBAT", "GER")])
+
+    async def test_in_match_ai_memory_tracks_bids_builds_notes_and_persists(self):
+        captured = []
+
+        async def track_choose(messages, cfg, *, details=None):
+            data = json.loads(messages[1]["content"])
+            captured.append(data)
+            if data["phase"] == "PLANNING":
+                return {"oil_bid": 2, "orders": [], "plan_note": "首轮稳守攒油"}, None
+            return {
+                "allocations": {"R1": {"art": 1}},
+                "relief_payment": {},
+                "reserve_reason": "保留石油用于下轮抢先手",
+            }, None
+
+        with patch.object(llm_client, "choose", side_effect=track_choose):
+            self.start()
+            await self.session._ai_task
+            # Round 1 planning has no prior memory yet.
+            self.assertNotIn("memory", captured[0])
+            self.send("submit_planning", oil_bid=1)
+            self.send("pick_turn_order_slot", slot_index=1)
+            self.send("finish_combat_phase")
+            self.send("finish_refit_phase")
+            self.send("resolve_morale")
+            await self.session._ai_task
+            # Round 1 production already remembers revealed R1 bids and SOV's R1 plan_note.
+            prod_mem = captured[1]["memory"]
+            self.assertEqual(prod_mem["bids"], [{"r": 1, "GER": 1, "SOV": 2}])
+            self.assertEqual(prod_mem["last_note"], "R1: 首轮稳守攒油")
+            self.assertNotIn("enemy_builds", prod_mem)
+            # GER builds 1 bmr + 2 inf -> revealed in production_assigning -> enters R2 planning memory.
+            self.send("submit_production", units={"bmr": 1, "inf": 2})
+            self.send("assign_production_unit", tile_id="G1", troop="bmr", count=1)
+            self.send("assign_production_unit", tile_id="G1", troop="inf", count=2)
+            self.send("finish_production_assignment")
+            await self.session._ai_task
+            r2_mem = captured[2]["memory"]
+            self.assertEqual(r2_mem["bids"], [{"r": 1, "GER": 1, "SOV": 2}])
+            self.assertEqual(r2_mem["enemy_builds"], [{"r": 1, "units": {"bmr": 1, "inf": 2}}])
+            self.assertEqual(r2_mem["last_note"], "R1: 首轮稳守攒油")
+            self.assertEqual(r2_mem["last_reserve_reason"], "R1: 保留石油用于下轮抢先手")
+            # Memory persists across save and reload.
+            saved = self.send("export_save")["save_data"]
+            self.assertEqual(saved["ai_memory"]["enemy_builds"], [{"r": 1, "units": {"bmr": 1, "inf": 2}}])
+            self.send("start_solo_from_save", save_data=saved, deepseek=True)
+            self.assertEqual(self.session._ai_memory["last_reserve_reason"], "R1: 保留石油用于下轮抢先手")
+            self.assertIn("战略备忘", self.read_report())
+
+    async def test_ai_access_keys_generation_gating_and_revocation(self):
+        from server.warroom_server.ai import access_keys
+        keys = access_keys.generate_keys(3, max_uses=1, note="公测")
+        self.assertEqual(len(keys), 3)
+        raw_store = access_keys.keys_path().read_text(encoding="utf-8")
+        for key in keys:
+            self.assertTrue(key.startswith("WR-"))
+            self.assertNotIn(key, raw_store)
+
+        # Missing or wrong key blocks entering DeepSeek AI mode without calling provider.
+        self.session.allow_deepseek = False
+        for bad in (None, "", "WR-BAD0-0000-0000"):
+            payload = {"type": "start_solo", "country_id": "GER", "solo_ai": True, "deepseek": True}
+            if bad is not None:
+                payload["ai_key"] = bad
+            with self.assertRaises(PermissionError):
+                self.session.handle_message(payload)
+        self.assertFalse(self.send("verify_ai_key", ai_key="WR-BAD0-0000-0000")["ok"])
+        self.assertTrue(self.send("verify_ai_key", ai_key=keys[0].lower())["ok"])
+
+        # Valid key unlocks DeepSeek even for remote sessions and consumes 1 use.
+        with patch.object(llm_client, "choose", side_effect=answer):
+            st = self.session.handle_message({
+                "type": "start_solo", "country_id": "GER", "solo_ai": True,
+                "deepseek": True, "ai_key": keys[0].lower(),
+            })["state"]
+            self.assertEqual(st["deepseek_status"], "thinking")
+            await self.session._ai_task
+            saved = self.send("export_save")["save_data"]
+            self.assertNotIn(keys[0], json.dumps(saved))
+
+            # max_uses=1 -> exhausted for a second new match.
+            other = ClientSession("other-player")
+            with self.assertRaises(PermissionError):
+                other.handle_message({
+                    "type": "start_solo", "country_id": "GER", "solo_ai": True,
+                    "deepseek": True, "ai_key": keys[0],
+                })
+
+            # Unlimited key works for both new match and save restore without leaking key.
+            unlimited = access_keys.generate_keys(1, max_uses=0)[0]
+            other.handle_message({
+                "type": "start_solo_from_save", "save_data": saved,
+                "deepseek": True, "ai_key": unlimited,
+            })
+            if other._ai_task is not None:
+                await other._ai_task
+            self.assertTrue(other.allow_deepseek)
+
+            # Revoking by prefix ID blocks further entry.
+            self.assertEqual(access_keys.revoke_key(keys[1][:7]), 1)
+            with self.assertRaises(PermissionError):
+                other.handle_message({
+                    "type": "start_solo", "country_id": "GER", "solo_ai": True,
+                    "deepseek": True, "ai_key": keys[1],
+                })
+        self.assertEqual(len(access_keys.list_keys()), 4)
+
+    async def test_daily_budget_and_max_concurrent_ai_settings(self):
+        text = self.template + "\ndaily_budget_yuan = 0.0005\nmax_concurrent_ai = 2\n"
+        self.config.write_text(text, encoding="utf-8")
+        cfg = llm_client.load_settings()
+        self.assertEqual(cfg.max_concurrent_ai, 2)
+        self.assertEqual(cfg.daily_budget, 500000)
+        # First match spends 0.001 yuan -> exceeds 0.0005 daily cap -> second match is immediately blocked.
+        self.balance.side_effect = [(5000000000, True), (4999000000, True)]
+        with patch.object(llm_client, "choose", side_effect=answer):
+            self.start()
+            await self.session._ai_task
+        second = ClientSession("second-player")
+        second.allow_deepseek = True
+        st = second.handle_message({"type": "start_solo", "country_id": "GER", "solo_ai": True, "deepseek": True})["state"]
+        self.assertEqual(st["deepseek_status"], "budget")
+        self.assertEqual(st["deepseek_usage"]["blocked"], 1)
+
+    async def test_match_summary_logged_on_victory_and_round3_leave(self):
+        from dataclasses import replace as dc_replace
+        with patch.object(llm_client, "choose", side_effect=answer):
+            self.start()
+            await self.session._ai_task
+            # Leaving at round 2 (< 3) must NOT write a match_summary.
+            st2 = dc_replace(
+                self.session.engine.state,
+                round_state=dc_replace(self.session.engine.state.round_state, round_number=2),
+            )
+            self.session.engine._state = st2
+            self.assertFalse(self.session.finalize_match(reason="player_left"))
+            self.assertFalse(any(r["event"] == "match_summary" for r in self.read_log()))
+
+            # Leaving at round 3 (>= 3) IS treated as match end and writes match_summary once.
+            st3 = dc_replace(st2, round_state=dc_replace(st2.round_state, round_number=3))
+            self.session.engine._state = st3
+            self.assertTrue(self.session.finalize_match(reason="player_left"))
+            self.assertFalse(self.session.finalize_match(reason="player_left"))
+            summaries = [r for r in self.read_log() if r["event"] == "match_summary"]
+            self.assertEqual(len(summaries), 1)
+            summary = summaries[0]
+            self.assertEqual(summary["end_reason"], "player_left")
+            self.assertEqual(summary["ai_outcome"], "incomplete_leave")
+            self.assertEqual(summary["round"], 3)
+            self.assertIn(summary["estimated_leader"], ("GER", "SOV", "even"))
+            self.assertTrue(summary["rules_hash"])
+            self.assertTrue(summary["unit_costs_hash"])
+            self.assertNotIn("balance_yuan", summary.get("usage") or {})
+            self.assertIn("对局结算摘要", self.read_report())
+
+            # Surrender victory logs ai_outcome == "win" on a new match even on round 1.
+            self.start()
+            await self.session._ai_task
+            self.send("vote_surrender", approve=True)
+            win_summaries = [r for r in self.read_log() if r["event"] == "match_summary"]
+            self.assertEqual(len(win_summaries), 1)
+            self.assertEqual(win_summaries[0]["winner"], "allies")
+            self.assertEqual(win_summaries[0]["ai_outcome"], "win")
+            self.assertIn("AI 获胜", self.read_report())
 
     async def test_engine_rejects_answer_and_uses_offline_plan(self):
-        self.start()
-        original = self.session.engine.submit_planning
+        with patch.object(llm_client, "choose", side_effect=answer) as mock:
+            self.start()
+            original = self.session.engine.submit_planning
 
-        def reject_bid(cid, bid, orders):
-            if cid == "SOV" and bid == 2:
-                raise ValueError("Rejected")
-            return original(cid, bid, orders)
+            def reject_bid(cid, bid, orders):
+                if cid == "SOV" and bid == 2:
+                    raise ValueError("Rejected")
+                return original(cid, bid, orders)
 
-        with patch.object(self.session.engine, "submit_planning", side_effect=reject_bid), \
-                patch.object(llm_client, "choose", side_effect=answer) as mock:
-            self.send("submit_planning")
-            await self.session._ai_task
+            with patch.object(self.session.engine, "submit_planning", side_effect=reject_bid):
+                self.send("submit_planning")
+                await self.session._ai_task
             state = self.send("get_state")["state"]
             self.assertEqual(state["deepseek_status"], "invalid_reply")
             self.assertEqual(state["planning_bids"]["SOV"], 1)
-            mock.assert_awaited_once()
+            self.assertEqual(mock.await_count, 2)
 
     async def test_reload_and_cancel_discard_late_answer(self):
         for reload in (True, False):
@@ -561,8 +849,8 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
                 except asyncio.CancelledError:
                     return answer(messages, cfg)
 
-            self.start()
             with patch.object(llm_client, "choose", side_effect=late) as mock:
+                self.start()
                 self.send("submit_planning")
                 task = self.session._ai_task
                 await asyncio.wait_for(entered.wait(), 3)
@@ -570,8 +858,9 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
                     save = self.send("export_save")["save_data"]
                     self.send("start_solo_from_save", save_data=save, deepseek=True)
                 else:
-                    self.send("cancel_planning")
-                    self.send("submit_planning")
+                    self.session.cancel_ai()
+                    self.session._ai_status = "stale"
+                    self.send("get_state")
                 await task
                 state = self.send("get_state")["state"]
                 self.assertEqual(state["planning_bids"]["SOV"], 1)
@@ -593,51 +882,53 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["confirmed_countries"], ["SOV"])
         self.connection.assert_not_called()
 
-    async def test_unconfirm_combat_and_cancel_planning_wait_for_reconfirm(self):
-        # Planning: cancelling while DeepSeek is thinking must not submit SOV offline until GER re-submits.
+    async def test_unconfirm_combat_and_cancel_planning_keep_inflight_ai(self):
+        # Planning: cancelling GER planning while DeepSeek is thinking keeps SOV's in-flight task alive.
         entered = asyncio.Event()
+        release = asyncio.Event()
 
-        async def wait_forever(messages, cfg, *, details=None):
+        async def paused(messages, cfg, *, details=None):
             entered.set()
-            await asyncio.Event().wait()
+            await release.wait()
+            return answer(messages, cfg)
 
-        self.start()
-        with patch.object(llm_client, "choose", side_effect=wait_forever) as provider:
-            self.send("submit_planning")
+        with patch.object(llm_client, "choose", side_effect=paused) as provider:
+            self.start()
             task = self.session._ai_task
             self.assertIsNotNone(task)
             await asyncio.wait_for(entered.wait(), 3)
+            self.send("submit_planning")
             state = self.send("cancel_planning")["state"]
-            self.assertEqual(state["deepseek_status"], "stale")
-            self.assertNotIn("SOV", self.session.engine.state.planning_bids)
-            state = self.send("submit_planning")["state"]
-            self.assertEqual(state["deepseek_status"], "stale")
+            self.assertEqual(state["deepseek_status"], "thinking")
+            self.assertIs(self.session._ai_task, task)
+            release.set()
+            await task
             self.assertIn("SOV", self.session.engine.state.planning_bids)
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+            state = self.send("submit_planning")["state"]
+            self.assertEqual(state["deepseek_status"], "applied")
+            self.assertIn("SOV", self.session.engine.state.planning_bids)
             provider.assert_awaited_once()
 
-        # Combat: unconfirming while DeepSeek is thinking must not lock SOV offline until GER re-confirms.
+        # Combat: unconfirming GER combat while DeepSeek is thinking keeps SOV's precomputation alive
+        # and caches the stances until GER re-confirms.
         entered.clear()
-        await self.open_battle()
-        with patch.object(llm_client, "choose", side_effect=wait_forever) as provider:
-            self.send("combat_confirm", tile_id="G7", confirmed=True)
+        release.clear()
+        with patch.object(llm_client, "choose", side_effect=paused) as provider:
+            await self.open_battle()
             task = self.session._ai_task
             self.assertIsNotNone(task)
             await asyncio.wait_for(entered.wait(), 3)
+            self.send("combat_confirm", tile_id="G7", confirmed=True)
             reply = self.send("combat_confirm", tile_id="G7", confirmed=False)
-            self.assertEqual(reply["state"]["deepseek_status"], "stale")
+            self.assertEqual(reply["state"]["deepseek_status"], "thinking")
+            self.assertIs(self.session._ai_task, task)
+            release.set()
+            await task
             sess = self.session.engine.state.combat_sessions["G7"]
             self.assertEqual(sess["stage"], "setup")
             self.assertNotIn("SOV", sess["confirmed_countries"])
             self.send("combat_confirm", tile_id="G7", confirmed=True)
             self.assertNotEqual(self.session.engine.state.combat_sessions["G7"]["stage"], "setup")
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
             provider.assert_awaited_once()
 
     async def test_report_redaction_and_ws_write_serialization(self):

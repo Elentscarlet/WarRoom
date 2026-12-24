@@ -10,5 +10,15 @@ services:
       WARROOM_HOST: "0.0.0.0"
       WARROOM_PORT: "${WARROOM_PORT:-8765}"
       WARROOM_DATA_DIR: "/app/warroom/data"
+      WARROOM_AI_DIR: "/app/runtime"
+    volumes:
+      # 宿主机持久化目录：存放 deepseek.ini、ai_keys.json 和 logs/ai/
+      # 建议宿主机执行: mkdir -p runtime && chown -R 10001:10001 runtime
+      - "${WARROOM_RUNTIME_DIR:-./runtime}:/app/runtime"
     ports:
-      - "${WARROOM_PORT:-8765}:${WARROOM_PORT:-8765}"
+      - "${WARROOM_BIND_IP:-0.0.0.0}:${WARROOM_PORT:-8765}:${WARROOM_PORT:-8765}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

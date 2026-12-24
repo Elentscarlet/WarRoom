@@ -6,6 +6,7 @@ extends CanvasLayer
 const PANEL_BACKGROUND := Color("091725e8")
 const WINDOW_MODE := preload("res://scripts/window_mode.gd")
 const SAVE_MANAGER := preload("res://scripts/save_manager.gd")
+const USER_PREFS := preload("res://scripts/user_prefs.gd")
 const PANEL_BORDER := Color("385465")
 const TITLE_COLOR := Color("e9d5a8")
 const TEXT_COLOR := Color("dce9e9")
@@ -156,6 +157,8 @@ var _edit_link_neighbors := true
 var _edit_snap_enabled := true
 var _edit_box_mode := false
 var _battle_board: Control
+var _country_picker_overlay: Control = null
+var _cached_ai_key: String = ""
 var _sfx: Node
 var _mute_button: Button
 var _last_seen_phase := ""
@@ -419,29 +422,77 @@ func _show_country_picker(picker_theme: Theme) -> void:
 	if first_btn != null:
 		first_btn.grab_focus()
 	if sc_id == "eastern_front":
-		var ai_button := Button.new()
-		ai_button.text = "德国对阵苏联 AI（离线）"
-		ai_button.custom_minimum_size.y = 42
-		ai_button.tooltip_text = "你指挥德国，苏联由本地程序自动操作。上方国旗保留手动玩法。"
-		ai_button.pressed.connect(func() -> void:
-			if _map.select_country("GER", "G1", true):
-				overlay.hide()
-				overlay.queue_free()
-		)
-		layout.add_child(ai_button)
-		var model_button := Button.new()
-		model_button.text = "德国对阵苏联 · DeepSeek（计费）"
-		model_button.custom_minimum_size.y = 42
-		model_button.tooltip_text = "在 server/deepseek.ini 中填写 api_key。未配置或调用失败时自动使用离线 AI。"
-		model_button.pressed.connect(func() -> void:
-			if _map.select_country("GER", "G1", true, true):
-				overlay.hide()
-				overlay.queue_free()
-		)
-		layout.add_child(model_button)
-		var note := _label("向 DeepSeek 发送苏联视角战况、地图及规则\n规划、生产各一次，每处交战另计一次", 13, MUTED_COLOR)
+		_country_picker_overlay = overlay
+		var ai_entries: Array = [
+			["德国对阵苏联 AI（离线）", "GER", "G1", false, "你指挥德国，苏联由本地程序自动操作。上方国旗保留手动玩法。"],
+			["德国对阵苏联 · DeepSeek（计费）", "GER", "G1", true, "你指挥德国，苏联由 DeepSeek 托管。需输入服务端分配的 AI 密钥（本机未启用可留空）。"],
+			["苏联对阵德国 AI（离线）", "SOV", "R1", false, "你指挥苏联，德国由本地程序自动操作。上方国旗保留手动玩法。"],
+			["苏联对阵德国 · DeepSeek（计费）", "SOV", "R1", true, "你指挥苏联，德国由 DeepSeek 托管。需输入服务端分配的 AI 密钥（本机未启用可留空）。"],
+		]
+		for entry in ai_entries:
+			var btn := Button.new()
+			btn.text = str(entry[0])
+			btn.custom_minimum_size.y = 40
+			btn.tooltip_text = str(entry[4])
+			var cid: String = str(entry[1])
+			var focus_tid: String = str(entry[2])
+			var use_model: bool = bool(entry[3])
+			btn.pressed.connect(func() -> void:
+				if use_model:
+					_prompt_ai_key_and_start(cid, focus_tid)
+				elif _map.select_country(cid, focus_tid, true, false):
+					_close_country_picker()
+			)
+			layout.add_child(btn)
+		var note := _label("向 DeepSeek 发送 AI 托管国视角战况、地图及规则\n规划、生产各一次，每处交战另计一次", 13, MUTED_COLOR)
 		note.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		layout.add_child(note)
+
+
+func _close_country_picker() -> void:
+	if _country_picker_overlay != null and is_instance_valid(_country_picker_overlay):
+		_country_picker_overlay.hide()
+		_country_picker_overlay.queue_free()
+	_country_picker_overlay = null
+
+
+func _prompt_ai_key_and_start(cid: String, focus_tid: String) -> void:
+	var dialog := ConfirmationDialog.new()
+	dialog.title = "输入 AI 访问密钥"
+	dialog.ok_button_text = "验证并进入"
+	dialog.cancel_button_text = "取消"
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 8)
+	var hint := Label.new()
+	hint.text = "请输入服务端分配的 AI 密钥（如 WR-XXXX-XXXX-XXXX）；若本机服务端未启用密钥验证，可直接留空进入。"
+	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	hint.custom_minimum_size.x = 380
+	box.add_child(hint)
+	var key_input := LineEdit.new()
+	key_input.placeholder_text = "WR-XXXX-XXXX-XXXX"
+	key_input.text = _cached_ai_key if not _cached_ai_key.is_empty() else USER_PREFS.get_ai_key()
+	box.add_child(key_input)
+	var remember_check := CheckBox.new()
+	remember_check.text = "记住密钥（下次自动填充）"
+	remember_check.button_pressed = USER_PREFS.is_remember_ai_key()
+	box.add_child(remember_check)
+	dialog.add_child(box)
+	add_child(dialog)
+	var submit := func() -> void:
+		_cached_ai_key = key_input.text.strip_edges()
+		USER_PREFS.set_ai_key(_cached_ai_key, remember_check.button_pressed)
+		_map.select_country(cid, focus_tid, true, true, _cached_ai_key)
+	dialog.confirmed.connect(submit)
+	key_input.text_submitted.connect(func(_t: String) -> void:
+		dialog.hide()
+		submit.call()
+	)
+	dialog.visibility_changed.connect(func() -> void:
+		if not dialog.visible:
+			dialog.queue_free()
+	)
+	dialog.popup_centered()
+	key_input.grab_focus()
 
 
 func _add_country_button(
@@ -689,8 +740,10 @@ func _update_ai_usage(state: Dictionary, status: String) -> void:
 	var unknown := int(usage.get("unknown", 0))
 	var synced := bool(usage.get("balance_synced", false))
 	var balance := "尚未查询" if usage.get("balance_yuan") == null else "¥%.5f" % float(usage.get("balance_yuan", 0))
-	_ai_usage_button.text = "苏联 AI · %s  |  本局 %s%s / %s" % [mode, cost, "" if synced else "（待同步）", budget]
-	var detail := "苏联 · DeepSeek · %s" % mode
+	var ai_cid: String = str(state.get("ai_country_id", "GER" if str(state.get("selected_country_id", "GER")) == "SOV" else "SOV"))
+	var ai_name: String = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(ai_cid, ai_cid))
+	_ai_usage_button.text = "%s AI · %s  |  本局 %s%s / %s" % [ai_name, mode, cost, "" if synced else "（待同步）", budget]
+	var detail := "%s · DeepSeek · %s" % [ai_name, mode]
 	if reasons.has(status):
 		detail += "（%s）" % reasons[status]
 	detail += "\n\nDeepSeek 账户余额 %s%s" % [balance, "" if synced else "（待同步）"]
@@ -707,12 +760,15 @@ func _update_ai_usage(state: Dictionary, status: String) -> void:
 
 
 func _on_match_state_updated(state: Dictionary) -> void:
+	_close_country_picker()
 	var ai_status := str(state.get("deepseek_status", ""))
+	var ai_cid: String = str(state.get("ai_country_id", "GER" if str(state.get("selected_country_id", "GER")) == "SOV" else "SOV"))
+	var ai_name: String = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(ai_cid, ai_cid))
 	_update_ai_usage(state, ai_status)
 	if ai_status != _last_ai_status:
 		_last_ai_status = ai_status
 		if ai_status == "applied":
-			_show_save_toast("苏联已采用 DeepSeek 方案", false)
+			_show_save_toast("%s已采用 DeepSeek 方案" % ai_name, false)
 	var new_phase := str(state.get("phase", ""))
 	var new_round := int(state.get("round_number", 1))
 	var drafts: Dictionary = state.get("local_drafts", {})
@@ -767,6 +823,7 @@ func _on_match_state_updated(state: Dictionary) -> void:
 	_refresh_save_menu_state()
 	if _battle_board != null and _map != null:
 		_battle_board.awaiting_ai_stances = ai_status == "thinking" and new_phase == "COMBAT"
+		_battle_board.ai_country_name = ai_name
 		if _battle_board.has_method("set_pending_deployments"):
 			_battle_board.set_pending_deployments(_map.pending_deployments)
 		if _battle_board.has_method("sync_server_sessions"):
@@ -782,7 +839,7 @@ func _on_match_state_updated(state: Dictionary) -> void:
 			var win_zh := "轴心国胜利" if _map.game_winner == "axis" else ("同盟国胜利" if _map.game_winner == "allies" else "平局")
 			_turn_order_title.text = "对局结束 · %s" % win_zh
 		elif ai_status == "thinking":
-			_turn_order_title.text = "第 %d 轮 · 苏联正在通过 DeepSeek 决策…" % round_number
+			_turn_order_title.text = "第 %d 轮 · %s正在通过 DeepSeek 决策…" % [round_number, ai_name]
 		elif _map != null and not _map.pending_turn_order_country.is_empty():
 			var country_id: String = _map.pending_turn_order_country
 			var country_name := str(UNIT_SYMBOLS.COUNTRY_NAMES.get(country_id, country_id))
@@ -934,7 +991,7 @@ func _sync_neutral_picker() -> void:
 	var pending: Dictionary = _map.neutral_choice
 	var actor := str(pending["actor"])
 	var tile_id := str(pending["tile_id"])
-	var can_choose := (_map.is_solo_mode and not _map.solo_ai) or _map.owned_country_ids.has(actor)
+	var can_choose: bool = bool(_map.is_solo_mode and not _map.solo_ai) or bool(_map.owned_country_ids.has(actor))
 	var decision := [tile_id, actor, pending["options"], can_choose]
 	var existing := get_node_or_null("NeutralPicker")
 	if existing != null and existing.get_meta("decision") == decision:
@@ -1695,7 +1752,7 @@ func _refresh_orders_list() -> void:
 
 
 func _on_match_error(message: String) -> void:
-	if not _pending_save_context.is_empty() or _map.is_loading_solo_save:
+	if not _pending_save_context.is_empty() or _map.is_loading_solo_save or (_country_picker_overlay != null and is_instance_valid(_country_picker_overlay)):
 		_pending_save_context.clear()
 		_show_save_toast(message, true)
 	if _turn_order_title != null:
@@ -4285,7 +4342,7 @@ func _render_production_panel() -> void:
 	var defs := [
 		["inf", "步兵", 0, 0, 2],
 		["art", "炮兵", 0, 2, 1],
-		["arm", "坦克", 1, 1, 1],
+		["arm", "坦克", 1, 2, 1],
 		["ftr", "战斗机", 2, 1, 1],
 		["bmr", "轰炸机", 2, 2, 1],
 		["SS", "潜艇", 1, 2, 1],

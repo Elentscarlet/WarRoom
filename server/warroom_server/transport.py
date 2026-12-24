@@ -10,10 +10,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import __version__
-from .ai import llm_client
-from .ai.billing import Meter
+from .ai import access_keys, llm_client
+from .ai.billing import DAILY_BUDGET, Meter
 from .ai.decision import Decision
-from .ai.io_log import DecisionLog
+from .ai.io_log import DecisionLog, write_match_summary
 from .ai.manager import advance as advance_ai
 from .game.engine import GameEngine
 from .game.movement import AXIS_COUNTRIES, ALLIED_COUNTRIES, PinChoiceRequired
@@ -60,6 +60,17 @@ class SurrenderVote:
     initiator: str
     approvals: set[str] = field(default_factory=set)
     vote_id: str = field(default_factory=lambda: secrets.token_hex(8))
+
+
+_AI_SEMAPHORE: tuple[asyncio.AbstractEventLoop, int, asyncio.Semaphore] | None = None
+
+
+def _ai_semaphore(limit: int) -> asyncio.Semaphore:
+    global _AI_SEMAPHORE
+    loop = asyncio.get_running_loop()
+    if _AI_SEMAPHORE is None or _AI_SEMAPHORE[0] is not loop or _AI_SEMAPHORE[1] != limit:
+        _AI_SEMAPHORE = (loop, limit, asyncio.Semaphore(limit))
+    return _AI_SEMAPHORE[2]
 
 
 @dataclass
@@ -228,7 +239,10 @@ class ClientSession:
         self.player_id = player_id
         self.engine: GameEngine | None = None
         self._solo_ai = False
+        self._human_cid = "GER"
+        self._ai_cid = "SOV"
         self.allow_deepseek = False
+        self._authorized_ai_key = ""
         self._deepseek = False
         self.meter = Meter()
         self._ai_task: asyncio.Task | None = None
@@ -236,6 +250,9 @@ class ClientSession:
         self._ai_tile_id: str | None = None
         self._attempted = None
         self._battle_attempts: set[tuple[int, str]] = set()
+        self._prepared_stances: dict[tuple[int, str], tuple[Decision, dict]] = {}
+        self._ai_memory: dict = {}
+        self._summary_logged_match_id = ""
         self._ai_status = ""
         self._pending_offline_logs: list[tuple[DecisionLog, dict]] | None = None
         self.room: Room | None = None
@@ -246,6 +263,33 @@ class ClientSession:
     def solo_ai(self) -> bool:
         return self.room is None and self._solo_ai
 
+    def finalize_match(self, *, reason: str = "") -> bool:
+        if not self.solo_ai or self.engine is None:
+            return False
+        state = self.engine.state
+        if state.match_id == self._summary_logged_match_id:
+            return False
+        if not state.game_winner:
+            if reason != "player_left" or state.round_state.round_number < 3:
+                return False
+        if not (self.allow_deepseek and llm_client.offline_logging_enabled()):
+            return False
+        self._update_ai_memory(state)
+        end_reason = state.game_over_reason or ("victory" if state.game_winner else reason)
+        written = write_match_summary(
+            state,
+            human_country=self._human_cid,
+            ai_country=self._ai_cid,
+            ai_mode="deepseek" if self._deepseek else "offline",
+            end_reason=end_reason,
+            ai_memory=self._ai_memory,
+            usage=self.meter.summary() if (self._deepseek or self.meter.rows) else None,
+            game_version=__version__,
+        )
+        if written:
+            self._summary_logged_match_id = state.match_id
+        return written
+
     def cancel_ai(self):
         if self._ai_task is not None:
             self._ai_task.cancel()
@@ -253,26 +297,134 @@ class ClientSession:
         self._ai_task = None
         self._ai_state = None
         self._ai_tile_id = None
+        self._prepared_stances.clear()
 
-    @staticmethod
-    def _ai_still_valid(state: MatchState, ai_state: MatchState | None, tid: str | None) -> bool:
-        if ai_state is None:
+    def _ai_still_valid(self, state: MatchState, ai_state: MatchState | None, tid: str | None) -> bool:
+        if ai_state is None or state.game_winner:
+            return False
+        if state.match_id != ai_state.match_id or state.round_state != ai_state.round_state:
             return False
         if tid is None:
-            return state is ai_state
-        return (
-            state.match_id == ai_state.match_id
-            and state.round_state == ai_state.round_state
-            and state.combat_sessions.get(tid) == ai_state.combat_sessions.get(tid)
-        )
+            if state.round_state.phase == Phase.PLANNING:
+                return self._ai_cid not in state.planning_bids and not state.turn_order_picker_queue
+            if state.round_state.phase == Phase.PRODUCTION:
+                return not state.production_assigning and self._ai_cid not in state.phase_confirmations
+            return False
+        session = state.combat_sessions.get(tid)
+        if session is not None:
+            return session["stage"] == "setup" and self._ai_cid not in session["confirmed_countries"]
+        tile = state.tiles.get(tid)
+        return tile is not None and tile.in_conflict and not tile.conflict_flipped
 
-    def _set_ai(self, enabled=False, deepseek=False, attempted=False, meter=None):
+    @staticmethod
+    def _sanitize_ai_memory(raw) -> dict:
+        if not isinstance(raw, dict):
+            return {}
+        out: dict = {}
+        raw_bids = raw.get("bids")
+        if isinstance(raw_bids, list):
+            bids = []
+            for item in raw_bids[-6:]:
+                if (isinstance(item, dict) and type(item.get("r")) is int
+                        and all(isinstance(k, str) and type(v) is int for k, v in item.items())):
+                    bids.append(dict(item))
+            if bids:
+                out["bids"] = bids
+        raw_builds = raw.get("enemy_builds")
+        if isinstance(raw_builds, list):
+            builds = []
+            for item in raw_builds[-4:]:
+                units = item.get("units") if isinstance(item, dict) else None
+                if (isinstance(item, dict) and type(item.get("r")) is int and isinstance(units, dict)
+                        and all(isinstance(k, str) and type(v) is int and v > 0 for k, v in units.items())):
+                    builds.append({"r": item["r"], "units": dict(units)})
+            if builds:
+                out["enemy_builds"] = builds
+        for key in ("last_note", "last_reserve_reason"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                out[key] = val.strip()[:100]
+        return out
+
+    def _update_ai_memory(self, state: MatchState) -> None:
+        if not self.solo_ai:
+            return
+        rd = state.round_state.round_number
+        phase = state.round_state.phase
+        if state.planning_bids and (phase != Phase.PLANNING or state.turn_order_picker_queue):
+            bids = self._ai_memory.setdefault("bids", [])
+            entry = {"r": rd, **{k: int(v) for k, v in sorted(state.planning_bids.items())}}
+            if not bids or bids[-1].get("r") != rd:
+                bids.append(entry)
+                if len(bids) > 6:
+                    del bids[:-6]
+        if state.production_assigning:
+            builds = self._ai_memory.setdefault("enemy_builds", [])
+            counts: dict[str, int] = {}
+            for troop, cnt in state.production_pool.get(self._human_cid, {}).items():
+                if cnt:
+                    counts[troop] = counts.get(troop, 0) + int(cnt)
+            for troops in state.pending_deployments.get(self._human_cid, {}).values():
+                for troop, cnt in troops.items():
+                    if cnt:
+                        counts[troop] = counts.get(troop, 0) + int(cnt)
+            entry = {"r": rd, "units": counts}
+            if not builds or builds[-1].get("r") != rd:
+                builds.append(entry)
+                if len(builds) > 4:
+                    del builds[:-4]
+
+    def _record_ai_decision_memory(self, state: MatchState, selected: dict | None) -> None:
+        if not isinstance(selected, dict):
+            return
+        rd = state.round_state.round_number
+        if "orders" in selected:
+            note = selected.get("plan_note")
+            if isinstance(note, str) and note.strip():
+                self._ai_memory["last_note"] = f"R{rd}: {note.strip()[:80]}"
+        elif "reserve_reason" in selected:
+            reason = selected.get("reserve_reason")
+            if isinstance(reason, str) and reason.strip():
+                self._ai_memory["last_reserve_reason"] = f"R{rd}: {reason.strip()[:80]}"
+            else:
+                self._ai_memory.pop("last_reserve_reason", None)
+
+    def _authorize_deepseek(self, payload: dict, *, consume: bool) -> None:
+        if not access_keys.has_configured_keys():
+            return
+        raw_key = payload.get("ai_key")
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raw_key = self._authorized_ai_key
+        ok, info = access_keys.verify_key(raw_key, consume=consume)
+        if not ok:
+            raise PermissionError(info)
+        self._authorized_ai_key = str(raw_key).strip().upper()
+        self.allow_deepseek = True
+
+    def _handle_verify_ai_key(self, payload: dict) -> dict:
+        required = access_keys.has_configured_keys()
+        if not required:
+            return {"type": "ai_key_verified", "ok": True, "required": False, "message": ""}
+        ok, info = access_keys.verify_key(payload.get("ai_key"), consume=False)
+        return {
+            "type": "ai_key_verified",
+            "ok": ok,
+            "required": True,
+            "message": "" if ok else info,
+        }
+
+    def _set_ai(self, enabled=False, deepseek=False, attempted=False, meter=None,
+                human_cid="GER", ai_cid="SOV", memory=None):
         self.cancel_ai()
         self.meter = meter or Meter()
         self._solo_ai = enabled
+        self._human_cid = human_cid
+        self._ai_cid = ai_cid
         self._deepseek = enabled and deepseek
         self._ai_status = ""
         self._battle_attempts = set()
+        self._prepared_stances = {}
+        self._ai_memory = self._sanitize_ai_memory(memory) if enabled else {}
         self._attempted = self.engine.state.round_state if attempted else None
         if self._deepseek:
             if not self.allow_deepseek:
@@ -285,6 +437,7 @@ class ClientSession:
                     self._ai_status = str(exc)
 
     def _log_offline(self, state, cid, decision, answer, selected):
+        self._record_ai_decision_memory(state, selected)
         if self.allow_deepseek and llm_client.offline_logging_enabled():
             log = DecisionLog(state, cid, "offline")
             fields = dict(
@@ -296,40 +449,21 @@ class ClientSession:
             else:
                 log.write("decision", **fields)
 
-    def _defer_ai(self, engine, cid, tid=None):
-        if not self._deepseek or self._ai_status in ("missing_key", "bad_config", "local_only"):
-            return False
+    def _start_ai(self, engine, cid, tid=None):
         state = engine.state
-        if self._ai_task is not None:
-            if self._ai_still_valid(state, self._ai_state, self._ai_tile_id):
-                return True
-            self.cancel_ai()
-            self._ai_status = "stale"
-        if tid is not None:
-            key = (state.round_state.round_number, tid)
-            already_attempted = key in self._battle_attempts
-            confirmed = state.combat_sessions[tid]["confirmed_countries"]
-        else:
-            already_attempted = self._attempted == state.round_state
-            confirmed = state.planning_bids if state.round_state.phase == Phase.PLANNING else state.phase_confirmations
-        if "GER" not in confirmed:
-            if not already_attempted:
-                self._ai_status = "ready"
-            return True
-        if already_attempted:
-            return False
         if tid is None:
             self._attempted = state.round_state
         else:
-            self._battle_attempts.add(key)
+            self._battle_attempts.add((state.round_state.round_number, tid))
         try:
-            cfg = llm_client.load_settings()
-            decision = Decision(state, cid, tid)
+            self._update_ai_memory(state)
+            cfg = llm_client.load_settings().for_phase(state.round_state.phase.name)
+            decision = Decision(state, cid, tid, memory=self._ai_memory if tid is None else None)
             messages = decision.messages()
         except llm_client.ModelError as exc:
             self._ai_status = str(exc)
             return False
-        except OSError:
+        except (OSError, ValueError):
             self._ai_status = "unavailable"
             return False
         if not self.meter.within_budget(cfg, state, cid):
@@ -341,66 +475,163 @@ class ClientSession:
         self._ai_task = asyncio.create_task(self._request_ai(engine, state, cid, decision, messages, cfg, tid))
         return True
 
+    def _precompute_combat(self, engine, cid):
+        if not self._deepseek or self._ai_status in ("missing_key", "bad_config", "local_only"):
+            return
+        if self._ai_task is not None:
+            return
+        state = engine.state
+        if state.round_state.phase != Phase.COMBAT or state.game_winner:
+            return
+        round_num = state.round_state.round_number
+        open_candidates = []
+        unopened_candidates = []
+        for tid, tile in sorted(state.tiles.items()):
+            if not tile.in_conflict or tile.conflict_flipped:
+                continue
+            key = (round_num, tid)
+            if key in self._battle_attempts or key in self._prepared_stances:
+                continue
+            session = state.combat_sessions.get(tid)
+            if session is not None:
+                if (session["stage"] == "setup"
+                        and cid in session["participants"]
+                        and cid not in session["confirmed_countries"]
+                        and len(session["participants"]) > 1):
+                    open_candidates.append(tid)
+            else:
+                from .game.combat_session import open_combat_session
+                preview = open_combat_session(tid, tile, state.units)
+                if cid in preview["participants"] and len(preview["participants"]) > 1:
+                    unopened_candidates.append(tid)
+        for tid in open_candidates + unopened_candidates:
+            if self._start_ai(engine, cid, tid):
+                return
+            if self._ai_status in ("missing_key", "bad_config", "local_only", "budget"):
+                return
+
+    def _defer_ai(self, engine, cid, tid=None):
+        if not self._deepseek or self._ai_status in ("missing_key", "bad_config", "local_only"):
+            return False
+        state = engine.state
+        if tid is not None:
+            key = (state.round_state.round_number, tid)
+            confirmed = state.combat_sessions[tid]["confirmed_countries"]
+            if self._human_cid not in confirmed:
+                return True
+            if key in self._prepared_stances:
+                decision, answer = self._prepared_stances.pop(key)
+                try:
+                    decision.submit(engine, answer)
+                    return True
+                except ValueError:
+                    return False
+        if self._ai_task is not None:
+            if self._ai_still_valid(state, self._ai_state, self._ai_tile_id):
+                return True
+            self.cancel_ai()
+            self._ai_status = "stale"
+        if tid is not None:
+            if (state.round_state.round_number, tid) in self._battle_attempts:
+                return False
+            return self._start_ai(engine, cid, tid)
+        if self._attempted == state.round_state:
+            return False
+        return self._start_ai(engine, cid, None)
+
     async def _request_ai(self, engine, state, cid, decision, messages, cfg, tid=None):
-        status = "applied"
-        trace = None
-        details = {}
-        answer = selected = usage = None
         meter = self.meter
         meter.synced = False
-        try:
-            amount, available = await llm_client.balance(cfg)
-            if self._ai_task is not asyncio.current_task() or self.engine is not engine:
-                return
-            meter.update_balance(amount)
-            if not available:
-                raise llm_client.ModelError("balance")
-            if not meter.within_budget(cfg, state, cid):
-                raise llm_client.ModelError("budget")
-            if not self._ai_still_valid(engine.state, state, tid):
-                raise llm_client.ModelError("stale")
-            meter.begin(cfg, state, cid)
+        current_messages = messages
+        status = "applied"
+        usage = None
+        for attempt in range(cfg.invalid_reply_retries + 1):
+            status = "applied"
+            trace = None
+            details = {}
+            answer = selected = usage = None
+            err_msg = ""
             try:
-                if cfg.log_ai_io:
-                    trace = DecisionLog(state, cid, "deepseek")
-                    await trace.write_async(
-                        "input", model=cfg.model, messages=messages, thinking=cfg.thinking,
-                        max_tokens=cfg.output_limit, reasoning_effort=cfg.reasoning_effort,
-                    )
-                answer, usage = await llm_client.choose(messages, cfg, details=details)
-                if details.get("finish_reason") == "length":
-                    raise llm_client.ModelError("output_limit")
+                if attempt == 0:
+                    amount, available = await llm_client.balance(cfg)
+                    if self._ai_task is not asyncio.current_task() or self.engine is not engine:
+                        return
+                    meter.update_balance(amount)
+                    if not available:
+                        raise llm_client.ModelError("balance")
+                if not meter.within_budget(cfg, state, cid):
+                    raise llm_client.ModelError("budget")
+                if not self._ai_still_valid(engine.state, state, tid):
+                    raise llm_client.ModelError("stale")
+                meter.begin(cfg, state, cid)
+                try:
+                    if cfg.log_ai_io:
+                        trace = DecisionLog(state, cid, "deepseek")
+                        await trace.write_async(
+                            "input", model=cfg.model, messages=current_messages, thinking=cfg.thinking,
+                            max_tokens=cfg.output_limit, reasoning_effort=cfg.reasoning_effort,
+                        )
+                    async with _ai_semaphore(cfg.max_concurrent_ai):
+                        answer, usage = await llm_client.choose(current_messages, cfg, details=details)
+                    if details.get("finish_reason") == "length":
+                        raise llm_client.ModelError("output_limit")
+                finally:
+                    if self._ai_task is asyncio.current_task():
+                        try:
+                            amount, _ = await llm_client.balance(cfg)
+                            meter.update_balance(amount)
+                        except llm_client.ModelError:
+                            # A paid decision remains usable. Reconcile before the next call.
+                            meter.synced = False
+                if self._ai_task is not asyncio.current_task() or self.engine is not engine:
+                    return
+                if self._ai_still_valid(engine.state, state, tid):
+                    if answer is None:
+                        raise ValueError("Response is not valid JSON")
+                    if tid is not None:
+                        session = engine.state.combat_sessions.get(tid)
+                        if session is not None and self._human_cid in session["confirmed_countries"]:
+                            selected = decision.submit(engine, answer)
+                        else:
+                            selected = decision.validate(answer)
+                            self._prepared_stances[(state.round_state.round_number, tid)] = (decision, answer)
+                    else:
+                        selected = decision.submit(engine, answer)
+                        self._record_ai_decision_memory(state, selected)
+                else:
+                    status = "stale"
+            except llm_client.ModelError as exc:
+                status = str(exc)
+            except (ValueError, PermissionError) as exc:
+                status = "invalid_reply"
+                err_msg = str(exc)
+            except Exception:
+                # No exception text, raw responses or authorization headers go to the UI.
+                status = "unavailable"
             finally:
-                if self._ai_task is asyncio.current_task():
-                    try:
-                        amount, _ = await llm_client.balance(cfg)
-                        meter.update_balance(amount)
-                    except llm_client.ModelError:
-                        # A paid decision remains usable. Reconcile before the next call.
-                        meter.synced = False
+                if trace:
+                    current = self._ai_task is asyncio.current_task() and self.engine is engine
+                    await trace.result_async(status if current else "stale", details, answer, usage, selected, cfg.key)
             if self._ai_task is not asyncio.current_task() or self.engine is not engine:
                 return
-            # MatchState is immutable. Identity also guards against loading a
-            # different save at the same round, phase and numeric version.
-            if self._ai_still_valid(engine.state, state, tid):
-                selected = decision.submit(engine, answer)
-            else:
-                status = "stale"
-        except llm_client.ModelError as exc:
-            status = str(exc)
-        except (ValueError, PermissionError):
-            status = "invalid_reply"
-        except Exception:
-            # No exception text, raw responses or authorization headers go to the UI.
-            status = "unavailable"
-        finally:
-            if trace:
-                current = self._ai_task is asyncio.current_task() and self.engine is engine
-                await trace.result_async(status if current else "stale", details, answer, usage, selected, cfg.key)
-        if self._ai_task is not asyncio.current_task() or self.engine is not engine:
-            return
+            self.meter.finish(status, usage)
+            if (status == "invalid_reply"
+                    and attempt < cfg.invalid_reply_retries
+                    and self._ai_still_valid(engine.state, state, tid)
+                    and meter.spent < cfg.budget
+                    and DAILY_BUDGET.within(cfg.daily_budget)):
+                raw_prev = details.get("content")
+                if raw_prev is None and answer is not None:
+                    raw_prev = json.dumps(answer, ensure_ascii=False)
+                feedback = err_msg or "格式或规则校验失败"
+                current_messages = [
+                    *messages,
+                    {"role": "assistant", "content": raw_prev or "{}"},
+                    {"role": "user", "content": f"上次回复未通过校验：{feedback}。请修正该问题并只返回合法 JSON。"},
+                ]
+                continue
+            break
         self._ai_status = status
-        self.meter.finish(status, usage)
         self._ai_task = None
         self._ai_state = None
         self._ai_tile_id = None
@@ -512,7 +743,7 @@ class ClientSession:
         if self.solo_ai and self._deepseek:
             return self._snapshot_reply()
         if self.solo_ai:
-            advance_ai(eng, "SOV", on_offline=self._log_offline)
+            advance_ai(eng, self._ai_cid, on_offline=self._log_offline)
             if tile_id not in eng.state.combat_sessions:
                 return self._snapshot_reply()
         sess = eng.state.combat_sessions.get(tile_id)
@@ -526,6 +757,8 @@ class ClientSession:
     def _production_assignment_reply(self) -> dict:
         eng = self._require_engine()
         st = eng.state
+        if self.solo_ai:
+            self._update_ai_memory(st)
         return {
             "type": "production_assignment_update",
             "version": st.version,
@@ -544,11 +777,17 @@ class ClientSession:
     def _snapshot_reply(self) -> dict:
         eng = self._require_engine()
         if self.solo_ai:
+            self._update_ai_memory(eng.state)
             if eng.state.game_winner:
                 self.cancel_ai()
-            advance_ai(eng, "SOV", defer=self._defer_ai, on_offline=self._log_offline)
+                self.finalize_match()
+            advance_ai(eng, self._ai_cid, defer=self._defer_ai, on_offline=self._log_offline)
+            self._update_ai_memory(eng.state)
+            if eng.state.game_winner:
+                self.finalize_match()
+            self._precompute_combat(eng, self._ai_cid)
             state = eng.state.to_snapshot(viewer_player_id=self.player_id)
-            state.update(solo_ai=True, selected_country_id="GER")
+            state.update(solo_ai=True, selected_country_id=self._human_cid, ai_country_id=self._ai_cid)
             if self._deepseek:
                 state["deepseek_status"] = self._ai_status
                 state["deepseek_usage"] = self.meter.summary()
@@ -576,6 +815,8 @@ class ClientSession:
             raise PermissionError("AI 对局不允许手动修改结算。")
         if msg_type == "ping":
             return {"type": "pong"}
+        if msg_type == "verify_ai_key":
+            return self._handle_verify_ai_key(payload)
         if msg_type == "create_room":
             return self._handle_create_room(payload)
         if msg_type == "create_room_from_save":
@@ -751,6 +992,7 @@ class ClientSession:
             saved_state=saved_state,
             save_meta=save_meta,
         )
+        self.finalize_match(reason="player_left")
         self._set_ai()
         self.room = room
         self.engine = None
@@ -800,6 +1042,7 @@ class ClientSession:
         room.offline.discard(self.player_id)
         if room.host_player_id in room.offline and not room.clients:
             room.host_player_id = self.player_id
+        self.finalize_match(reason="player_left")
         self._set_ai()
         self.room = room
         self.engine = None
@@ -898,8 +1141,9 @@ class ClientSession:
     def _handle_start_solo(self, payload: dict) -> dict:
         scenario_id = payload.get("scenario_id", "eastern_front")
         ai = payload.get("solo_ai") is True
-        if ai and (scenario_id != "eastern_front" or payload.get("country_id") != "GER"):
-            raise ValueError("AI 对局目前仅支持东线战场德国。")
+        use_deepseek = ai and payload.get("deepseek") is True
+        if ai and (scenario_id != "eastern_front" or payload.get("country_id") not in ("GER", "SOV")):
+            raise ValueError("AI 对局目前仅支持东线战场德国或苏联。")
         if scenario_id not in _SCENARIO_FILES:
             raise ValueError(f"Unknown scenario {scenario_id!r}.")
         scenario_path = _scenario_path(scenario_id)
@@ -909,6 +1153,8 @@ class ClientSession:
         scenario_countries = scenario_data["countries"]
         if not isinstance(country_id, str) or country_id not in scenario_countries:
             raise ValueError(f"Unknown country {country_id!r} for scenario {scenario_id!r}.")
+        if use_deepseek:
+            self._authorize_deepseek(payload, consume=True)
 
         players = {
             cid: self.player_id if cid == country_id else f"ai_{cid}"
@@ -918,9 +1164,11 @@ class ClientSession:
         engine = GameEngine.from_scenario(players, officers, scenario_path=scenario_path)
         if payload.get("auto_settle_economy", True):
             engine.settle_economy(self.player_id, expected_round=1)
+        self.finalize_match(reason="player_left")
         self._leave_current_room()
         self.engine = engine
-        self._set_ai(ai, payload.get("deepseek") is True)
+        ai_cid = "SOV" if country_id == "GER" else "GER"
+        self._set_ai(ai, payload.get("deepseek") is True, human_cid=country_id, ai_cid=ai_cid)
         return self._snapshot_reply()
 
     def _handle_start_solo_from_save(self, payload: dict) -> dict:
@@ -932,7 +1180,8 @@ class ClientSession:
         if ai:
             if restored.scenario_id != "eastern_front" or set(country_ids) != {"GER", "SOV"}:
                 raise ValueError("Invalid AI scenario.")
-            primary_cid = "GER"
+            if primary_cid not in ("GER", "SOV"):
+                primary_cid = "GER"
         if primary_cid not in country_ids:
             primary_cid = next(
                 (cid for cid, c in restored.countries.items()
@@ -948,9 +1197,16 @@ class ClientSession:
             meter = Meter(save_data.get("deepseek_usage")) if ai else None
         except (KeyError, TypeError, ValueError, OverflowError):
             raise ValueError("存档中的 AI 用量记录无效。") from None
+        if ai and payload.get("deepseek") is True:
+            self._authorize_deepseek(payload, consume=False)
+        self.finalize_match(reason="player_left")
         self._leave_current_room()
         self.engine = GameEngine(remapped)
-        self._set_ai(ai, payload.get("deepseek") is True, save_data.get("deepseek_attempted") is True, meter)
+        ai_cid = "SOV" if primary_cid == "GER" else "GER"
+        self._set_ai(
+            ai, payload.get("deepseek") is True, save_data.get("deepseek_attempted") is True,
+            meter, human_cid=primary_cid, ai_cid=ai_cid, memory=save_data.get("ai_memory"),
+        )
         attempted = save_data.get("deepseek_combat_attempted", [])
         if self._deepseek and isinstance(attempted, list):
             self._battle_attempts = {(remapped.round_state.round_number, t) for t in attempted
@@ -969,7 +1225,12 @@ class ClientSession:
         mode = "multiplayer" if self.room is not None else "solo"
         save_data = serialize_match_state(eng.state, mode=mode, name=save_name)
         if self.solo_ai:
-            save_data.update(solo_ai=True, selected_country_id="GER")
+            self._update_ai_memory(eng.state)
+            save_data.update(solo_ai=True, selected_country_id=self._human_cid, ai_country_id=self._ai_cid)
+            if self._ai_memory:
+                save_data["ai_memory"] = {
+                    k: (list(v) if isinstance(v, list) else v) for k, v in self._ai_memory.items()
+                }
             if self._deepseek:
                 save_data.update(deepseek=True, deepseek_attempted=self._attempted == eng.state.round_state)
                 save_data["deepseek_combat_attempted"] = [
@@ -981,11 +1242,11 @@ class ClientSession:
             # Regenerate unrevealed offline decisions on load.
             raw = save_data["state"]
             if eng.state.round_state.phase.name == "PLANNING" and not eng.state.turn_order_picker_queue:
-                raw["planning_bids"].pop("SOV", None)
-                raw["planning_orders"].pop("SOV", None)
+                raw["planning_bids"].pop(self._ai_cid, None)
+                raw["planning_orders"].pop(self._ai_cid, None)
             if eng.state.round_state.phase.name == "PRODUCTION" and not eng.state.production_assigning:
-                raw["production_orders"].pop("SOV", None)
-                raw["phase_confirmations"] = [c for c in raw["phase_confirmations"] if c != "SOV"]
+                raw["production_orders"].pop(self._ai_cid, None)
+                raw["phase_confirmations"] = [c for c in raw["phase_confirmations"] if c != self._ai_cid]
         return {"type": "save_exported", "save_data": save_data}
 
     def _handle_settle_economy(self, payload: dict) -> dict:
@@ -1768,6 +2029,7 @@ async def _handle_client(
     except (asyncio.IncompleteReadError, ConnectionError):
         pass
     finally:
+        session.finalize_match(reason="player_left")
         session.cancel_ai()
         if keepalive_task is not None:
             keepalive_task.cancel()

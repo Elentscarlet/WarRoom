@@ -4,6 +4,7 @@ import asyncio
 import configparser
 import http.client
 import json
+import os
 from decimal import DecimalException
 from pathlib import Path
 import sys
@@ -11,8 +12,15 @@ import sys
 from .billing import Settings, YUAN, _amount
 
 
-CONFIG_PATH = (Path(sys.executable).parent if getattr(sys, "frozen", False)
-               else Path(__file__).resolve().parents[2]) / "deepseek.ini"
+def _default_config_path() -> Path:
+    env_dir = os.environ.get("WARROOM_AI_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir) / "deepseek.ini"
+    return (Path(sys.executable).parent if getattr(sys, "frozen", False)
+            else Path(__file__).resolve().parents[2]) / "deepseek.ini"
+
+
+CONFIG_PATH = _default_config_path()
 
 
 class ModelError(Exception):
