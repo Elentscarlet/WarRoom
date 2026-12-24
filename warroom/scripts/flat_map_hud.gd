@@ -142,6 +142,13 @@ var _battle_report_list: VBoxContainer
 var _battle_report_tab_current: Button
 var _battle_report_tab_history: Button
 var _battle_report_tab := "current"
+var _round_orders_btn: Button
+var _round_orders_panel: PanelContainer
+var _round_orders_title: Label
+var _round_orders_list: VBoxContainer
+var _round_orders_tab_all: Button
+var _round_orders_tab_mine: Button
+var _round_orders_filter := "all"
 var _all_resources_panel: PanelContainer
 var _all_resources_title: Label
 var _all_resources_list: VBoxContainer
@@ -362,6 +369,7 @@ func _ready() -> void:
 	)
 	add_child(_battle_board)
 	_build_battle_report_panel(screen.theme)
+	_build_round_orders_panel(screen.theme)
 	_build_game_over_banner(screen.theme)
 	if _map != null:
 		_battle_board.multiplayer_mode = true
@@ -624,6 +632,7 @@ func _on_country_selected(country_id: String) -> void:
 	if _bid_input != null:
 		_bid_input.text = str(_bid_by_country.get(country_id, "0"))
 	_refresh_orders_list()
+	_refresh_round_orders()
 	if _battle_board != null and _battle_board.has_method("set_my_country"):
 		_battle_board.set_my_country(country_id)
 	if _switch_country_bar != null and _map != null:
@@ -818,6 +827,7 @@ func _on_match_state_updated(state: Dictionary) -> void:
 		_refresh_status_bar(_map.selected_country_id)
 	_refresh_all_country_resources()
 	_refresh_battle_reports()
+	_refresh_round_orders()
 	if _edit_button != null and _map != null:
 		_edit_button.visible = not _map.is_multiplayer_match
 	_refresh_save_menu_state()
@@ -1080,6 +1090,7 @@ func _on_planning_orders_changed(_orders: Array) -> void:
 	if _sfx != null:
 		_sfx.play("plan_draw")
 	_refresh_orders_list()
+	_refresh_round_orders()
 
 
 func _on_unit_selected_sfx(unit: Dictionary) -> void:
@@ -2550,6 +2561,32 @@ func _add_top_strip(parent: VBoxContainer) -> void:
 	_status_stress_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	order.add_child(_status_stress_label)
 
+	var quick_btns := HBoxContainer.new()
+	quick_btns.alignment = BoxContainer.ALIGNMENT_CENTER
+	quick_btns.add_theme_constant_override("separation", 6)
+	order.add_child(quick_btns)
+
+	_round_orders_btn = Button.new()
+	_round_orders_btn.text = "指令 (0)"
+	_round_orders_btn.tooltip_text = "回看本轮各国战略指令、石油竞价与执行状态"
+	_round_orders_btn.custom_minimum_size = Vector2(78.0, 24.0)
+	_round_orders_btn.add_theme_font_size_override("font_size", 11)
+	_round_orders_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_round_orders_btn.pressed.connect(func() -> void:
+		if _round_orders_panel != null:
+			_round_orders_panel.visible = not _round_orders_panel.visible
+			if _round_orders_panel.visible:
+				if _battle_report_panel != null:
+					_battle_report_panel.visible = false
+				if _sfx != null:
+					_sfx.play("ui_open")
+				_animate_popup_in(_round_orders_panel)
+			elif _sfx != null:
+				_sfx.play("ui_close")
+			_refresh_round_orders()
+	)
+	quick_btns.add_child(_round_orders_btn)
+
 	_battle_report_btn = Button.new()
 	_battle_report_btn.text = "战报 (0)"
 	_battle_report_btn.custom_minimum_size = Vector2(78.0, 24.0)
@@ -2559,6 +2596,8 @@ func _add_top_strip(parent: VBoxContainer) -> void:
 		if _battle_report_panel != null:
 			_battle_report_panel.visible = not _battle_report_panel.visible
 			if _battle_report_panel.visible:
+				if _round_orders_panel != null:
+					_round_orders_panel.visible = false
 				if _sfx != null:
 					_sfx.play("ui_open")
 				_animate_popup_in(_battle_report_panel)
@@ -2566,7 +2605,7 @@ func _add_top_strip(parent: VBoxContainer) -> void:
 				_sfx.play("ui_close")
 			_refresh_battle_reports()
 	)
-	order.add_child(_battle_report_btn)
+	quick_btns.add_child(_battle_report_btn)
 
 	_ai_usage_dialog = AcceptDialog.new()
 	_ai_usage_dialog.title = "本局 AI 用量"
@@ -2760,6 +2799,330 @@ func _build_battle_report_panel(panel_theme: Theme) -> void:
 	_battle_report_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_battle_report_list.add_theme_constant_override("separation", 6)
 	scroll.add_child(_battle_report_list)
+
+
+func _build_round_orders_panel(panel_theme: Theme) -> void:
+	_round_orders_panel = PanelContainer.new()
+	_round_orders_panel.visible = false
+	_round_orders_panel.theme = panel_theme
+	_round_orders_panel.mouse_filter = Control.MOUSE_FILTER_STOP
+	_round_orders_panel.set_anchors_preset(Control.PRESET_CENTER_TOP)
+	_round_orders_panel.offset_left = -360.0
+	_round_orders_panel.offset_right = 360.0
+	_round_orders_panel.offset_top = 86.0
+	_round_orders_panel.offset_bottom = 470.0
+	_round_orders_panel.custom_minimum_size = Vector2(720.0, 384.0)
+	_round_orders_panel.add_theme_stylebox_override("panel", _box(PANEL_BACKGROUND, PANEL_BORDER, 12.0, 10.0))
+	add_child(_round_orders_panel)
+
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 8)
+	_round_orders_panel.add_child(vbox)
+
+	var hdr := HBoxContainer.new()
+	hdr.add_theme_constant_override("separation", 8)
+	vbox.add_child(hdr)
+	_round_orders_title = _label("本轮指令回看", 14, TITLE_COLOR)
+	_round_orders_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	hdr.add_child(_round_orders_title)
+
+	_round_orders_tab_all = Button.new()
+	_round_orders_tab_all.text = "全部国家"
+	_round_orders_tab_all.custom_minimum_size = Vector2(84.0, 26.0)
+	_round_orders_tab_all.add_theme_font_size_override("font_size", 12)
+	_round_orders_tab_all.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_round_orders_tab_all.pressed.connect(func() -> void:
+		_round_orders_filter = "all"
+		_refresh_round_orders()
+	)
+	hdr.add_child(_round_orders_tab_all)
+
+	_round_orders_tab_mine = Button.new()
+	_round_orders_tab_mine.text = "仅看本国"
+	_round_orders_tab_mine.custom_minimum_size = Vector2(84.0, 26.0)
+	_round_orders_tab_mine.add_theme_font_size_override("font_size", 12)
+	_round_orders_tab_mine.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_round_orders_tab_mine.pressed.connect(func() -> void:
+		_round_orders_filter = "mine"
+		_refresh_round_orders()
+	)
+	hdr.add_child(_round_orders_tab_mine)
+
+	var cls := Button.new()
+	cls.text = "关闭"
+	cls.custom_minimum_size = Vector2(54.0, 26.0)
+	cls.add_theme_font_size_override("font_size", 12)
+	cls.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	cls.pressed.connect(func() -> void: _round_orders_panel.visible = false)
+	hdr.add_child(cls)
+
+	var scroll := ScrollContainer.new()
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	vbox.add_child(scroll)
+
+	_round_orders_list = VBoxContainer.new()
+	_round_orders_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_round_orders_list.add_theme_constant_override("separation", 8)
+	scroll.add_child(_round_orders_list)
+
+
+func _format_tile_short(tid: String) -> String:
+	if tid.is_empty():
+		return ""
+	if _map != null:
+		var tinfo: Dictionary = _map.get_tile(tid)
+		var zh: String = str(tinfo.get("name_zh", ""))
+		if not zh.is_empty():
+			return "%s %s" % [tid, zh]
+	return tid
+
+
+func _round_orders_country_sequence() -> Array[String]:
+	var seq: Array[String] = []
+	var seen: Dictionary = {}
+	if _map == null:
+		return seq
+	for slot in _map.turn_order:
+		if slot != null:
+			var cid: String = str(slot)
+			if not cid.is_empty() and not seen.has(cid):
+				seq.append(cid)
+				seen[cid] = true
+	var sel_cid: String = str(_map.selected_country_id)
+	if not sel_cid.is_empty() and not seen.has(sel_cid):
+		seq.append(sel_cid)
+		seen[sel_cid] = true
+	var all_stock: Dictionary = _map.get_all_country_stockpiles()
+	for k in all_stock.keys():
+		var cid: String = str(k)
+		if not seen.has(cid):
+			seq.append(cid)
+			seen[cid] = true
+	for k in _map.server_planning_orders.keys():
+		var cid: String = str(k)
+		if not seen.has(cid):
+			seq.append(cid)
+			seen[cid] = true
+	return seq
+
+
+func _is_country_orders_hidden(cid: String) -> bool:
+	if _map == null:
+		return false
+	if str(_map.current_phase) != "PLANNING":
+		return false
+	if not str(_map.pending_turn_order_country).is_empty():
+		return false
+	if not (_map.is_multiplayer_match or _map.solo_ai):
+		return false
+	if cid == str(_map.selected_country_id):
+		return false
+	return not _map.owned_country_ids.has(cid)
+
+
+func _orders_for_review(cid: String) -> Array:
+	if _map == null or _is_country_orders_hidden(cid):
+		return []
+	if str(_map.current_phase) == "PLANNING" and not _map.is_country_planning_confirmed(cid):
+		return _map.get_country_planning_orders(cid)
+	var srv: Variant = _map.server_planning_orders.get(cid, [])
+	if srv is Array and not (srv as Array).is_empty():
+		return srv as Array
+	if str(_map.current_phase) == "PLANNING":
+		return _map.get_country_planning_orders(cid)
+	return []
+
+
+func _find_movement_log_entry(cid: String, order_index: int) -> Dictionary:
+	if _map == null or str(_map.current_phase) == "PLANNING":
+		return {}
+	for item in _map.movement_log:
+		if item is Dictionary:
+			var d: Dictionary = item as Dictionary
+			if str(d.get("country_id", "")) == cid and int(d.get("order_index", -1)) == order_index:
+				return d
+	return {}
+
+
+func _refresh_round_orders() -> void:
+	if _map == null:
+		return
+	var cur_round: int = maxi(1, int(_map.current_round))
+	var phase_key: String = str(_map.current_phase)
+	var phase_zh: String = str(PHASE_LABELS.get(phase_key, phase_key))
+	var countries: Array[String] = _round_orders_country_sequence()
+	var total_visible_orders: int = 0
+	for cid in countries:
+		total_visible_orders += _orders_for_review(cid).size()
+
+	if _round_orders_btn != null:
+		_round_orders_btn.text = "指令 (%d)" % total_visible_orders
+		_round_orders_btn.tooltip_text = "第 %d 轮（%s）· 点击回看本轮各国指令与执行状态" % [cur_round, phase_zh]
+	if _round_orders_title != null:
+		_round_orders_title.text = "第 %d 轮 · 本轮指令（%s）" % [cur_round, phase_zh]
+	if _round_orders_tab_all != null:
+		_round_orders_tab_all.modulate = Color(1.0, 1.0, 1.0) if _round_orders_filter == "all" else Color(0.72, 0.78, 0.82)
+	if _round_orders_tab_mine != null:
+		_round_orders_tab_mine.modulate = Color(1.0, 1.0, 1.0) if _round_orders_filter == "mine" else Color(0.72, 0.78, 0.82)
+
+	if _round_orders_list == null or _round_orders_panel == null or not _round_orders_panel.visible:
+		return
+	for ch in _round_orders_list.get_children():
+		_round_orders_list.remove_child(ch)
+		ch.queue_free()
+
+	var assigned_order: Array[String] = []
+	for slot in _map.turn_order:
+		if slot != null and not str(slot).is_empty():
+			var scid: String = str(slot)
+			assigned_order.append("%d.%s" % [assigned_order.size() + 1, str(UNIT_SYMBOLS.COUNTRY_NAMES.get(scid, scid))])
+	if not assigned_order.is_empty():
+		var order_lbl := _label("本轮行动顺位：%s（点击任意指令可定位目标地块）" % " → ".join(assigned_order), 12, MUTED_COLOR)
+		order_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		_round_orders_list.add_child(order_lbl)
+	else:
+		_round_orders_list.add_child(_label("点击任意指令可定位目标地块", 12, MUTED_COLOR))
+
+	var sel_cid: String = str(_map.selected_country_id)
+	var shown_count: int = 0
+	for cid in countries:
+		if _round_orders_filter == "mine":
+			var is_mine: bool = (cid == sel_cid) or _map.owned_country_ids.has(cid)
+			if not is_mine:
+				continue
+		shown_count += 1
+		var card := PanelContainer.new()
+		card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		var is_selected_country: bool = (cid == sel_cid)
+		card.add_theme_stylebox_override(
+			"panel",
+			_box(Color("112334"), Color("5a849c") if is_selected_country else Color("385465"), 10.0, 8.0)
+		)
+		_round_orders_list.add_child(card)
+
+		var cv := VBoxContainer.new()
+		cv.add_theme_constant_override("separation", 5)
+		card.add_child(cv)
+
+		var chdr := HBoxContainer.new()
+		chdr.add_theme_constant_override("separation", 8)
+		cv.add_child(chdr)
+		chdr.add_child(_make_country_flag(cid, Vector2(24.0, 15.0)))
+		var cname: String = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(cid, cid))
+		var role_tag: String = ""
+		if _map.country_player_names.has(cid):
+			role_tag = " · %s" % str(_map.country_player_names[cid])
+		elif _map.solo_ai and not _map.owned_country_ids.has(cid):
+			role_tag = " · AI"
+		var name_lbl := _label(cname + role_tag, 13, TITLE_COLOR)
+		name_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		chdr.add_child(name_lbl)
+
+		var turn_pos: int = _map.turn_order.find(cid)
+		if turn_pos >= 0:
+			chdr.add_child(_label("第%d顺位" % (turn_pos + 1), 11, Color("74c0fc")))
+
+		var hidden: bool = _is_country_orders_hidden(cid)
+		var confirmed: bool = _map.is_country_planning_confirmed(cid)
+		if hidden:
+			var sec_text: String = "已确认（待公开）" if confirmed else "规划中…"
+			chdr.add_child(_label(sec_text, 11, MUTED_COLOR))
+		elif _map.planning_bids.has(cid):
+			var bid_val: int = int(_map.planning_bids[cid])
+			chdr.add_child(_label("石油竞价: %d" % bid_val, 11, Color("ffd43b")))
+		elif phase_key == "PLANNING":
+			chdr.add_child(_label("草稿（未确认）", 11, MUTED_COLOR))
+
+		var orders: Array = _orders_for_review(cid)
+		if not hidden:
+			chdr.add_child(_label("共 %d 条" % orders.size(), 11, MUTED_COLOR))
+
+		if hidden:
+			cv.add_child(_label("战略规划阶段，全员确认后自动公开该国指令与竞价。", 12, MUTED_COLOR))
+			continue
+		if orders.is_empty():
+			cv.add_child(_label("本轮无移动指令。", 12, MUTED_COLOR))
+			continue
+
+		var raw_states: Variant = _map.movement_order_states.get(cid, [])
+		var states: Array = raw_states if raw_states is Array else []
+		for idx in range(orders.size()):
+			var ord_v: Variant = orders[idx]
+			if not (ord_v is Dictionary):
+				continue
+			var ord: Dictionary = ord_v as Dictionary
+			var uid: String = str(ord.get("unit_id", ""))
+			var utype: String = str(ord.get("unit_type", ""))
+			if utype.is_empty():
+				var uinfo: Dictionary = _map.find_unit(cid, uid)
+				utype = str(uinfo.get("unit_type", ""))
+			var unit_label: String = "%s%s" % [uid, str(UNIT_TYPE_SUFFIXES.get(utype, ""))]
+			var log_entry: Dictionary = _find_movement_log_entry(cid, idx)
+			var from_tid: String = str(ord.get("from_tile_id", ""))
+			if from_tid.is_empty():
+				from_tid = str(log_entry.get("from_tile_id", ""))
+			var to_tid: String = str(ord.get("to_tile_id", ""))
+			var from_text: String = _format_tile_short(from_tid)
+			var to_text: String = _format_tile_short(to_tid)
+			var route_text: String = "%s → %s" % [from_text, to_text] if not from_text.is_empty() else "→ %s" % to_text
+
+			var status_text: String = ""
+			var status_col: Color = MUTED_COLOR
+			var status_tip: String = ""
+			var focus_target: String = to_tid
+			if phase_key != "PLANNING":
+				var log_status: String = str(log_entry.get("status", ""))
+				var mv_state: String = str(states[idx]) if idx < states.size() else ""
+				if log_status == "moved":
+					status_text = "✓ 铁路机动" if str(log_entry.get("mode", "")) == "rail" else "✓ 已执行"
+					status_col = Color("8ce99a")
+				elif log_status == "pinned_stopped":
+					var stop_tid: String = str(log_entry.get("to_tile_id", ""))
+					status_text = "⚡ 受阻停于 %s" % stop_tid if not stop_tid.is_empty() else "⚡ 途中受阻"
+					status_col = Color("ffd43b")
+					if not stop_tid.is_empty():
+						focus_target = stop_tid
+				elif log_status == "skipped" or mv_state == "skipped":
+					status_text = "⏭ 已跳过"
+					status_col = Color("868e96")
+				elif log_status == "invalid" or mv_state == "invalid":
+					status_text = "✗ 未执行/无效"
+					status_col = Color("ff8787")
+					status_tip = str(log_entry.get("reason", ""))
+				elif mv_state == "moved":
+					status_text = "✓ 已执行"
+					status_col = Color("8ce99a")
+				elif mv_state == "pending":
+					status_text = "待执行"
+					status_col = MUTED_COLOR
+
+			var row_btn := Button.new()
+			row_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			row_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+			row_btn.clip_text = true
+			row_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+			row_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+			row_btn.custom_minimum_size = Vector2(0.0, 28.0)
+			row_btn.add_theme_stylebox_override("normal", _box(Color("142838"), Color("2f4b5e"), 8.0, 4.0))
+			row_btn.add_theme_stylebox_override("hover", _box(Color("1c374c"), Color("5a849c"), 8.0, 4.0))
+			row_btn.add_theme_stylebox_override("pressed", _box(Color("1c374c"), TITLE_COLOR, 8.0, 4.0))
+			var line_text: String = "%d. %s  %s" % [idx + 1, unit_label, route_text]
+			if not status_text.is_empty():
+				line_text += "   [%s]" % status_text
+			row_btn.text = line_text
+			row_btn.add_theme_font_size_override("font_size", 12)
+			row_btn.add_theme_color_override("font_color", status_col if not status_text.is_empty() and status_col != MUTED_COLOR else TEXT_COLOR)
+			row_btn.tooltip_text = ("%s\n原因：%s\n点击定位到 %s" % [line_text, status_tip, focus_target]) if not status_tip.is_empty() else ("%s\n点击定位到 %s" % [line_text, focus_target])
+			var target_tid: String = focus_target
+			row_btn.pressed.connect(func() -> void:
+				if _map != null and not target_tid.is_empty():
+					_map.focus_tile(target_tid)
+			)
+			cv.add_child(row_btn)
+
+	if shown_count == 0:
+		_round_orders_list.add_child(_label("暂无可显示的本轮指令。", 12, MUTED_COLOR))
 
 
 func _format_report_troop_map(troop_map: Dictionary) -> String:

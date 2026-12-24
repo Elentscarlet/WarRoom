@@ -53,6 +53,7 @@ var active_movement_country := ""
 var planning_bids: Dictionary = {}
 var server_planning_orders: Dictionary = {}
 var movement_order_states: Dictionary = {}
+var movement_log: Array = []
 var movement_pin_info: Dictionary = {}
 var carrier_pending_fleets: Array = []
 var air_actions: Array = []
@@ -970,6 +971,8 @@ func _on_match_state_received(state: Dictionary) -> void:
 			_planning_orders_by_country[cid] = orders
 	var raw_order_states: Variant = state.get("movement_order_states", {})
 	movement_order_states = raw_order_states if raw_order_states is Dictionary else {}
+	var raw_mv_log: Variant = state.get("movement_log", [])
+	movement_log = raw_mv_log if raw_mv_log is Array else []
 	var raw_pin_info: Variant = state.get("movement_pin_info", {})
 	movement_pin_info = raw_pin_info if raw_pin_info is Dictionary else {}
 	var active_mv: Variant = state.get("active_movement_country")
@@ -2154,6 +2157,31 @@ func find_unit(country_id: String, unit_id: String) -> Dictionary:
 				if str(u.get("country_id", "")) == country_id and str(u.get("id", "")) == unit_id:
 					return u.duplicate(true)
 	return {}
+
+
+func get_country_planning_orders(country_id: String) -> Array:
+	if _planning_orders_by_country.has(country_id):
+		var local_orders: Variant = _planning_orders_by_country[country_id]
+		if local_orders is Array:
+			return local_orders
+	var srv_orders: Variant = server_planning_orders.get(country_id, [])
+	return srv_orders if srv_orders is Array else []
+
+
+func focus_tile(tile_id: String) -> bool:
+	var tile: Dictionary = get_tile(tile_id)
+	if tile.is_empty():
+		return false
+	var label_ll: Vector2 = tile["label"]
+	_camera.position = lonlat_to_map(label_ll.x, label_ll.y)
+	if _camera.zoom.x < 0.65:
+		var target_z: float = clampf(0.65, _fit_zoom(), MAX_ZOOM)
+		_camera.zoom = Vector2(target_z, target_z)
+	_clamp_camera()
+	_refresh_camera_view()
+	_flash_times[tile_id] = 0.0
+	_screen_labels.queue_redraw()
+	return true
 
 
 func focus_and_select_unit(country_id: String, unit_id: String) -> bool:
