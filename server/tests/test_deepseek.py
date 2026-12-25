@@ -114,8 +114,9 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
             await self.session._ai_task
             provider.assert_awaited_once()
             self.assertEqual(provider.call_args.args[0], before)
-            self.assertEqual(provider.call_args.args[1].thinking, "disabled")
-            self.assertIsNone(provider.call_args.args[1].reasoning_effort)
+            # Major battle (>=8 units) auto-enables low reasoning under default combat_thinking = auto.
+            self.assertEqual(provider.call_args.args[1].thinking, "enabled")
+            self.assertEqual(provider.call_args.args[1].reasoning_effort, "low")
             # Stances stay cached & hidden until GER confirms, then apply instantly with 0 extra calls.
             self.assertEqual(self.session.engine.state.combat_sessions["G7"]["stage"], "setup")
             self.assertNotIn("SOV", self.session.engine.state.combat_sessions["G7"]["confirmed_countries"])

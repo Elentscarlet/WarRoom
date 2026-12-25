@@ -98,23 +98,42 @@ class Settings:
         self._phase_effort = {}
         for phase in ("planning", "combat", "production", "review"):
             raw_t = (api.get(f"{phase}_thinking") or "").strip()
-            t_val = raw_t if raw_t else ("disabled" if phase in ("combat", "review") else self.thinking)
-            if t_val not in ("enabled", "disabled"):
-                raise ValueError("Invalid phase thinking mode")
+            if phase == "combat":
+                t_val = raw_t if raw_t else "auto"
+                if t_val not in ("enabled", "disabled", "auto"):
+                    raise ValueError("Invalid phase thinking mode")
+            else:
+                t_val = raw_t if raw_t else ("disabled" if phase == "review" else self.thinking)
+                if t_val not in ("enabled", "disabled"):
+                    raise ValueError("Invalid phase thinking mode")
             raw_e = (api.get(f"{phase}_reasoning_effort") or "").strip()
-            e_val = raw_e if raw_e else (None if t_val == "disabled" else self.reasoning_effort)
+            if t_val == "disabled":
+                e_val = raw_e if raw_e else None
+            elif t_val == "auto":
+                e_val = raw_e if raw_e else (self.reasoning_effort or "low")
+            else:
+                e_val = raw_e if raw_e else self.reasoning_effort
             if e_val not in (None, "low", "high", "max"):
                 raise ValueError("Invalid phase reasoning effort")
             self._phase_thinking[phase] = t_val
-            self._phase_effort[phase] = e_val if t_val == "enabled" else None
+            self._phase_effort[phase] = None if t_val == "disabled" else e_val
 
-    def for_phase(self, phase_name: str):
+    def for_phase(self, phase_name: str, *, battle_units: int = 0):
         key = phase_name.lower()
         if key not in self._phase_thinking:
             return self
         cloned = copy(self)
-        cloned.thinking = self._phase_thinking[key]
-        cloned.reasoning_effort = self._phase_effort[key]
+        mode = self._phase_thinking[key]
+        if mode == "auto":
+            if self.thinking == "enabled" and battle_units >= 8:
+                cloned.thinking = "enabled"
+                cloned.reasoning_effort = self._phase_effort[key] or "low"
+            else:
+                cloned.thinking = "disabled"
+                cloned.reasoning_effort = None
+        else:
+            cloned.thinking = mode
+            cloned.reasoning_effort = self._phase_effort[key]
         return cloned
 
 

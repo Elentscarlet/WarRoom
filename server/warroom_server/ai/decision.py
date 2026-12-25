@@ -216,6 +216,17 @@ def _production_order(state, cid, context, unit_costs, answer):
                 relief_count=relief_count, cost=cost, remaining=remaining, reserve_reason=reason.strip())
 
 
+def _max_dice_by_troop(slots):
+    max_surface = {}
+    max_air = {}
+    for slot in slots:
+        tr = slot["troop"]
+        if slot.get("surface_label") != "轰炸":
+            max_surface[tr] = max(max_surface.get(tr, 0), int(slot["surface"]))
+        max_air[tr] = max(max_air.get(tr, 0), int(slot["air"]))
+    return max_surface, max_air
+
+
 def _battle(session, state, cid):
     forces = {country: Counter() for country in session["participants"]}
     for token in session["tokens"]:
@@ -226,12 +237,34 @@ def _battle(session, state, cid):
     tid = session["tile_id"]
     tile = state.tiles[tid]
     owner = next((k for k, c in state.countries.items() if tid in c.tile_ids), None)
+    my_side = _side_of(cid)
+    max_surface, max_air = _max_dice_by_troop(slots)
+    my_units = sum(forces[cid].values())
+    my_types = sum(1 for v in forces[cid].values() if v > 0)
+    enemy_forces = Counter()
+    for p, cnts in forces.items():
+        if _side_of(p) != my_side:
+            enemy_forces.update(cnts)
+    enemy_units = sum(enemy_forces.values())
+    enemy_types = sum(1 for v in enemy_forces.values() if v > 0)
+    enemy_air_units = enemy_forces.get("ftr", 0) + enemy_forces.get("bmr", 0)
+    enemy_max_surface = min(30, sum(max_surface.get(t, 0) * n for t, n in enemy_forces.items()))
+    enemy_max_air = min(30, sum(max_air.get(t, 0) * n for t, n in enemy_forces.items()))
     info = {
         "tile_id": tid,
         "is_sea": session["is_sea"],
         "owner": owner,
         "forces": {k: dict(v) for k, v in forces.items()},
         "allowed": allowed,
+        "summary": {
+            "my_units": my_units,
+            "enemy_units": enemy_units,
+            "my_types": my_types,
+            "enemy_types": enemy_types,
+            "enemy_air_units": enemy_air_units,
+            "enemy_max_surface_dice": enemy_max_surface,
+            "enemy_max_air_dice": enemy_max_air,
+        },
     }
     if tile.is_capital:
         info["capital"] = True
@@ -247,6 +280,66 @@ def _battle(session, state, cid):
             for p in session["participants"]
         }
     return info
+
+
+def _offline_battle(battle, cid):
+    counts = battle["forces"][cid]
+    allowed = battle["allowed"]
+    my_side = _side_of(cid)
+    enemy_air = sum(
+        cnts.get("ftr", 0) + cnts.get("bmr", 0)
+        for p, cnts in battle["forces"].items()
+        if _side_of(p) != my_side
+    )
+    summary = battle.get("summary", {})
+    my_units = int(summary.get("my_units", sum(counts.values())))
+    enemy_units = int(summary.get("enemy_units", 0))
+    enemy_surface_dice = int(summary.get("enemy_max_surface_dice", 0))
+    is_sea = bool(battle.get("is_sea", False))
+    stances = {}
+    for troop, options in allowed.items():
+        n = counts[troop]
+        if troop == "ftr":
+            surface_stance = "对海" if is_sea else "对地"
+            if enemy_air <= 0 and surface_stance in options:
+                stances[troop] = {surface_stance: n}
+            elif "制空" in options and surface_stance in options:
+                cap = min(n, max(1, enemy_air))
+                alloc = {"制空": cap}
+                if n > cap:
+                    alloc[surface_stance] = n - cap
+                stances[troop] = alloc
+            else:
+                stances[troop] = {options[0]: n}
+        elif troop == "bmr":
+            if not is_sea and "空地支援" in options:
+                stances[troop] = {"空地支援": n}
+            else:
+                stances[troop] = {options[0]: n}
+        elif troop == "art":
+            if enemy_air >= 2 and "防空" in options:
+                stances[troop] = {"防空": n}
+            elif "对地" in options:
+                stances[troop] = {"对地": n}
+            else:
+                stances[troop] = {options[0]: n}
+        elif troop == "inf":
+            if (enemy_surface_dice >= 8 or my_units <= enemy_units) and "防御" in options:
+                stances[troop] = {"防御": n}
+            elif "进攻" in options:
+                stances[troop] = {"进攻": n}
+            else:
+                stances[troop] = {options[0]: n}
+        elif troop == "arm":
+            if enemy_surface_dice >= 10 and my_units <= enemy_units and "防御" in options:
+                stances[troop] = {"防御": n}
+            elif "进攻" in options:
+                stances[troop] = {"进攻": n}
+            else:
+                stances[troop] = {options[0]: n}
+        else:
+            stances[troop] = {options[0]: n}
+    return {"stances": stances}
 
 
 def _validate_battle_answer(cid, battle, answer):
@@ -324,6 +417,7 @@ class Decision:
         }
         self._planning = planning
         if self._battle:
+            sp = state.countries[cid].stockpile
             self._context = {
                 "scenario": view["scenario_id"],
                 "round": view["round_number"],
@@ -333,6 +427,7 @@ class Decision:
                     k: {f: c[f] for f in ("status", "stress", "pressure_limit")}
                     for k, c in view["countries"].items()
                 },
+                "repair_stockpile": {"osr": sp.osr, "iron": sp.iron, "oil": sp.oil},
                 "battle": self._battle,
                 "task": "为本国在当前战场的全部参战棋子分配姿态。",
             }
@@ -383,8 +478,7 @@ class Decision:
 
     def offline(self):
         if self._battle:
-            counts = self._battle["forces"][self._cid]
-            return {"stances": {t: {options[0]: counts[t]} for t, options in self._battle["allowed"].items()}}
+            return _offline_battle(self._battle, self._cid)
         if not self._planning:
             return _offline_production(self._state, self._context, self._unit_costs, self._cid)
         if self._context.get("can_surrender"):

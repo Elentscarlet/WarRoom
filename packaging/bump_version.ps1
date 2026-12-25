@@ -14,10 +14,11 @@ $ServerInitFile = Join-Path $Root "server\warroom_server\__init__.py"
 
 function Parse-SemVer([string]$Value) {
     $trimmed = $Value.Trim()
-    if ($trimmed -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
-        throw "Invalid version '$Value'. Expected MAJOR.MINOR.PATCH (e.g. 1.0.0)."
+    if ($trimmed -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.]+))?$') {
+        throw "Invalid version '$Value'. Expected MAJOR.MINOR.PATCH[-SUFFIX] (e.g. 1.0.4 or 1.0.4-patch1)."
     }
-    return @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
+    $suffix = if ($Matches.ContainsKey(4) -and $null -ne $Matches[4]) { [string]$Matches[4] } else { "" }
+    return @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], $suffix)
 }
 
 if (-not [string]::IsNullOrWhiteSpace($Set) -and -not [string]::IsNullOrWhiteSpace($Bump)) {
@@ -35,14 +36,20 @@ if (-not [string]::IsNullOrWhiteSpace($Set)) {
     $parts = Parse-SemVer $Set
 } elseif (-not [string]::IsNullOrWhiteSpace($Bump)) {
     switch ($Bump) {
-        "major" { $parts = @($parts[0] + 1, 0, 0) }
-        "minor" { $parts = @($parts[0], $parts[1] + 1, 0) }
-        "patch" { $parts = @($parts[0], $parts[1], $parts[2] + 1) }
+        "major" { $parts = @($parts[0] + 1, 0, 0, "") }
+        "minor" { $parts = @($parts[0], $parts[1] + 1, 0, "") }
+        "patch" { $parts = @($parts[0], $parts[1], $parts[2] + 1, "") }
     }
 }
 
-$version = "$($parts[0]).$($parts[1]).$($parts[2])"
-$winVersion = "$version.0"
+$baseVersion = "$($parts[0]).$($parts[1]).$($parts[2])"
+$suffix = [string]$parts[3]
+$version = if ([string]::IsNullOrWhiteSpace($suffix)) { $baseVersion } else { "$baseVersion-$suffix" }
+$winBuild = 0
+if ($suffix -match '(\d+)$') {
+    $winBuild = [int]$Matches[1]
+}
+$winVersion = "$baseVersion.$winBuild"
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 

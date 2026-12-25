@@ -2,15 +2,35 @@
 
 from ..game import combat_session as combat
 from ..game.engine import GameEngine
-from ..game.movement import PinChoiceRequired
+from ..game.movement import PinChoiceRequired, are_enemies
 from ..game.phases import Phase
 from ..game.refit import MAX_UNIT_SIZE, _unit_type_for_troop, deployment_excess, naval_deploy_sea_tiles
 from .decision import Decision
 
 
-def _take(counts, amount):
+_TROOP_VALUE: dict[str, int] = {
+    "CV": 108,
+    "BB": 103,
+    "CR": 72,
+    "bmr": 56,
+    "ftr": 46,
+    "arm": 41,
+    "SS": 41,
+    "art": 26,
+    "inf": 12,
+}
+_LOW_TO_HIGH_TROOPS: tuple[str, ...] = ("inf", "art", "arm", "SS", "ftr", "bmr", "CR", "BB", "CV")
+_OFFENSIVE_STANCES = frozenset(("进攻", "空地支援", "战略轰炸", "对地", "对海", "对海轰炸"))
+
+
+def _take(counts, amount, priority=None):
     result = {}
-    for key, count in counts.items():
+    keys = list(priority) if priority is not None else list(counts.keys())
+    for k in counts:
+        if k not in keys:
+            keys.append(k)
+    for key in keys:
+        count = counts.get(key, 0)
         if amount and count:
             result[key] = min(amount, count)
             amount -= result[key]
@@ -27,11 +47,194 @@ def _move(engine, actor, cid, index):
             info = exc.info
             if info["tile_id"] in choices:
                 break
-            choices[info["tile_id"]] = _take(info["strength"], info["must_leave"])
+            # Leave cheaper infantry behind first so high-value armor/artillery can advance.
+            choices[info["tile_id"]] = _take(info["strength"], info["must_leave"], _LOW_TO_HIGH_TROOPS)
         except ValueError:
             # A previous move can invalidate a planned destination.
             break
     engine.skip_movement_order(actor, cid, index)
+
+
+def _pick_repair_action(session, state, cid):
+    """Pick the highest-value worthwhile damaged unit (hp == 1 < max_hp) and cheapest resource."""
+    country = state.countries.get(cid)
+    if country is None:
+        return None
+    side = combat._side_of(cid)
+    has_port = bool(session.get("is_sea")) and combat._has_port_support(
+        session["tile_id"], side, state.countries, state.tiles
+    )
+    damaged = [
+        tok for tok in session.get("tokens", [])
+        if tok.get("country_id") == cid
+        and not tok.get("escaped", False)
+        and tok.get("troop") != "SS"
+        and int(tok.get("hp", 0)) == 1
+        and int(tok.get("hp", 0)) < int(tok.get("max_hp", 0))
+    ]
+    if not damaged:
+        return None
+    damaged.sort(key=lambda t: (-_TROOP_VALUE.get(t["troop"], 0), t["troop"], t["stance"]))
+    sp = country.stockpile
+    for tok in damaged:
+        troop = tok["troop"]
+        if has_port and troop in ("BB", "CV", "CR"):
+            return troop, tok["stance"], "osr"
+        val = _TROOP_VALUE.get(troop, 0)
+        if sp.osr > 0:
+            return troop, tok["stance"], "osr"
+        if val >= 26 and sp.iron > 0:
+            return troop, tok["stance"], "iron"
+        if val >= 41 and sp.oil > 0:
+            return troop, tok["stance"], "oil"
+    return None
+
+
+def _pick_hit_target(tokens, color, stage, hits):
+    """Select the highest-value enemy token to hit for the engine's active color."""
+    valid = [
+        tok for tok in tokens
+        if int(tok["hp"]) > 0
+        and not tok.get("escaped", False)
+        and combat._can_hit_token(color, tok, stage)
+    ]
+    if not valid:
+        return None
+    if color == "white":
+        # White only hits eligible hp==1 targets; kill the highest-value unit to deny repair.
+        return max(
+            valid,
+            key=lambda t: (
+                _TROOP_VALUE.get(t["troop"], 0),
+                1 if t.get("stance") in _OFFENSIVE_STANCES else 0,
+                t.get("unit_id", ""),
+            ),
+        )
+    if color == "black":
+        # Note: engine resolves black before white. Use remaining black/white synergy smartly.
+        rem_black = int(hits.get("black", 0))
+        rem_white = int(hits.get("white", 0))
+        existing_white = sum(
+            1 for tok in tokens
+            if int(tok["hp"]) > 0
+            and not tok.get("escaped", False)
+            and combat._can_hit_token("white", tok, stage)
+        )
+        need_white_setup = rem_white > existing_white
+
+        def _black_score(tok):
+            hp = int(tok["hp"])
+            val = _TROOP_VALUE.get(tok["troop"], 0)
+            offensive = 1 if tok.get("stance") in _OFFENSIVE_STANCES else 0
+            white_eligible_after = (
+                hp == 2
+                and tok["troop"] != "SS"
+                and not (tok["troop"] == "inf" and tok.get("stance") == "进攻")
+            )
+            if need_white_setup and white_eligible_after:
+                # Dropping a high-value hp==2 unit to hp==1 immediately unlocks a waiting white kill.
+                score = val * 1.45
+            elif hp == 1:
+                # Avoid stealing a white-eligible target if white will have nothing else to hit.
+                if rem_white > 0 and existing_white <= rem_white and combat._can_hit_token("white", tok, stage):
+                    score = val * 0.55
+                else:
+                    score = val * 1.25
+            elif hp == 2:
+                can_finish = (rem_black >= 2) or (rem_white >= 1 and white_eligible_after)
+                score = val * (1.10 if can_finish else 0.70)
+            else:
+                # hp == 3 auto-heals from 2 -> 3 at battle end unless pushed to <= 1.
+                can_wound_to_one = (rem_black >= 2)
+                score = val * (0.65 if can_wound_to_one else 0.25)
+            return (score, val, -hp, offensive, tok.get("unit_id", ""))
+
+        return max(valid, key=_black_score)
+
+    # Regular colors (yellow / blue / green / red):
+    # Prioritize permanent kills (hp==1) on highest-value targets, else focus fire on lowest hp.
+    def _color_score(tok):
+        hp = int(tok["hp"])
+        val = _TROOP_VALUE.get(tok["troop"], 0)
+        offensive = 1 if tok.get("stance") in _OFFENSIVE_STANCES else 0
+        return (1 if hp == 1 else 0, val if hp == 1 else 0, -hp, val, offensive, tok.get("unit_id", ""))
+
+    return max(valid, key=_color_score)
+
+
+def _pick_bomb_target(targets, tile):
+    """Prioritize destroying high-value builds > scarce enemy resources > factory infrastructure."""
+    res_priority = {"oil": 95, "iron": 80, "osr": 55}
+
+    def _score(target):
+        kind, key = target
+        if kind == "deployment":
+            return (100 + _TROOP_VALUE.get(key, 10), key)
+        if kind == "resource":
+            return (res_priority.get(key, 50), key)
+        if kind == "infrastructure":
+            return (90 if (tile.can_produce_units and tile.bomb_tokens < 3) else 65, key)
+        return (0, key)
+
+    return max(targets, key=_score)
+
+
+def _pick_air_landing_tile(state, cid, valid_tiles):
+    """Choose the safest friendly landing tile (non-contested, garrisoned, away from enemy armies)."""
+    def _score(tid):
+        tile = state.tiles[tid]
+        friendly_army = sum(
+            sum(u.strength.values())
+            for (owner, _), u in state.units.items()
+            if owner == cid and u.tile_id == tid and u.unit_type.value == "army"
+        )
+        adj_enemy_army = sum(
+            sum(u.strength.values())
+            for (owner, _), u in state.units.items()
+            if are_enemies(cid, owner)
+            and u.tile_id in tile.neighbor_ids
+            and u.unit_type.value == "army"
+        )
+        score = 0
+        if tile.in_conflict:
+            score -= 1000
+        score += min(friendly_army, 8) * 12
+        score -= adj_enemy_army * 10
+        if friendly_army == 0 and adj_enemy_army > 0:
+            score -= 120
+        if tile.is_capital:
+            score += 25
+        if tile.can_produce_units:
+            score += 15
+        return (score, tid)
+
+    return max(valid_tiles, key=_score)
+
+
+def _should_escort(session, cid, escort):
+    """Use a full-HP cruiser escort to save a low-HP capital ship (BB/CV) from lethal/severe damage."""
+    side = combat._side_of(cid)
+    by_side = combat._tokens_by_side(session)
+    target = next(
+        (
+            t for t in by_side[side]
+            if t.get("token_id") == escort.get("token_id")
+            and int(t.get("hp", 0)) > 0
+            and not t.get("escaped", False)
+        ),
+        None,
+    )
+    if target is None or int(target["hp"]) >= 3:
+        # Capital ship at hp==3 drops to 2 and auto-heals to 3 for free.
+        return False
+    return any(
+        t["country_id"] == cid
+        and t["troop"] == "CR"
+        and t["stance"] == "护航"
+        and int(t["hp"]) >= 2
+        and not t.get("escaped", False)
+        for t in by_side[side]
+    )
 
 
 def _fight(engine, cid, tid, session):
@@ -39,6 +242,12 @@ def _fight(engine, cid, tid, session):
     enemy = "axis" if side == "allies" else "allies"
     stage = session["stage"]
     if stage == "done":
+        if not session.get("controller_candidates") and cid not in session.get("repair_confirmations", []):
+            repair = _pick_repair_action(session, engine.state, cid)
+            if repair is not None:
+                troop, stance, res = repair
+                engine.combat_repair_unit(cid, tid, troop, stance, res)
+                return
         needs_confirmation = cid in combat.countries_needing_repair_decision(session, engine.state.countries)
         if session["participants"] == [cid] or (
                 needs_confirmation and cid not in session.get("repair_confirmations", [])):
@@ -47,7 +256,10 @@ def _fight(engine, cid, tid, session):
     escort = session.get("pending_escort_target")
     if escort:
         if escort["side"] == side:
-            engine.combat_decline_escort(cid, tid)
+            if _should_escort(session, cid, escort):
+                engine.combat_assign_hit(cid, tid, escort["color"], "CR", "护航", actor_country_id=cid)
+            else:
+                engine.combat_decline_escort(cid, tid)
             engine.combat_auto_roll(tid)
         return
     bomb = session.get("pending_bombing")
@@ -56,14 +268,15 @@ def _fight(engine, cid, tid, session):
         targets = combat._bomb_targets(session, side, bomb["color"], state.countries,
                                        state.tiles, state.pending_deployments)
         if targets:
-            engine.combat_assign_bombing_die(cid, tid, bomb["color"], *targets[0])
+            chosen = _pick_bomb_target(targets, state.tiles[tid])
+            engine.combat_assign_bombing_die(cid, tid, bomb["color"], *chosen)
             engine.combat_auto_roll(tid)
         return
     hits = session["pending_hits"].get(enemy, {})
     color = next((c for c in combat.COLORS if hits.get(c)), None)
     if color:
         tokens = combat._tokens_by_side(session)[enemy]
-        tok = combat._pick_lowest_hp_token(tokens, color, stage)
+        tok = _pick_hit_target(tokens, color, stage, hits)
         if tok:
             engine.combat_assign_hit(tok["country_id"], tid, color, tok["troop"],
                                      tok["stance"], actor_country_id=cid, unit_id=tok["unit_id"])
@@ -162,12 +375,14 @@ def _step(engine, cid, on_offline=None, defer=None):
     elif phase == Phase.REFIT_DEPLOY:
         for air in state.to_snapshot(country.player_id)["refit_pending_air"]:
             if air["country_id"] == cid and air["valid_tiles"]:
-                engine.land_air_unit(cid, air["unit_id"], air["valid_tiles"][0])
+                best_tile = _pick_air_landing_tile(state, cid, air["valid_tiles"])
+                engine.land_air_unit(cid, air["unit_id"], best_tile)
                 return
         for tid, troops in state.pending_deployments.get(cid, {}).items():
             if sum(troops.values()):
                 if deployment_excess(state.tiles[tid], troops):
-                    engine.destroy_pending_deployment(cid, tid, next(k for k in troops if troops[k]))
+                    cheapest = min((k for k, n in troops.items() if n), key=lambda k: _TROOP_VALUE.get(k, 0))
+                    engine.destroy_pending_deployment(cid, tid, cheapest)
                 else:
                     branch = _unit_type_for_troop(next(k for k, n in troops.items() if n))
                     group = {k: n for k, n in troops.items() if _unit_type_for_troop(k) == branch}
@@ -206,10 +421,17 @@ def _step(engine, cid, on_offline=None, defer=None):
             stock = {k: getattr(country.stockpile, k) for k in ("osr", "iron", "oil")}
             engine.discard_morale_resources(cid, _take(stock, state.pending_resource_discard[cid]))
         elif state.pending_desertions.get(cid):
-            for (owner, uid), unit in state.units.items():
-                if owner == cid and sum(unit.strength.values()):
-                    engine.desert_morale_troop(cid, uid, next(k for k in unit.strength if unit.strength[k]))
-                    return
+            choices = [
+                (_TROOP_VALUE.get(troop, 0), uid, troop)
+                for (owner, uid), unit in state.units.items()
+                if owner == cid
+                for troop, cnt in unit.strength.items()
+                if cnt > 0
+            ]
+            if choices:
+                _, uid, troop = min(choices)
+                engine.desert_morale_troop(cid, uid, troop)
+                return
         else:
             engine.finish_morale_penalties(actor, cid)
     elif phase == Phase.PRODUCTION:

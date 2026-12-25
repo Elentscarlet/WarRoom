@@ -360,3 +360,112 @@ class DecisionTests(unittest.TestCase):
             memory = data(Decision(state, "SOV"))["previous"]
             self.assertEqual(memory, {"round": 2, "targets": ["G7"], "results": {"G7": ["moved", "no_change"]},
                                       "unresolved": ["G7"]})
+
+    def test_ai_repairs_damaged_units_by_value_and_preserves_them(self):
+        from server.warroom_server.game.combat_session import open_combat_session
+        from server.warroom_server.game.models import Unit
+        state = self.states["planning"]
+        tid = "R4"
+        units = {
+            ("SOV", "1"): Unit("1", tid, "army", {"arm": 1, "inf": 1}, False),
+            ("SOV", "2"): Unit("2", tid, "air_force", {"bmr": 1}, False),
+            ("GER", "3"): Unit("3", tid, "army", {"inf": 1}, False),
+        }
+        session = open_combat_session(tid, state.tiles[tid], units)
+        session["stage"] = "done"
+        for tok in session["tokens"]:
+            if tok["country_id"] == "SOV":
+                tok["hp"] = 1
+                tok["max_hp"] = 2 if tok["troop"] != "arm" else 3
+                if tok["troop"] == "inf":
+                    tok["stance"] = "防御"
+            else:
+                tok["hp"] = 0
+        sov = replace(state.countries["SOV"], stockpile=Resources(oil=0, iron=1, osr=1))
+        state = replace(
+            state,
+            units=units,
+            countries={**state.countries, "SOV": sov},
+            combat_sessions={tid: session},
+            round_state=replace(state.round_state, phase=Phase.COMBAT),
+        )
+        engine = GameEngine(state)
+        advance(engine, "SOV")
+        sess = engine.state.combat_sessions[tid]
+        repaired = {t["troop"]: t["hp"] for t in sess["tokens"] if t["country_id"] == "SOV"}
+        self.assertEqual(repaired["bmr"], 2)
+        self.assertEqual(repaired["arm"], 3)
+        self.assertEqual(repaired["inf"], 1)
+        self.assertEqual(engine.state.countries["SOV"].stockpile, Resources(0, 0, 0))
+
+    def test_ai_hit_targeting_and_black_white_synergy(self):
+        from server.warroom_server.ai.manager import _pick_hit_target, _pick_bomb_target, _pick_air_landing_tile, _take, _LOW_TO_HIGH_TROOPS
+        surface_tokens = [
+            {"country_id": "GER", "unit_id": "1", "troop": "inf", "stance": "防御", "hp": 1, "max_hp": 2},
+            {"country_id": "GER", "unit_id": "2", "troop": "arm", "stance": "进攻", "hp": 2, "max_hp": 2},
+            {"country_id": "GER", "unit_id": "3", "troop": "arm", "stance": "防御", "hp": 3, "max_hp": 3},
+        ]
+        picked_black = _pick_hit_target(surface_tokens, "black", "surface", {"black": 1, "white": 1})
+        self.assertEqual(picked_black["unit_id"], "2")
+        surface_tokens[1]["hp"] = 1
+        picked_white = _pick_hit_target(surface_tokens, "white", "surface", {"white": 1})
+        self.assertEqual(picked_white["unit_id"], "2")
+        air_tokens = [
+            {"country_id": "GER", "unit_id": "4", "troop": "ftr", "stance": "制空", "hp": 1, "max_hp": 2},
+            {"country_id": "GER", "unit_id": "5", "troop": "bmr", "stance": "空地支援", "hp": 1, "max_hp": 2},
+        ]
+        self.assertEqual(_pick_hit_target(air_tokens, "white", "air", {"white": 1})["troop"], "bmr")
+        tile = self.states["planning"].tiles["G1"]
+        self.assertEqual(
+            _pick_bomb_target([["resource", "osr"], ["resource", "oil"], ["deployment", "bmr"]], tile),
+            ["deployment", "bmr"],
+        )
+        self.assertEqual(
+            _pick_bomb_target([["resource", "osr"], ["resource", "oil"], ["infrastructure", ""]], tile),
+            ["resource", "oil"],
+        )
+        self.assertEqual(_take({"arm": 2, "art": 1, "inf": 3}, 2, _LOW_TO_HIGH_TROOPS), {"inf": 2})
+        s = self.states["planning"]
+        s_conflict = replace(s, tiles={**s.tiles, "R4": replace(s.tiles["R4"], in_conflict=True)})
+        self.assertEqual(_pick_air_landing_tile(s_conflict, "SOV", ["R4", "R1"]), "R1")
+
+    def test_combat_summary_offline_stances_and_auto_thinking(self):
+        from configparser import ConfigParser
+        from server.warroom_server.ai.billing import Settings
+        from server.warroom_server.game.combat_session import open_combat_session
+        from server.warroom_server.game.models import Unit
+        state = self.states["planning"]
+        tid = "R4"
+        units = {
+            ("SOV", "1"): Unit("1", tid, "army", {"inf": 4, "art": 1, "arm": 1}, False),
+            ("SOV", "2"): Unit("2", tid, "air_force", {"ftr": 2, "bmr": 1}, False),
+            ("GER", "3"): Unit("3", tid, "army", {"inf": 4, "arm": 2}, False),
+        }
+        session = open_combat_session(tid, state.tiles[tid], units)
+        state = replace(
+            state, units=units, combat_sessions={tid: session},
+            round_state=replace(state.round_state, phase=Phase.COMBAT),
+        )
+        decision = Decision(state, "SOV", tid)
+        payload = data(decision)
+        self.assertIn("repair_stockpile", payload)
+        summary = payload["battle"]["summary"]
+        self.assertEqual(summary["my_units"], 9)
+        self.assertEqual(summary["enemy_units"], 6)
+        self.assertEqual(summary["enemy_air_units"], 0)
+        self.assertEqual(summary["enemy_max_air_dice"], 2)
+        self.assertEqual(summary["enemy_max_surface_dice"], 16)
+        off = decision.offline()["stances"]
+        self.assertEqual(off["ftr"], {"对地": 2})
+        self.assertEqual(off["art"], {"对地": 1})
+        self.assertEqual(off["bmr"], {"空地支援": 1})
+        self.assertEqual(off["inf"], {"防御": 4})
+        cp = ConfigParser()
+        cp.read_string(
+            "[deepseek]\napi_key = test-key\nendpoint = https://api.deepseek.com/chat/completions\n"
+            "balance_path = /user/balance\nmodel = deepseek-flash\nthinking = enabled\n"
+            "reasoning_effort = low\ntimeout_seconds = 60\nbudget_yuan = 1.00\n"
+        )
+        cfg = Settings(cp)
+        self.assertEqual((cfg.for_phase("COMBAT", battle_units=4).thinking, cfg.for_phase("COMBAT", battle_units=4).reasoning_effort), ("disabled", None))
+        self.assertEqual((cfg.for_phase("COMBAT", battle_units=10).thinking, cfg.for_phase("COMBAT", battle_units=10).reasoning_effort), ("enabled", "low"))

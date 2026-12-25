@@ -665,7 +665,6 @@ class ClientSession:
             self._battle_attempts.add((state.round_state.round_number, tid))
         try:
             self._update_ai_memory(state)
-            cfg = llm_client.load_settings().for_phase(state.round_state.phase.name)
             lessons = experience.load_lessons(
                 state.scenario_id, cid, phase=state.round_state.phase.name,
             )
@@ -685,6 +684,11 @@ class ClientSession:
                 experience=lessons or None,
                 opponent_tendencies=tendencies or None,
             )
+            battle_units = 0
+            if tid is not None:
+                summary = decision.payload().get("battle", {}).get("summary", {})
+                battle_units = int(summary.get("my_units", 0)) + int(summary.get("enemy_units", 0))
+            cfg = llm_client.load_settings().for_phase(state.round_state.phase.name, battle_units=battle_units)
             messages = decision.messages()
         except llm_client.ModelError as exc:
             self._ai_status = str(exc)

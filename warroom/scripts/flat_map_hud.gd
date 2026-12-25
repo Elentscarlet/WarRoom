@@ -463,10 +463,9 @@ func _show_country_picker(picker_theme: Theme) -> void:
 
 	var country_cards: Dictionary = {}
 	var mode_buttons: Dictionary = {}
-	var key_section: VBoxContainer = null
+	var ui_refs: Dictionary = {}
 	var key_input: LineEdit = null
 	var remember_check: CheckBox = null
-	var mode_hint_lbl: Label = null
 
 	var make_mode_style := func(selected: bool) -> StyleBoxFlat:
 		var s := StyleBoxFlat.new()
@@ -498,21 +497,24 @@ func _show_country_picker(picker_theme: Theme) -> void:
 			mbtn.add_theme_stylebox_override("pressed", st_box)
 			mbtn.add_theme_stylebox_override("focus", st_box)
 			mbtn.add_theme_color_override("font_color", Color("fff3bf") if is_msel else TEXT_COLOR)
-		if key_section != null:
-			key_section.visible = (str(state["mode"]) == "online_ai")
-		if mode_hint_lbl != null:
+		var ks_v: Variant = ui_refs.get("key_section", null)
+		if ks_v is Control:
+			(ks_v as Control).visible = (str(state["mode"]) == "online_ai")
+		var mh_v: Variant = ui_refs.get("mode_hint_lbl", null)
+		if mh_v is Label:
+			var mh_lbl: Label = mh_v as Label
 			var cname: String = str(state["country_name"])
 			if not supports_ai:
-				mode_hint_lbl.text = "已选 %s · 单人手动/热座模式，点击「开始游戏」进入战场" % cname
+				mh_lbl.text = "已选 %s · 单人手动/热座模式，点击「开始游戏」进入战场" % cname
 			else:
 				var opp: String = "苏联" if str(state["country_id"]) == "GER" else "德国"
 				match str(state["mode"]):
 					"offline_ai":
-						mode_hint_lbl.text = "你指挥 %s，对手 %s 由本地离线 AI 自动操作" % [cname, opp]
+						mh_lbl.text = "你指挥 %s，对手 %s 由本地离线 AI 自动操作" % [cname, opp]
 					"online_ai":
-						mode_hint_lbl.text = "你指挥 %s，对手 %s 由 DeepSeek 在线 AI 托管（规划/生产各1次，每处交战另计1次）" % [cname, opp]
+						mh_lbl.text = "你指挥 %s，对手 %s 由 DeepSeek 在线 AI 托管（规划/生产各1次，每处交战另计1次）" % [cname, opp]
 					_:
-						mode_hint_lbl.text = "双人手动模式：开局视角定位 %s，可自由切换操控双方" % cname
+						mh_lbl.text = "双人手动模式：开局视角定位 %s，可自由切换操控双方" % cname
 
 	for ch in choices:
 		var cid: String = str(ch[1])
@@ -557,9 +559,10 @@ func _show_country_picker(picker_theme: Theme) -> void:
 			mode_row.add_child(mbtn)
 			mode_buttons[mkey] = mbtn
 
-		key_section = VBoxContainer.new()
+		var key_section := VBoxContainer.new()
 		key_section.add_theme_constant_override("separation", 6)
 		layout.add_child(key_section)
+		ui_refs["key_section"] = key_section
 		var key_row := HBoxContainer.new()
 		key_row.add_theme_constant_override("separation", 8)
 		key_section.add_child(key_row)
@@ -574,10 +577,11 @@ func _show_country_picker(picker_theme: Theme) -> void:
 		remember_check.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 		key_row.add_child(remember_check)
 
-	mode_hint_lbl = _label("", 12, MUTED_COLOR)
+	var mode_hint_lbl := _label("", 12, MUTED_COLOR)
 	mode_hint_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	mode_hint_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	layout.add_child(mode_hint_lbl)
+	ui_refs["mode_hint_lbl"] = mode_hint_lbl
 
 	_country_picker_error_label = _label("", 12, Color("ff8787"))
 	_country_picker_error_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
