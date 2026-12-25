@@ -138,6 +138,7 @@ def serialize_match_state(
                 "strength": {k: int(v) for k, v in u.strength.items()},
                 "used": bool(u.used),
                 "is_carrier_air": bool(u.is_carrier_air),
+                "dived": bool(u.dived),
             }
             for (cid, _uid), u in state.units.items()
         ],
@@ -371,6 +372,7 @@ def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]
             strength={str(k): int(v) for k, v in (u_raw.get("strength") or {}).items()},
             used=bool(u_raw.get("used", False)),
             is_carrier_air=bool(u_raw.get("is_carrier_air", False)),
+            dived=bool(u_raw.get("dived", False)),
         )
 
     match_id = save_data.get("match_id")

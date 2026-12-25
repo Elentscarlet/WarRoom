@@ -2,6 +2,7 @@
 
 from ..game import combat_session as combat
 from ..game.engine import GameEngine
+from ..game.models import available_command_tokens
 from ..game.movement import PinChoiceRequired, are_enemies
 from ..game.phases import Phase
 from ..game.refit import MAX_UNIT_SIZE, _unit_type_for_troop, deployment_excess, naval_deploy_sea_tiles
@@ -237,6 +238,51 @@ def _should_escort(session, cid, escort):
     )
 
 
+def _pick_sub_retreat_tile(session, state, cid):
+    """Choose the safest adjacent sea tile for escaped submarines (prefer enemy-free tiles)."""
+    opts = combat.escaped_sub_options(
+        session, state.countries, state.tiles, state.scenario_id, units=state.units
+    )
+    info = opts.get(cid)
+    if not info:
+        return None
+    valid = info.get("valid_tiles", [])
+    if not valid:
+        return None
+
+    def _score(tid):
+        tile = state.tiles[tid]
+        enemy_navy = sum(
+            sum(u.strength.values())
+            for (owner, _), u in state.units.items()
+            if are_enemies(cid, owner, pact_active=state.pact_active)
+            and u.tile_id == tid
+            and u.unit_type.value == "navy"
+            and not u.dived
+        )
+        friendly_navy = sum(
+            sum(u.strength.values())
+            for (owner, _), u in state.units.items()
+            if not are_enemies(cid, owner, pact_active=state.pact_active)
+            and u.tile_id == tid
+            and u.unit_type.value == "navy"
+        )
+        enemy_convoys = sum(
+            1 for conv in tile.convoys
+            if are_enemies(cid, conv.country_id, pact_active=state.pact_active)
+            and (conv.resources.oil + conv.resources.iron + conv.resources.osr) > 0
+        )
+        score = -enemy_navy * 100
+        if tile.in_conflict:
+            score -= 50
+        score += min(friendly_navy, 4) * 10
+        if enemy_navy == 0 and enemy_convoys > 0:
+            score += 20
+        return (score, tid)
+
+    return max(valid, key=_score)
+
+
 def _fight(engine, cid, tid, session):
     side = combat._side_of(cid)
     enemy = "axis" if side == "allies" else "allies"
@@ -248,7 +294,21 @@ def _fight(engine, cid, tid, session):
                 troop, stance, res = repair
                 engine.combat_repair_unit(cid, tid, troop, stance, res)
                 return
-        needs_confirmation = cid in combat.countries_needing_repair_decision(session, engine.state.countries)
+            if cid not in session.get("escaped_sub_retreats", {}):
+                retreat_dest = _pick_sub_retreat_tile(session, engine.state, cid)
+                if retreat_dest is not None:
+                    engine.combat_retreat_sub(cid, tid, retreat_dest)
+                    return
+        needs_confirmation = (
+            cid in combat.countries_needing_repair_decision(session, engine.state.countries)
+            or cid in combat.countries_needing_sub_retreat(
+                session,
+                engine.state.countries,
+                engine.state.tiles,
+                engine.state.scenario_id,
+                units=engine.state.units,
+            )
+        )
         if session["participants"] == [cid] or (
                 needs_confirmation and cid not in session.get("repair_confirmations", [])):
             engine.combat_finalize(tid, country_id=cid)
@@ -396,8 +456,33 @@ def _step(engine, cid, on_offline=None, defer=None):
                     if candidates:
                         size, target_uid = max(candidates)
                         engine.deploy_add_to_unit(cid, tid, target_uid, _take(group, MAX_UNIT_SIZE - size))
-                    else:
+                    elif available_command_tokens(cid, branch, state.units) > 0:
                         engine.deploy_create_unit(cid, tid, _take(group, MAX_UNIT_SIZE))
+                    else:
+                        # Rulebook p. 20 Step 2.5: try merging same-branch stacks elsewhere first to free a token.
+                        freed = False
+                        by_tile: dict[str, list[tuple[int, str]]] = {}
+                        for (owner, uid), u in state.units.items():
+                            total = sum(u.strength.values())
+                            if owner == cid and u.unit_type == branch and total > 0 and not u.is_carrier_air:
+                                by_tile.setdefault(u.tile_id, []).append((total, uid))
+                        for items in by_tile.values():
+                            if len(items) < 2:
+                                continue
+                            items.sort(key=lambda pair: (-pair[0], pair[1]))
+                            for i, (dst_size, dst_uid) in enumerate(items):
+                                for src_size, src_uid in reversed(items[i + 1:]):
+                                    if dst_size + src_size <= MAX_UNIT_SIZE:
+                                        engine.merge_units(cid, src_uid, dst_uid)
+                                        freed = True
+                                        break
+                                if freed:
+                                    break
+                            if freed:
+                                break
+                        if not freed:
+                            cheapest = min((k for k, n in group.items() if n), key=lambda k: _TROOP_VALUE.get(k, 0))
+                            engine.destroy_pending_deployment(cid, tid, cheapest)
                 return
         by_tile_branch: dict[tuple[str, object], list[tuple[int, str]]] = {}
         for (owner, uid), u in state.units.items():

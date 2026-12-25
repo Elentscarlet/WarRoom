@@ -1,4 +1,5 @@
 import re
+from collections.abc import Mapping, Set as AbstractSet
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -23,6 +24,74 @@ _TROOPS_BY_UNIT_TYPE = {
     UnitType.NAVY: frozenset({"BB", "CV", "CR", "SS"}),
     UnitType.AIR_FORCE: frozenset({"ftr", "bmr"}),
 }
+
+# Official War Room per-nation Command Token caps (Land / Air / Naval; total = 175).
+COMMAND_TOKEN_LIMITS: dict[str, dict[UnitType, int]] = {
+    "JPN": {UnitType.ARMY: 21, UnitType.AIR_FORCE: 9, UnitType.NAVY: 9},
+    "UK": {UnitType.ARMY: 15, UnitType.AIR_FORCE: 8, UnitType.NAVY: 9},
+    "GER": {UnitType.ARMY: 15, UnitType.AIR_FORCE: 8, UnitType.NAVY: 6},
+    "USA": {UnitType.ARMY: 12, UnitType.AIR_FORCE: 9, UnitType.NAVY: 8},
+    "SOV": {UnitType.ARMY: 12, UnitType.AIR_FORCE: 6, UnitType.NAVY: 3},
+    "ITA": {UnitType.ARMY: 8, UnitType.AIR_FORCE: 5, UnitType.NAVY: 4},
+    "CHN": {UnitType.ARMY: 8, UnitType.AIR_FORCE: 0, UnitType.NAVY: 0},
+}
+
+UNIT_TYPE_LABELS_ZH: dict[UnitType, str] = {
+    UnitType.ARMY: "陆军",
+    UnitType.AIR_FORCE: "空军",
+    UnitType.NAVY: "海军",
+}
+
+
+def command_token_limit(country_id: str, unit_type: UnitType) -> int:
+    limits = COMMAND_TOKEN_LIMITS.get(country_id)
+    if limits is None:
+        return 99
+    return limits.get(unit_type, 0)
+
+
+def active_command_counts(
+    country_id: str,
+    units: Mapping[tuple[str, str], "Unit"],
+    *,
+    exclude_keys: AbstractSet[tuple[str, str]] = frozenset(),
+) -> dict[UnitType, int]:
+    counts = {UnitType.ARMY: 0, UnitType.AIR_FORCE: 0, UnitType.NAVY: 0}
+    for (owner, uid), unit in units.items():
+        if owner != country_id or unit.is_carrier_air or (owner, uid) in exclude_keys:
+            continue
+        if sum(int(v) for v in unit.strength.values() if int(v) > 0) > 0:
+            counts[unit.unit_type] = counts.get(unit.unit_type, 0) + 1
+    return counts
+
+
+def available_command_tokens(
+    country_id: str,
+    unit_type: UnitType,
+    units: Mapping[tuple[str, str], "Unit"],
+    *,
+    exclude_keys: AbstractSet[tuple[str, str]] = frozenset(),
+) -> int:
+    limit = command_token_limit(country_id, unit_type)
+    used = active_command_counts(country_id, units, exclude_keys=exclude_keys).get(unit_type, 0)
+    return max(0, limit - used)
+
+
+def command_token_status(
+    country_id: str,
+    units: Mapping[tuple[str, str], "Unit"],
+    *,
+    exclude_keys: AbstractSet[tuple[str, str]] = frozenset(),
+) -> dict[str, dict[str, int]]:
+    counts = active_command_counts(country_id, units, exclude_keys=exclude_keys)
+    return {
+        ut.value: {
+            "used": counts[ut],
+            "limit": (lim := command_token_limit(country_id, ut)),
+            "available": max(0, lim - counts[ut]),
+        }
+        for ut in (UnitType.ARMY, UnitType.AIR_FORCE, UnitType.NAVY)
+    }
 
 
 @dataclass
@@ -61,6 +130,7 @@ class Unit:
     strength: dict[str, int]
     used: bool
     is_carrier_air: bool = False
+    dived: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or re.fullmatch(r"[0-9]{1,3}", self.id) is None:

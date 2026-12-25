@@ -8,19 +8,23 @@ from random import choice, shuffle
 from ..scenarios import DEFAULT_SCENARIO, load_setup
 from .combat_session import (
     _apply_bomb_token,
+    _sub_retreat_has_command_token,
     assign_bombing_die as _assign_bombing_die,
     assign_combat_hit as _assign_combat_hit,
     confirm_combat_session as _confirm_combat_session,
     countries_needing_repair_decision as _countries_needing_repair_decision,
+    countries_needing_sub_retreat as _countries_needing_sub_retreat,
     decline_combat_escort as _decline_combat_escort,
+    extract_retreating_subs as _extract_retreating_subs,
     open_combat_session as _open_combat_session,
     repair_combat_unit as _repair_combat_unit,
     roll_or_advance_combat as _roll_or_advance_combat,
     set_combat_stances as _set_combat_stances,
+    set_sub_retreat as _set_sub_retreat,
     tally_surviving_units as _tally_surviving_units,
 )
 from .economy import settle_economy as _settle_economy
-from .models import CountryStatus, Resources, Unit, UnitType
+from .models import CountryStatus, Resources, Unit, UnitType, available_command_tokens, command_token_limit
 from .movement import (
     RESTORE_TO,
     apply_neutral_entry,
@@ -57,6 +61,7 @@ from .production import (
     validate_production_order as _validate_production_order,
 )
 from .refit import (
+    can_deploy_troop_now,
     deploy_add_to_unit as _deploy_add_to_unit,
     deploy_create_unit as _deploy_create_unit,
     deployment_excess,
@@ -411,12 +416,16 @@ class GameEngine:
         }
         c_deps = next_deps.get(country_id, {})
         t_deps = c_deps.get(tile_id, {})
-        if self._state.round_state.phase != Phase.REFIT_DEPLOY or not deployment_excess(
-            self._state.tiles.get(tile_id), t_deps
-        ):
-            raise ValueError("当前没有因轰炸超额的待部署单位。")
+        if self._state.round_state.phase != Phase.REFIT_DEPLOY:
+            raise ValueError("当前不是整补部署阶段。")
         if t_deps.get(troop, 0) <= 0:
             raise ValueError("该兵种没有待部署单位。")
+        is_bomb_excess = bool(deployment_excess(self._state.tiles.get(tile_id), t_deps))
+        is_token_blocked = (not is_bomb_excess) and (
+            not can_deploy_troop_now(country_id, tile_id, troop, self._state.units, self._state.tiles)
+        )
+        if not is_bomb_excess and not is_token_blocked:
+            raise ValueError("当前没有因轰炸超额或指挥兵牌耗尽而无法部署的单位。")
         t_deps[troop] -= 1
         if not t_deps[troop]:
             del t_deps[troop]
@@ -424,15 +433,22 @@ class GameEngine:
             del c_deps[tile_id]
         if not c_deps:
             del next_deps[country_id]
-        losses = dict(self._state.round_casualties)
-        row = dict(losses.get(country_id, {}))
-        row[troop] = row.get(troop, 0) + 1
-        losses[country_id] = row
-        self._state = replace(
-            self._state, version=self._state.version + 1,
-            pending_deployments=next_deps, round_casualties=losses,
-            battle_reports=_record_bomb_excess(self._state, tile_id, country_id, troop),
-        )
+        if is_bomb_excess:
+            losses = dict(self._state.round_casualties)
+            row = dict(losses.get(country_id, {}))
+            row[troop] = row.get(troop, 0) + 1
+            losses[country_id] = row
+            self._state = replace(
+                self._state, version=self._state.version + 1,
+                pending_deployments=next_deps, round_casualties=losses,
+                battle_reports=_record_bomb_excess(self._state, tile_id, country_id, troop),
+            )
+        else:
+            # Rulebook p. 20 Step 2.5: excess units destroyed for lack of Command Tokens do NOT go to Casualty List.
+            self._state = replace(
+                self._state, version=self._state.version + 1,
+                pending_deployments=next_deps,
+            )
         return self._state
 
     def _sweep_unguarded_transports(
@@ -446,7 +462,7 @@ class GameEngine:
         on_tile = [
             (key, u)
             for key, u in next_units.items()
-            if u.tile_id == sea_tile_id and sum(u.strength.values()) > 0
+            if u.tile_id == sea_tile_id and not u.dived and sum(u.strength.values()) > 0
         ]
         transports = [(key, u) for key, u in on_tile if u.unit_type == UnitType.ARMY]
         if not transports:
@@ -531,7 +547,7 @@ class GameEngine:
         }
         for key, unit in self._state.units.items():
             cid, uid = key
-            if unit.tile_id != tile_id or (tile.is_sea and unit.unit_type == UnitType.ARMY):
+            if unit.tile_id != tile_id or unit.dived or (tile.is_sea and unit.unit_type == UnitType.ARMY):
                 next_units[key] = unit
                 continue
             if sum(unit.strength.values()) > 0:
@@ -572,6 +588,71 @@ class GameEngine:
                     unit_ids=[u for u in country.unit_ids if u not in removed_ids],
                 )
 
+        if tile.is_sea and session:
+            by_cid_entries: dict[str, list[dict]] = {}
+            for entry in _extract_retreating_subs(session):
+                by_cid_entries.setdefault(entry["country_id"], []).append(entry)
+            retreats_by_dest: dict[tuple[str, str], int] = {}
+            for r_cid, entries in by_cid_entries.items():
+                total_retreat = sum(int(e["count"]) for e in entries)
+                needed_chunks = (total_retreat + 7) // 8
+                freed_fleets = 0
+                for e in entries:
+                    u = next_units.get((r_cid, e["unit_id"]))
+                    if u is not None and u.tile_id == tile_id:
+                        rem_other = sum(v for k, v in u.strength.items() if k != "SS")
+                        rem_ss = max(0, int(u.strength.get("SS", 0)) - int(e["count"]))
+                        if rem_other + rem_ss == 0:
+                            freed_fleets += 1
+                if available_command_tokens(r_cid, UnitType.NAVY, next_units) + freed_fleets < needed_chunks:
+                    continue
+                for entry in entries:
+                    r_uid = entry["unit_id"]
+                    dest = entry["dest_tile_id"]
+                    cnt = int(entry["count"])
+                    orig_key = (r_cid, r_uid)
+                    orig_unit = next_units.get(orig_key)
+                    if orig_unit is None or orig_unit.tile_id != tile_id:
+                        continue
+                    take = min(cnt, int(orig_unit.strength.get("SS", 0)))
+                    if take <= 0:
+                        continue
+                    updated_str = dict(orig_unit.strength)
+                    rem_ss = updated_str.get("SS", 0) - take
+                    if rem_ss > 0:
+                        updated_str["SS"] = rem_ss
+                    else:
+                        updated_str.pop("SS", None)
+                    if sum(updated_str.values()) > 0:
+                        next_units[orig_key] = replace(orig_unit, strength=updated_str)
+                    else:
+                        next_units.pop(orig_key, None)
+                        c_obj = next_countries.get(r_cid)
+                        if c_obj is not None:
+                            next_countries[r_cid] = replace(
+                                c_obj, unit_ids=[u for u in c_obj.unit_ids if u != r_uid]
+                            )
+                    retreats_by_dest[(r_cid, dest)] = retreats_by_dest.get((r_cid, dest), 0) + take
+            for (r_cid, dest), total_ss in retreats_by_dest.items():
+                c_obj = next_countries.get(r_cid)
+                if c_obj is None:
+                    continue
+                remaining_ss = total_ss
+                while remaining_ss > 0:
+                    chunk = min(8, remaining_ss)
+                    new_uid = _next_unit_id(c_obj)
+                    next_units[(r_cid, new_uid)] = Unit(
+                        id=new_uid,
+                        tile_id=dest,
+                        unit_type=UnitType.NAVY,
+                        strength={"SS": chunk},
+                        used=True,
+                        dived=True,
+                    )
+                    c_obj = replace(c_obj, unit_ids=[*c_obj.unit_ids, new_uid])
+                    next_countries[r_cid] = c_obj
+                    remaining_ss -= chunk
+
         if tile.is_sea:
             self._sweep_unguarded_transports(
                 tile_id, next_units, next_countries, next_casualties
@@ -580,7 +661,7 @@ class GameEngine:
         present = list({
             cid
             for (cid, _), u in next_units.items()
-            if u.tile_id == tile_id and sum(u.strength.values()) > 0
+            if u.tile_id == tile_id and not u.dived and sum(u.strength.values()) > 0
         })
         has_conflict = any(
             _are_enemies(present[i], present[j], pact_active=self._state.pact_active)
@@ -690,6 +771,7 @@ class GameEngine:
             cid
             for (cid, _), u in next_units.items()
             if u.tile_id == tile_id
+            and not u.dived
             and u.unit_type == UnitType.NAVY
             and sum(u.strength.values()) > 0
         })
@@ -931,6 +1013,10 @@ class GameEngine:
                 self._sweep_unguarded_transports(
                     tid, next_units, next_countries, next_casualties
                 )
+        next_units = {
+            k: (replace(u, dived=False) if u.dived else u)
+            for k, u in next_units.items()
+        }
         next_tiles = _update_conflict_markers(
             self._state.tiles,
             next_units,
@@ -1466,6 +1552,9 @@ class GameEngine:
             uid = mobilized.get(tile_id)
             if count:
                 if uid is None:
+                    if available_command_tokens("CHN", UnitType.ARMY, units) <= 0:
+                        lim = command_token_limit("CHN", UnitType.ARMY)
+                        raise ValueError(f"CHN 陆军指挥兵牌已达上限（{lim}/{lim}），无法新建动员部队。")
                     uid = _next_unit_id(china)
                     mobilized[tile_id] = uid
                     china = replace(china, unit_ids=[*china.unit_ids, uid])
@@ -1827,12 +1916,52 @@ class GameEngine:
             self._state.countries,
             self._state.tiles,
         )
+        # If repairing a ship means the fleet no longer frees a Naval Command Token, clear any invalid sub retreat.
+        if (
+            next_session.get("is_sea")
+            and country_id in next_session.get("escaped_sub_retreats", {})
+            and not _sub_retreat_has_command_token(next_session, country_id, self._state.units)
+        ):
+            retreats = dict(next_session.get("escaped_sub_retreats", {}))
+            retreats.pop(country_id, None)
+            next_session = dict(next_session)
+            next_session["escaped_sub_retreats"] = retreats
+            next_session["tokens"] = [
+                ({**t, "retreat_to": None} if t.get("country_id") == country_id and t.get("troop") == "SS" else t)
+                for t in next_session.get("tokens", [])
+            ]
         next_sessions = dict(self._state.combat_sessions)
         next_sessions[tile_id] = next_session
         self._state = replace(
             self._state,
             version=self._state.version + 1,
             countries=next_countries,
+            combat_sessions=next_sessions,
+        )
+        return self._state
+
+    def combat_retreat_sub(
+        self, country_id: str, tile_id: str, dest_tile_id: str
+    ) -> MatchState:
+        session = self._state.combat_sessions.get(tile_id)
+        if session is None:
+            raise ValueError(f"No active combat session on {tile_id!r}.")
+        if session.get("controller_candidates"):
+            raise ValueError("战斗已进入归属选择阶段，不能再调整潜艇撤离。")
+        next_session = _set_sub_retreat(
+            session,
+            country_id,
+            dest_tile_id,
+            self._state.countries,
+            self._state.tiles,
+            self._state.scenario_id,
+            units=self._state.units,
+        )
+        next_sessions = dict(self._state.combat_sessions)
+        next_sessions[tile_id] = next_session
+        self._state = replace(
+            self._state,
+            version=self._state.version + 1,
             combat_sessions=next_sessions,
         )
         return self._state
@@ -1851,7 +1980,19 @@ class GameEngine:
                 raise ValueError("只有胜方参战国中行动顺位最靠前的玩家可以分配领土和勋章。")
         elif session.get("allocation_participants"):
             raise ValueError("等待胜方分配领土和勋章。")
-        needed = _countries_needing_repair_decision(session, self._state.countries)
+        repair_needed = _countries_needing_repair_decision(session, self._state.countries)
+        sub_needed = (
+            _countries_needing_sub_retreat(
+                session,
+                self._state.countries,
+                self._state.tiles,
+                self._state.scenario_id,
+                units=self._state.units,
+            )
+            if country_id is not None
+            else []
+        )
+        needed = list(dict.fromkeys([*repair_needed, *sub_needed]))
         rep_confs = list(session.get("repair_confirmations", []))
         if country_id is not None:
             if country_id not in session.get("participants", []):

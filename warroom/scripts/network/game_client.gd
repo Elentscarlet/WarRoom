@@ -274,6 +274,17 @@ func combat_repair_unit(
 	})
 
 
+func combat_retreat_sub(
+	country_id: String, tile_id: String, dest_tile_id: String
+) -> void:
+	_send_or_queue({
+		"type": "combat_retreat_sub",
+		"country_id": country_id,
+		"tile_id": tile_id,
+		"dest_tile_id": dest_tile_id,
+	})
+
+
 func combat_finalize(tile_id: String, country_id: String = "", controller: String = "", medals: Array = []) -> void:
 	var msg := {"type": "combat_finalize", "tile_id": tile_id, "country_id": country_id}
 	if not controller.is_empty():

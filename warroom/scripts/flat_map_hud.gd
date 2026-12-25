@@ -96,6 +96,7 @@ var _player_stockpile: HBoxContainer
 var _player_income_row: HBoxContainer
 var _stockpile_amounts: Dictionary = {}
 var _income_amounts: Dictionary = {}
+var _command_tokens_lbl: Label
 var _turn_order_title: Label
 var _selected_info: Dictionary = {}
 var _hovered_info: Dictionary = {}
@@ -378,6 +379,8 @@ func _ready() -> void:
 				_map.combat_assign_bombing_die(str(payload["country_id"]), str(payload["tile_id"]), str(payload["target_kind"]), str(payload["target_key"]), str(payload["color"]), str(payload.get("die_id", "")))
 			"repair":
 				_map.combat_repair_unit(str(payload["country_id"]), str(payload["tile_id"]), str(payload["troop"]), str(payload["stance"]), str(payload["resource"]))
+			"retreat_sub":
+				_map.combat_retreat_sub(str(payload["country_id"]), str(payload["tile_id"]), str(payload["dest_tile_id"]))
 			"finalize":
 				_map.combat_finalize(str(payload["tile_id"]), str(payload.get("country_id", "")))
 	)
@@ -1912,9 +1915,13 @@ func _refresh_orders_list() -> void:
 			var pin_v: Variant = _map.movement_pin_info.get(str(index), null) if _map != null else null
 			var pin_tip: String = ""
 			if pin_v is Dictionary:
-				var ml: int = int((pin_v as Dictionary).get("must_leave", 0))
+				var pin_d: Dictionary = pin_v as Dictionary
+				var ml: int = int(pin_d.get("must_leave", 0))
 				if ml > 0:
-					pin_tip = "（被压制，需留守 %d 单位）" % ml
+					if bool(pin_d.get("no_command_token", false)):
+						pin_tip = "（被压制需留守 %d 单位，但该军种兵牌已满，执行将被取消）" % ml
+					else:
+						pin_tip = "（被压制，需留守 %d 单位）" % ml
 			exec_btn.tooltip_text = ("优先执行此指令" + pin_tip) if can_act_row else "等待对应回合玩家"
 			exec_btn.custom_minimum_size = Vector2(40.0, 22.0)
 			exec_btn.mouse_default_cursor_shape = Control.CURSOR_ARROW if exec_btn.disabled else Control.CURSOR_POINTING_HAND
@@ -2256,6 +2263,28 @@ func _refresh_stockpile(country_id: String) -> void:
 		var inc_val: int = int(income.get(rkey, 0))
 		inc_lbl.text = "+%d" % inc_val
 		inc_lbl.add_theme_color_override("font_color", Color("8ce99a") if inc_val > 0 else MUTED_COLOR)
+	if _command_tokens_lbl != null and _map.has_method("get_command_tokens"):
+		var ct: Dictionary = _map.get_command_tokens(country_id)
+		if ct.is_empty():
+			_command_tokens_lbl.text = ""
+		else:
+			var a_info: Variant = ct.get("army", {})
+			var f_info: Variant = ct.get("air_force", {})
+			var n_info: Variant = ct.get("navy", {})
+			var a_u: int = int(a_info.get("used", 0)) if a_info is Dictionary else 0
+			var a_l: int = int(a_info.get("limit", 0)) if a_info is Dictionary else 0
+			var f_u: int = int(f_info.get("used", 0)) if f_info is Dictionary else 0
+			var f_l: int = int(f_info.get("limit", 0)) if f_info is Dictionary else 0
+			var n_u: int = int(n_info.get("used", 0)) if n_info is Dictionary else 0
+			var n_l: int = int(n_info.get("limit", 0)) if n_info is Dictionary else 0
+			_command_tokens_lbl.text = "｜ 兵牌 陆%d/%d 空%d/%d 海%d/%d" % [a_u, a_l, f_u, f_l, n_u, n_l]
+			var any_full: bool = (a_l > 0 and a_u >= a_l) or (f_l > 0 and f_u >= f_l) or (n_l > 0 and n_u >= n_l)
+			_command_tokens_lbl.add_theme_color_override("font_color", Color("ffd43b") if any_full else MUTED_COLOR)
+			_command_tokens_lbl.tooltip_text = "指挥兵牌（已用/上限）：陆军 %d/%d（余%d），空军 %d/%d（余%d），海军 %d/%d（余%d）。达上限后无法新建或拆分同军种部队。" % [
+				a_u, a_l, maxi(0, a_l - a_u),
+				f_u, f_l, maxi(0, f_l - f_u),
+				n_u, n_l, maxi(0, n_l - n_u),
+			]
 
 
 func _refresh_turn_order_slots() -> void:
@@ -2384,6 +2413,11 @@ func _add_stockpile(parent: HBoxContainer) -> void:
 		val_lbl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 		item.add_child(val_lbl)
 		_income_amounts[rk] = val_lbl
+
+	_command_tokens_lbl = _label("", 11, MUTED_COLOR)
+	_command_tokens_lbl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_command_tokens_lbl.mouse_filter = Control.MOUSE_FILTER_PASS
+	_player_income_row.add_child(_command_tokens_lbl)
 
 
 func _process(delta: float) -> void:
@@ -3900,7 +3934,21 @@ func _show_split_unit_dialog(unit: Dictionary) -> void:
 	vbox.add_theme_constant_override("separation", 8)
 	_split_dialog.add_child(vbox)
 
+	var cid_split: String = str(unit.get("country_id", ""))
+	var utype_split: String = str(unit.get("unit_type", ""))
+	var is_carrier_split: bool = bool(unit.get("is_carrier_air", false))
+	var split_token_avail := 1
+	var split_token_limit := 0
+	if not is_carrier_split and _map.has_method("get_command_tokens"):
+		var ct_map: Dictionary = _map.get_command_tokens(cid_split)
+		var ct_entry: Variant = ct_map.get(utype_split, null)
+		if ct_entry is Dictionary:
+			split_token_avail = int(ct_entry.get("available", 1))
+			split_token_limit = int(ct_entry.get("limit", 0))
+
 	vbox.add_child(_label("拆分部队 #%s（总兵力 %d）" % [uid, total], 14, TITLE_COLOR))
+	if split_token_avail <= 0:
+		vbox.add_child(_label("该军种指挥兵牌已达上限（%d/%d），无法拆分；请先合并同类部队腾出兵牌。" % [split_token_limit, split_token_limit], 11, Color("ff8787")))
 
 	var cols := HBoxContainer.new()
 	cols.add_theme_constant_override("separation", 12)
@@ -4000,7 +4048,7 @@ func _show_split_unit_dialog(unit: Dictionary) -> void:
 			var rl := _label("%s: %d" % [t_name, rc], 12, TEXT_COLOR)
 			rl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			rrow.add_child(rl)
-		ok_btn.disabled = (l_sum < 1 or r_sum < 1 or l_sum > 8 or r_sum > 8)
+		ok_btn.disabled = (split_token_avail <= 0 or l_sum < 1 or r_sum < 1 or l_sum > 8 or r_sum > 8)
 	rebuild_cols[0].call()
 
 
@@ -4928,6 +4976,7 @@ func _render_refit_deployments(my_cid: String, deps_c: Dictionary) -> void:
 		return
 
 	_orders_list.add_child(_label("2. 部署单位（新建番号或加入已有部队，上限8）：", 11, Color("ffd43b")))
+	var cmd_tokens_map: Dictionary = _map.get_command_tokens(my_cid) if _map.has_method("get_command_tokens") else {}
 	var troop_names := {"inf": "步兵", "art": "炮兵", "arm": "坦克", "ftr": "战斗机", "bmr": "轰炸机", "SS": "潜艇", "CR": "巡洋", "CV": "航母", "BB": "战列"}
 	for tid_key in deps_c:
 		var tid: String = str(tid_key)
@@ -4975,12 +5024,19 @@ func _render_refit_deployments(my_cid: String, deps_c: Dictionary) -> void:
 				)
 				row.add_child(scrap)
 				continue
+			var ct_info: Variant = cmd_tokens_map.get(req_utype, null)
+			var ct_avail: int = int(ct_info.get("available", 1)) if ct_info is Dictionary else 1
+			var ct_lim: int = int(ct_info.get("limit", 0)) if ct_info is Dictionary else 0
+
 			var new_btn := Button.new()
 			var batch := mini(cnt, 8)
-			new_btn.text = "建新(%d)" % batch
+			new_btn.text = "建新(%d)" % batch if ct_avail > 0 else "无兵牌"
+			new_btn.disabled = (ct_avail <= 0)
 			new_btn.custom_minimum_size = Vector2(56.0, 20.0)
 			new_btn.add_theme_font_size_override("font_size", 10)
-			if req_utype == "navy" and not port_seas.is_empty():
+			if ct_avail <= 0:
+				new_btn.tooltip_text = "该军种指挥兵牌已达上限（%d/%d），请先并入已有编队或合并其他编队腾牌" % [ct_lim, ct_lim]
+			elif req_utype == "navy" and not port_seas.is_empty():
 				new_btn.tooltip_text = "在港口相邻海域 %s 新建海军编队" % port_seas[0]
 			new_btn.pressed.connect(func() -> void:
 				_map.deploy_create_unit(tid, {tk: batch})
@@ -4988,6 +5044,7 @@ func _render_refit_deployments(my_cid: String, deps_c: Dictionary) -> void:
 			row.add_child(new_btn)
 
 			var candidate_units: Array[Dictionary] = existing_sea_units if req_utype == "navy" else existing_units
+			var has_add_target := false
 			for eu in candidate_units:
 				if str(eu.get("unit_type", "")) != req_utype:
 					continue
@@ -4995,6 +5052,7 @@ func _render_refit_deployments(my_cid: String, deps_c: Dictionary) -> void:
 				for v in eu.get("strength", {}).values():
 					eu_total += int(v)
 				if eu_total < 8:
+					has_add_target = true
 					var euid := str(eu.get("id", ""))
 					var add_btn := Button.new()
 					add_btn.text = "入#%s" % euid
@@ -5007,6 +5065,17 @@ func _render_refit_deployments(my_cid: String, deps_c: Dictionary) -> void:
 					)
 					row.add_child(add_btn)
 					break
+			if ct_avail <= 0 and not has_add_target:
+				var scrap_ct := Button.new()
+				scrap_ct.text = "销毁1(无牌)"
+				scrap_ct.custom_minimum_size = Vector2(68.0, 20.0)
+				scrap_ct.add_theme_font_size_override("font_size", 10)
+				scrap_ct.tooltip_text = "无可用指挥兵牌且无空位编队：按规则销毁 1 个单位（不计入伤亡表）"
+				scrap_ct.pressed.connect(func() -> void:
+					scrap_ct.disabled = true
+					_map.destroy_pending_deployment(my_cid, tid, tk)
+				)
+				row.add_child(scrap_ct)
 
 
 func _render_production_panel() -> void:

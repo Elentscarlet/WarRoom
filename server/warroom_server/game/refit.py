@@ -2,7 +2,15 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import replace
 
-from .models import Country, Tile, Unit, UnitType
+from .models import (
+    Country,
+    Tile,
+    Unit,
+    UnitType,
+    UNIT_TYPE_LABELS_ZH,
+    available_command_tokens,
+    command_token_limit,
+)
 from .movement import (
     allied_restrictions,
     are_enemies,
@@ -246,6 +254,10 @@ def split_unit(
         if cnt - cleaned_split.get(troop, 0) > 0
     }
     country = countries[country_id]
+    if not src.is_carrier_air and available_command_tokens(country_id, src.unit_type, units) <= 0:
+        lim = command_token_limit(country_id, src.unit_type)
+        lbl = UNIT_TYPE_LABELS_ZH.get(src.unit_type, src.unit_type.value)
+        raise ValueError(f"{country_id} {lbl}指挥兵牌已达上限（{lim}/{lim}），无法拆分；请先合并同类部队腾出兵牌。")
     new_id = _next_unit_id(country)
     new_unit = Unit(
         id=new_id,
@@ -320,6 +332,31 @@ def naval_deploy_sea_tiles(tile_id: str, tiles: Mapping[str, Tile]) -> list[str]
     return sea_ids
 
 
+def can_deploy_troop_now(
+    country_id: str,
+    tile_id: str,
+    troop: str,
+    units: Mapping[tuple[str, str], Unit],
+    tiles: Mapping[str, Tile] | None = None,
+) -> bool:
+    """Return False when neither a free Command Token nor an existing <8 stack can accept troop."""
+    branch = _unit_type_for_troop(troop)
+    if available_command_tokens(country_id, branch, units) > 0:
+        return True
+    if branch == UnitType.NAVY and tiles is not None:
+        valid_tiles = set(naval_deploy_sea_tiles(tile_id, tiles))
+    else:
+        valid_tiles = {tile_id}
+    return any(
+        owner == country_id
+        and u.unit_type == branch
+        and not u.is_carrier_air
+        and u.tile_id in valid_tiles
+        and 0 < _unit_total_strength(u) < MAX_UNIT_SIZE
+        for (owner, _), u in units.items()
+    )
+
+
 def deploy_create_unit(
     round_state: RoundState,
     countries: Mapping[str, Country],
@@ -361,6 +398,12 @@ def deploy_create_unit(
         raise ValueError("Deployment strength must be positive.")
     if sum(cleaned.values()) > MAX_UNIT_SIZE:
         raise ValueError(f"Deployed unit exceeds max size {MAX_UNIT_SIZE}.")
+    if available_command_tokens(country_id, inferred_type, units) <= 0:
+        lim = command_token_limit(country_id, inferred_type)
+        lbl = UNIT_TYPE_LABELS_ZH.get(inferred_type, inferred_type.value)
+        raise ValueError(
+            f"{country_id} {lbl}指挥兵牌已达上限（{lim}/{lim}），无法新建部队；请先并入已有编队、合并部队腾出兵牌，或销毁无法部署的单位。"
+        )
 
     for troop, cnt in cleaned.items():
         tile_deps[troop] -= cnt

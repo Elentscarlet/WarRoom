@@ -2,7 +2,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
-from .models import Country, Tile, Unit, UnitType
+from .models import Country, Tile, Unit, UnitType, available_command_tokens
 from .phases import Phase, RoundState
 
 AXIS_COUNTRIES = frozenset({"GER", "ITA", "JPN"})
@@ -35,6 +35,8 @@ def update_conflict_markers(
     """Mark tiles that contain units from opposing warring sides as in_conflict."""
     countries_by_tile: dict[str, set[str]] = {}
     for (country_id, _), unit in units.items():
+        if unit.dived:
+            continue
         if ignore_used_air and unit.unit_type == UnitType.AIR_FORCE and unit.used:
             continue
         if _unit_total_strength(unit) > 0:
@@ -130,6 +132,27 @@ def can_cross_sea_passage(
                 continue
             return False
     return True
+
+
+def valid_sub_retreat_tiles(
+    tile_id: str,
+    country_id: str,
+    countries: Mapping[str, Country],
+    tiles: Mapping[str, Tile],
+    scenario_id: str = "",
+) -> list[str]:
+    """Return adjacent sea tiles reachable by an escaped (crash-dived) submarine."""
+    tile = tiles.get(tile_id)
+    if tile is None or not tile.is_sea:
+        return []
+    out: list[str] = []
+    for nid in tile.neighbor_ids:
+        ntile = tiles.get(nid)
+        if ntile is None or not ntile.is_sea or ntile.is_impassable:
+            continue
+        if can_cross_sea_passage(tile_id, nid, country_id, countries, tiles, scenario_id):
+            out.append(nid)
+    return sorted(out)
 
 
 # The map starts with these territories occupied, not controlled by their original nations.
@@ -467,6 +490,11 @@ def _execute_step_by_step(
             return "pinned_stopped", splits
 
         if must_leave > 0:
+            if available_command_tokens(country_id, unit.unit_type, units) <= 0:
+                if idx > 0:
+                    units[unit_key] = replace(unit, used=True)
+                    return "pinned_stopped", splits
+                return "cancelled_no_command_token", splits
             requested = leave_strength_req if idx == 0 else None
             if leave_by_tile is not None:
                 requested = leave_by_tile.get(unit.tile_id, requested)

@@ -131,7 +131,7 @@ def summarize(view, state, cid):
                 info["neutral_garrison"] = dict(tile.neutral_garrison)
         board[tid] = info
     fields = ("stockpile", "expected_income", "status", "stress", "pressure_limit",
-              "medals", "max_planning_orders")
+              "medals", "max_planning_orders", "command_tokens")
     return {
         "scenario": view["scenario_id"], "round": view["round_number"], "phase": view["phase"],
         "country": cid, "nations": {k: {f: c[f] for f in fields} for k, c in countries.items()},

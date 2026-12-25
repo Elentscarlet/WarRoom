@@ -2,7 +2,15 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 
 from .economy import expected_country_income
-from .models import Country, Resources, Tile, Unit, UnitType
+from .models import (
+    Country,
+    Resources,
+    Tile,
+    Unit,
+    UnitType,
+    available_command_tokens,
+    command_token_status,
+)
 from .movement import (
     ALLIED_COUNTRIES,
     AXIS_COUNTRIES,
@@ -92,6 +100,13 @@ class MatchState:
         view = dict(session)
         if session.get("allocation_participants"):
             view["allocation_actor"] = self.allocation_actor(session)
+        if session.get("stage") == "done" and session.get("is_sea"):
+            from .combat_session import escaped_sub_options
+            sub_opts = escaped_sub_options(
+                session, self.countries, self.tiles, self.scenario_id, units=self.units
+            )
+            if sub_opts:
+                view["escaped_sub_options"] = sub_opts
         return view
 
     def to_snapshot(self, viewer_player_id: str | None = None) -> dict:
@@ -251,6 +266,7 @@ class MatchState:
                     "strength": dict(unit.strength),
                     "used": unit.used,
                     "is_carrier_air": unit.is_carrier_air,
+                    "dived": unit.dived,
                 }
                 for (country_id, unit_id), unit in self.units.items()
             },
@@ -271,6 +287,11 @@ class MatchState:
                     "max_planning_orders": country.max_planning_orders,
                     "can_gain_oil": country.can_gain_oil,
                     "is_collapsed": country.is_collapsed,
+                    "command_tokens": command_token_status(
+                        country_id,
+                        self.units,
+                        exclude_keys=set(self.round_neutral_defense_units),
+                    ),
                 }
                 for country_id, country in self.countries.items()
             },
@@ -316,6 +337,9 @@ class MatchState:
                     "tile_id": unit.tile_id,
                     "to_tile_id": str(order.get("to_tile_id", "")),
                     "must_leave": must_leave,
+                    "no_command_token": available_command_tokens(
+                        active_cid, unit.unit_type, self.units
+                    ) <= 0,
                     "strength": {k: int(v) for k, v in unit.strength.items() if int(v) > 0},
                 }
         return info
@@ -400,7 +424,7 @@ def compute_pending_sea_raids(
         present_cids: set[str] = set()
         dice_count = 0
         for (uc, _), u in units.items():
-            if u.tile_id != sea_tid:
+            if u.tile_id != sea_tid or u.dived:
                 continue
             if u.unit_type not in (UnitType.AIR_FORCE, UnitType.NAVY):
                 continue

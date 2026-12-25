@@ -325,6 +325,7 @@ var _hits_box: HBoxContainer
 var _dice_scroll: ScrollContainer
 var _dice_bar: VBoxContainer
 var _repair_box: HBoxContainer
+var _sub_retreat_box: HFlowContainer
 var _sfx: Node
 var _reset_btn: Button
 var awaiting_ai_stances := false
@@ -533,6 +534,12 @@ func _ready() -> void:
 	_repair_box.add_theme_constant_override("separation", 6)
 	_repair_box.visible = false
 	cb_box.add_child(_repair_box)
+
+	_sub_retreat_box = HFlowContainer.new()
+	_sub_retreat_box.add_theme_constant_override("h_separation", 6)
+	_sub_retreat_box.add_theme_constant_override("v_separation", 4)
+	_sub_retreat_box.visible = false
+	cb_box.add_child(_sub_retreat_box)
 
 	var hdr := HBoxContainer.new()
 	hdr.add_theme_constant_override("separation", 6)
@@ -1415,6 +1422,7 @@ func _refresh_all() -> void:
 
 	# Sync slot controls
 	_refresh_repair_bar(stage, my_side)
+	_refresh_sub_retreat_bar(stage)
 	var all_toks: Array = _placements_by_tile.get(_current_tile_id, [])
 	var hit_target_side: String = ""
 	var hit_target_color: String = ""
@@ -2231,6 +2239,13 @@ func _pending_repair_countries(st_dict: Dictionary) -> Array[String]:
 			if int(sp.get("oil", 0)) + int(sp.get("iron", 0)) + int(sp.get("osr", 0)) > 0:
 				seen[cid] = true
 				out.append(cid)
+	var sub_opts_v: Variant = st_dict.get("escaped_sub_options", {})
+	if sub_opts_v is Dictionary:
+		for sub_cid_k in (sub_opts_v as Dictionary).keys():
+			var scid: String = str(sub_cid_k)
+			if not scid.is_empty() and not seen.has(scid) and not rep_confs.has(scid):
+				seen[scid] = true
+				out.append(scid)
 	return out
 
 
@@ -2307,6 +2322,73 @@ func _refresh_repair_bar(stage: String, _my_side: String) -> void:
 	_repair_box.add_child(mode_btn)
 
 
+func _refresh_sub_retreat_bar(stage: String) -> void:
+	if _sub_retreat_box == null:
+		return
+	for ch in _sub_retreat_box.get_children():
+		_sub_retreat_box.remove_child(ch)
+		ch.queue_free()
+
+	var st_dict: Dictionary = _combat_by_tile.get(_current_tile_id, {})
+	if stage != "done" or not _current_is_sea:
+		_sub_retreat_box.visible = false
+		return
+	var opts_v: Variant = st_dict.get("escaped_sub_options", {})
+	if not (opts_v is Dictionary) or (opts_v as Dictionary).is_empty():
+		_sub_retreat_box.visible = false
+		return
+	var opts: Dictionary = opts_v as Dictionary
+	var sub_cid: String = _active_repair_country(st_dict) if solo_hotseat else _my_country_id
+	if not opts.has(sub_cid):
+		_sub_retreat_box.visible = false
+		return
+	var rep_confs: Array = st_dict.get("repair_confirmations", [])
+	if multiplayer_mode and not solo_hotseat and rep_confs.has(sub_cid):
+		_sub_retreat_box.visible = false
+		return
+
+	var info: Dictionary = opts[sub_cid]
+	var cnt: int = int(info.get("count", 0))
+	var valid_tiles_v: Variant = info.get("valid_tiles", [])
+	var valid_tiles: Array = valid_tiles_v if valid_tiles_v is Array else []
+	if cnt <= 0 or valid_tiles.is_empty():
+		_sub_retreat_box.visible = false
+		return
+	var selected_tile: String = str(info.get("selected_tile", _current_tile_id))
+	var cname: String = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(sub_cid, sub_cid))
+
+	_sub_retreat_box.visible = true
+	var lbl := Label.new()
+	lbl.text = "[%s] %d 艘潜艇紧急下潜脱战（可无视压制撤往相邻海域，本轮不再触发新战斗/袭扰）:" % [cname, cnt]
+	lbl.add_theme_font_size_override("font_size", 11)
+	lbl.add_theme_color_override("font_color", Color("74c0fc"))
+	_sub_retreat_box.add_child(lbl)
+
+	var choices: Array[String] = [_current_tile_id]
+	for vt in valid_tiles:
+		choices.append(str(vt))
+	for dest_tid in choices:
+		var is_stay: bool = (dest_tid == _current_tile_id)
+		var is_sel: bool = (dest_tid == selected_tile)
+		var btn := Button.new()
+		btn.text = ("留在原地 (%s)" % dest_tid if is_stay else "撤往 %s" % dest_tid) + (" ✓" if is_sel else "")
+		btn.custom_minimum_size = Vector2(96.0, 24.0)
+		btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		btn.add_theme_font_size_override("font_size", 11)
+		btn.add_theme_color_override("font_color", Color("ffd43b") if is_sel else TEXT_COLOR)
+		var target_dest: String = dest_tid
+		var target_cid: String = sub_cid
+		btn.pressed.connect(func() -> void:
+			server_combat_action.emit("retreat_sub", {
+				"country_id": target_cid,
+				"tile_id": _current_tile_id,
+				"dest_tile_id": target_dest,
+			})
+			_play_sfx("ui_click")
+		)
+		_sub_retreat_box.add_child(btn)
+
+
 func _apply_single_server_session(tid: String, s: Dictionary, is_incremental: bool = false) -> void:
 	var was_full := is_tile_fully_confirmed(tid) if _confirmed_by_tile.has(tid) else false
 	var next_stage := str(s.get("stage", "setup"))
@@ -2345,6 +2427,7 @@ func _apply_single_server_session(tid: String, s: Dictionary, is_incremental: bo
 		"pending_black_bombing": s.get("pending_bombing_black", {"axis": 0, "allies": 0}),
 		"pending_escort_target": s.get("pending_escort_target", null),
 		"repair_confirmations": s.get("repair_confirmations", []),
+		"escaped_sub_options": s.get("escaped_sub_options", {}),
 		"allocation_actor": s.get("allocation_actor", ""),
 		"remaining_dice": s.get("remaining_dice", {"axis": 0, "allies": 0}),
 		"stage_total_dice": s.get("stage_total_dice", null),

@@ -3,8 +3,17 @@ from dataclasses import replace
 from random import choice
 
 from .economy import _production as _tile_production
-from .models import Country, CountryStatus, Resources, Tile, Unit, UnitType
-from .movement import AXIS_COUNTRIES, are_enemies
+from .models import (
+    Country,
+    CountryStatus,
+    Resources,
+    Tile,
+    Unit,
+    UnitType,
+    available_command_tokens,
+    command_token_limit,
+)
+from .movement import AXIS_COUNTRIES, are_enemies, valid_sub_retreat_tiles
 
 DICE_FACES: tuple[str, ...] = (
     "yellow", "yellow", "yellow", "yellow",
@@ -316,7 +325,7 @@ def open_combat_session(
     tokens: list[dict] = []
     participants: list[str] = []
     for (cid, uid), unit in sorted(units.items()):
-        if unit.tile_id != tile_id or sum(unit.strength.values()) <= 0:
+        if unit.tile_id != tile_id or unit.dived or sum(unit.strength.values()) <= 0:
             continue
         if tile.is_sea and unit.unit_type == UnitType.ARMY:
             continue
@@ -1137,6 +1146,155 @@ def countries_needing_repair_decision(
                 seen.add(cid)
                 need.append(cid)
     return need
+
+
+def _sub_retreat_has_command_token(
+    session: dict,
+    country_id: str,
+    units: Mapping[tuple[str, str], Unit] | None,
+) -> bool:
+    """Escaped sub retreat is allowed if free Naval Command Tokens + freed battle fleets cover it."""
+    if units is None:
+        return True
+    escaped_cnt = 0
+    navy_uids_in_battle: set[str] = set()
+    non_retreating_survivors_by_uid: dict[str, int] = {}
+    for tok in session.get("tokens", []):
+        if str(tok.get("country_id", "")) != country_id:
+            continue
+        troop = str(tok.get("troop", ""))
+        if troop not in ("BB", "CV", "CR", "SS"):
+            continue
+        uid = str(tok.get("unit_id", ""))
+        if not uid:
+            continue
+        navy_uids_in_battle.add(uid)
+        hp = int(tok.get("hp", 0))
+        max_hp = int(tok.get("max_hp", 0))
+        escaped = bool(tok.get("escaped", False))
+        if troop == "SS" and escaped and hp > 0:
+            escaped_cnt += 1
+        elif hp > 0 and (troop == "SS" or hp >= max_hp or hp > 1):
+            non_retreating_survivors_by_uid[uid] = non_retreating_survivors_by_uid.get(uid, 0) + 1
+    if escaped_cnt <= 0:
+        return False
+    freed = sum(1 for uid in navy_uids_in_battle if non_retreating_survivors_by_uid.get(uid, 0) == 0)
+    needed = (escaped_cnt + 7) // 8
+    return available_command_tokens(country_id, UnitType.NAVY, units) + freed >= needed
+
+
+def countries_needing_sub_retreat(
+    session: dict,
+    countries: Mapping[str, Country],
+    tiles: Mapping[str, Tile],
+    scenario_id: str = "",
+    units: Mapping[tuple[str, str], Unit] | None = None,
+) -> list[str]:
+    if session.get("stage") != "done" or not session.get("is_sea"):
+        return []
+    tid = str(session.get("tile_id", ""))
+    need: list[str] = []
+    seen: set[str] = set()
+    for tok in session.get("tokens", []):
+        cid = str(tok.get("country_id", ""))
+        if not cid or cid in seen:
+            continue
+        if tok.get("troop") == "SS" and bool(tok.get("escaped", False)) and int(tok.get("hp", 0)) > 0:
+            if valid_sub_retreat_tiles(tid, cid, countries, tiles, scenario_id) and _sub_retreat_has_command_token(
+                session, cid, units
+            ):
+                seen.add(cid)
+                need.append(cid)
+    return need
+
+
+def escaped_sub_options(
+    session: dict,
+    countries: Mapping[str, Country],
+    tiles: Mapping[str, Tile],
+    scenario_id: str = "",
+    units: Mapping[tuple[str, str], Unit] | None = None,
+) -> dict[str, dict]:
+    if session.get("stage") != "done" or not session.get("is_sea"):
+        return {}
+    tid = str(session.get("tile_id", ""))
+    counts: dict[str, int] = {}
+    selected: dict[str, str] = {}
+    for tok in session.get("tokens", []):
+        if tok.get("troop") == "SS" and bool(tok.get("escaped", False)) and int(tok.get("hp", 0)) > 0:
+            cid = str(tok.get("country_id", ""))
+            if not cid:
+                continue
+            counts[cid] = counts.get(cid, 0) + 1
+            if cid not in selected:
+                rt = tok.get("retreat_to")
+                selected[cid] = str(rt) if isinstance(rt, str) and rt else tid
+    out: dict[str, dict] = {}
+    for cid, cnt in counts.items():
+        valid = valid_sub_retreat_tiles(tid, cid, countries, tiles, scenario_id)
+        if valid and _sub_retreat_has_command_token(session, cid, units):
+            out[cid] = {
+                "count": cnt,
+                "valid_tiles": valid,
+                "selected_tile": selected.get(cid, tid),
+            }
+    return out
+
+
+def set_sub_retreat(
+    session: dict,
+    country_id: str,
+    dest_tile_id: str,
+    countries: Mapping[str, Country],
+    tiles: Mapping[str, Tile],
+    scenario_id: str = "",
+    units: Mapping[tuple[str, str], Unit] | None = None,
+) -> dict:
+    if session.get("stage") != "done" or not session.get("is_sea"):
+        raise ValueError("仅可在海战结算阶段选择紧急下潜潜艇的撤离海域。")
+    tid = str(session.get("tile_id", ""))
+    valid = valid_sub_retreat_tiles(tid, country_id, countries, tiles, scenario_id)
+    if dest_tile_id != tid and dest_tile_id not in valid:
+        raise ValueError(f"潜艇无法从 {tid} 撤离至 {dest_tile_id}。")
+    if dest_tile_id != tid and not _sub_retreat_has_command_token(session, country_id, units):
+        lim = command_token_limit(country_id, UnitType.NAVY)
+        raise ValueError(f"{country_id} 海军指挥兵牌已达上限（{lim}/{lim}），无法拆出独立潜艇编队撤离。")
+    next_session = dict(session)
+    next_tokens = [dict(t) for t in session.get("tokens", [])]
+    matched = 0
+    for tok in next_tokens:
+        if (
+            tok.get("country_id") == country_id
+            and tok.get("troop") == "SS"
+            and bool(tok.get("escaped", False))
+            and int(tok.get("hp", 0)) > 0
+        ):
+            tok["retreat_to"] = None if dest_tile_id == tid else dest_tile_id
+            matched += 1
+    if matched == 0:
+        raise ValueError("该国在当前海战中没有可撤离的紧急下潜潜艇。")
+    next_session["tokens"] = next_tokens
+    retreats = dict(session.get("escaped_sub_retreats", {}))
+    retreats[country_id] = dest_tile_id
+    next_session["escaped_sub_retreats"] = retreats
+    return next_session
+
+
+def extract_retreating_subs(session: dict) -> list[dict]:
+    """Return escaped submarine retreats chosen during post-battle debrief."""
+    tid = str(session.get("tile_id", ""))
+    grouped: dict[tuple[str, str, str], int] = {}
+    for tok in session.get("tokens", []):
+        if tok.get("troop") != "SS" or not bool(tok.get("escaped", False)) or int(tok.get("hp", 0)) <= 0:
+            continue
+        dest = tok.get("retreat_to")
+        if isinstance(dest, str) and dest and dest != tid:
+            key = (str(tok["country_id"]), str(tok["unit_id"]), dest)
+            grouped[key] = grouped.get(key, 0) + 1
+    return [
+        {"country_id": cid, "unit_id": uid, "dest_tile_id": dest, "count": cnt}
+        for (cid, uid, dest), cnt in grouped.items()
+    ]
 
 
 def tally_surviving_units(session: dict) -> list[dict]:

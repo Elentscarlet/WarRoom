@@ -303,6 +303,7 @@ var _country_stockpiles: Dictionary = {}
 var country_player_names: Dictionary = {}
 var _country_incomes: Dictionary = {}
 var _country_morale: Dictionary = {}
+var _country_command_tokens: Dictionary = {}
 var _game_client := GAME_CLIENT.new()
 
 var _labels_visible := true
@@ -635,6 +636,11 @@ func get_country_morale(country_id: String) -> Dictionary:
 	return _country_morale.get(country_id, {"status": "start", "stress": 0, "pressure_limit": 6, "medals": 0, "max_planning_orders": 9})
 
 
+func get_command_tokens(country_id: String) -> Dictionary:
+	var raw: Variant = _country_command_tokens.get(country_id, {})
+	return raw if raw is Dictionary else {}
+
+
 func get_max_planning_orders() -> int:
 	return int(get_country_morale(selected_country_id).get("max_planning_orders", MAX_PLANNING_ORDERS))
 
@@ -706,6 +712,13 @@ func combat_repair_unit(
 ) -> void:
 	if _game_client != null:
 		_game_client.combat_repair_unit(country_id, tile_id, troop, stance, resource)
+
+
+func combat_retreat_sub(
+	country_id: String, tile_id: String, dest_tile_id: String
+) -> void:
+	if _game_client != null:
+		_game_client.combat_retreat_sub(country_id, tile_id, dest_tile_id)
 
 
 func combat_finalize(tile_id: String, country_id: String = "", controller: String = "", medals: Array = []) -> void:
@@ -1186,6 +1199,9 @@ func _on_match_state_received(state: Dictionary) -> void:
 					"medals": int(entry.get("medals", 0)),
 					"max_planning_orders": int(entry.get("max_planning_orders", MAX_PLANNING_ORDERS)),
 				}
+				var raw_ct: Variant = entry.get("command_tokens", null)
+				if raw_ct is Dictionary:
+					_country_command_tokens[country_id] = raw_ct
 				if entry.get("tile_ids") is Array:
 					var fac: String = str(country_to_faction.get(str(country_id), str(country_id)))
 					for tid_val in entry["tile_ids"]:
@@ -2151,7 +2167,7 @@ func execute_movement_order(order_index: int, leave_strength: Dictionary = {}) -
 				for k in str_map.keys():
 					if int(str_map.get(k, 0)) > 0:
 						distinct_types += 1
-				if distinct_types >= 2:
+				if distinct_types >= 2 and not bool(p_info.get("no_command_token", false)):
 					pin_leave_choice_requested.emit(order_index, p_info)
 					return
 		_game_client.execute_movement_order(selected_country_id, order_index, leave_strength)

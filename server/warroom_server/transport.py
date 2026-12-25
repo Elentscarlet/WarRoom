@@ -1256,6 +1256,8 @@ class ClientSession:
             return self._handle_combat_assign_bombing_die(payload)
         if msg_type == "combat_repair_unit":
             return self._handle_combat_repair_unit(payload)
+        if msg_type == "combat_retreat_sub":
+            return self._handle_combat_retreat_sub(payload)
         if msg_type == "combat_finalize":
             return self._handle_combat_finalize(payload)
         raise ValueError(f"Unsupported message type: {msg_type!r}.")
@@ -2016,6 +2018,16 @@ class ClientSession:
             raise ValueError("Invalid combat_repair_unit payload.")
         eng = self._require_country_owner(cid)
         eng.combat_repair_unit(cid, tid, troop, stance, resource)
+        return self._snapshot_reply()
+
+    def _handle_combat_retreat_sub(self, payload: dict) -> dict:
+        cid = payload.get("country_id")
+        tid = payload.get("tile_id")
+        dest_tid = payload.get("dest_tile_id")
+        if not all(isinstance(x, str) and x for x in (cid, tid, dest_tid)):
+            raise ValueError("Invalid combat_retreat_sub payload.")
+        eng = self._require_country_owner(cid)
+        eng.combat_retreat_sub(cid, tid, dest_tid)
         return self._snapshot_reply()
 
     def _handle_combat_finalize(self, payload: dict) -> dict:

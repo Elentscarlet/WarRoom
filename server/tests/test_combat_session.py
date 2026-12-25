@@ -945,6 +945,154 @@ class CombatSessionP0Tests(unittest.TestCase):
         pending_blocked = eng.state._compute_pending_sea_raids()
         self.assertFalse(any(r["sea_tile_id"] == "A-8" for r in pending_blocked))
 
+    def test_escaped_sub_retreat_clears_conflict_skips_same_round_combat_and_surfaces_in_refit(self):
+        from warroom_server.game.save_load import deserialize_match_state, serialize_match_state
+        officers = self.setup.round_state.officers
+        eng = GameEngine.from_scenario(
+            {cid: "p1" for cid in self.countries},
+            officers,
+            scenario_path=self.sc,
+        )
+        # Put GER SS in A-8 vs UK BB, plus an adjacent sea tile with another UK fleet to verify dived immunity.
+        adj_sea = cs.valid_sub_retreat_tiles("A-8", "GER", eng.state.countries, eng.state.tiles, eng.state.scenario_id)[0]
+        tiles = dict(eng.state.tiles)
+        tiles["A-8"] = replace(tiles["A-8"], in_conflict=True, conflict_flipped=False)
+        units = {
+            ("GER", "11"): _unit_from(self.setup, "GER", UnitType.NAVY, "11", "A-8", {"SS": 1}),
+            ("UK", "12"): _unit_from(self.setup, "UK", UnitType.NAVY, "12", "A-8", {"BB": 1}),
+            ("UK", "13"): _unit_from(self.setup, "UK", UnitType.NAVY, "13", adj_sea, {"CR": 1}),
+        }
+        countries = {
+            cid: replace(c, unit_ids=[]) for cid, c in eng.state.countries.items()
+        }
+        countries["GER"] = replace(countries["GER"], unit_ids=["11"])
+        countries["UK"] = replace(countries["UK"], unit_ids=["12", "13"])
+        eng._state = replace(
+            eng.state,
+            round_state=replace(eng.state.round_state, phase=Phase.COMBAT),
+            turn_order=tuple(countries.keys()),
+            tiles=tiles,
+            units=units,
+            countries=countries,
+        )
+        eng.combat_open_session("A-8")
+        eng.combat_confirm("GER", "A-8", True)
+        eng.combat_confirm("UK", "A-8", True)
+        with patch.object(cs, "roll_d12_batch", side_effect=[{}, {"yellow": 1}]):
+            eng.combat_roll_or_advance("A-8", country_id="GER")
+            eng.combat_roll_or_advance("A-8", country_id="UK")  # batch 1 (GER)
+            eng.combat_roll_or_advance("A-8", country_id="GER")  # batch 2 (UK -> GER SS 1/2 escaped)
+            eng.combat_roll_or_advance("A-8", country_id="GER")  # -> done
+        snap = eng.state.to_snapshot()["combat_sessions"]["A-8"]
+        self.assertEqual(snap["stage"], "done")
+        self.assertIn("GER", snap["escaped_sub_options"])
+        self.assertIn(adj_sea, snap["escaped_sub_options"]["GER"]["valid_tiles"])
+
+        # Invalid non-adjacent retreat rejected
+        with self.assertRaises(ValueError):
+            eng.combat_retreat_sub("GER", "A-8", "G1")
+
+        # Choose adjacent sea tile and finalize
+        eng.combat_retreat_sub("GER", "A-8", adj_sea)
+        # UK finalizing alone waits for GER's sub retreat confirmation
+        eng.combat_finalize("A-8", country_id="UK")
+        self.assertIn("A-8", eng.state.combat_sessions)
+        eng.combat_finalize("A-8", country_id="GER")
+        self.assertNotIn("A-8", eng.state.combat_sessions)
+
+        # Original tile A-8 conflict cleared because GER's only ship left!
+        self.assertFalse(eng.state.tiles["A-8"].in_conflict)
+        self.assertEqual(eng.state.round_casualties.get("GER", {}), {})
+
+        # GER sub is now in adj_sea with dived=True, does NOT trigger conflict or raid during COMBAT
+        ger_subs = [u for (c, _), u in eng.state.units.items() if c == "GER"]
+        self.assertEqual(len(ger_subs), 1)
+        self.assertEqual(ger_subs[0].tile_id, adj_sea)
+        self.assertEqual(ger_subs[0].strength, {"SS": 1})
+        self.assertTrue(ger_subs[0].dived)
+        self.assertFalse(eng.state.tiles[adj_sea].in_conflict)
+        self.assertFalse(any(r["sea_tile_id"] == adj_sea for r in eng.state._compute_pending_sea_raids()))
+
+        # Save/load preserves dived flag
+        restored, _ = deserialize_match_state(serialize_match_state(eng.state))
+        restored_ger = [u for (c, _), u in restored.units.items() if c == "GER"]
+        self.assertTrue(restored_ger[0].dived)
+
+        # Entering REFIT_DEPLOY surfaces the dived submarine and marks shared enemy sea tile contested for next round
+        eng.finish_combat_phase(officers.scheduler)
+        self.assertEqual(eng.state.round_state.phase, Phase.REFIT_DEPLOY)
+        surfaced = [u for (c, _), u in eng.state.units.items() if c == "GER"][0]
+        self.assertFalse(surfaced.dived)
+        self.assertTrue(eng.state.tiles[adj_sea].in_conflict)
+
+    def test_escaped_sub_splits_from_mixed_fleet_on_retreat(self):
+        officers = self.setup.round_state.officers
+        eng = GameEngine.from_scenario(
+            {cid: "p1" for cid in self.countries},
+            officers,
+            scenario_path=self.sc,
+        )
+        adj_sea = cs.valid_sub_retreat_tiles("A-8", "GER", eng.state.countries, eng.state.tiles, eng.state.scenario_id)[0]
+        tiles = dict(eng.state.tiles)
+        tiles["A-8"] = replace(tiles["A-8"], in_conflict=True, conflict_flipped=False)
+        tiles[adj_sea] = replace(tiles[adj_sea], in_conflict=True, conflict_flipped=False)
+        units = {
+            ("GER", "11"): _unit_from(self.setup, "GER", UnitType.NAVY, "11", "A-8", {"CR": 1, "SS": 1}),
+            ("UK", "12"): _unit_from(self.setup, "UK", UnitType.NAVY, "12", "A-8", {"BB": 1}),
+            ("GER", "13"): _unit_from(self.setup, "GER", UnitType.NAVY, "13", adj_sea, {"CR": 1}),
+            ("UK", "14"): _unit_from(self.setup, "UK", UnitType.NAVY, "14", adj_sea, {"BB": 1}),
+        }
+        countries = dict(eng.state.countries)
+        countries["GER"] = replace(countries["GER"], unit_ids=["11", "13"])
+        countries["UK"] = replace(countries["UK"], unit_ids=["12", "14"])
+        eng._state = replace(
+            eng.state,
+            round_state=replace(eng.state.round_state, phase=Phase.COMBAT),
+            turn_order=tuple(countries.keys()),
+            tiles=tiles,
+            units=units,
+            countries=countries,
+        )
+        eng.combat_open_session("A-8")
+        eng.combat_confirm("GER", "A-8", True)
+        eng.combat_confirm("UK", "A-8", True)
+        with patch.object(cs, "roll_d12_batch", side_effect=[{}, {"yellow": 1}]):
+            eng.combat_roll_or_advance("A-8", country_id="GER")
+            eng.combat_roll_or_advance("A-8", country_id="UK")  # batch 1 (GER)
+            eng.combat_roll_or_advance("A-8", country_id="GER")  # batch 2 (UK -> GER SS 1/2 escaped)
+            eng.combat_roll_or_advance("A-8", country_id="GER")  # -> done
+        eng.combat_retreat_sub("GER", "A-8", adj_sea)
+        eng.combat_finalize("A-8", country_id="GER")
+
+        # CR stays in A-8 (still contested vs UK BB), while SS splits into new dived fleet in adj_sea
+        self.assertTrue(eng.state.tiles["A-8"].in_conflict)
+        self.assertEqual(eng.state.units[("GER", "11")].tile_id, "A-8")
+        self.assertEqual(eng.state.units[("GER", "11")].strength, {"CR": 1})
+        new_subs = [u for (c, uid), u in eng.state.units.items() if c == "GER" and uid not in ("11", "13")]
+        self.assertEqual(len(new_subs), 1)
+        self.assertEqual(new_subs[0].tile_id, adj_sea)
+        self.assertEqual(new_subs[0].strength, {"SS": 1})
+        self.assertTrue(new_subs[0].dived)
+
+        # Same-round battle in adj_sea excludes the dived sub and leaves it intact even if GER CR sinks
+        eng.combat_open_session(adj_sea)
+        adj_tokens = eng.state.combat_sessions[adj_sea]["tokens"]
+        self.assertFalse(any(t["troop"] == "SS" for t in adj_tokens))
+        eng.combat_confirm("GER", adj_sea, True)
+        eng.combat_confirm("UK", adj_sea, True)
+        with patch.object(cs, "roll_d12_batch", side_effect=[{}, {"blue": 2}]):
+            eng.combat_roll_or_advance(adj_sea, country_id="GER")
+            eng.combat_roll_or_advance(adj_sea, country_id="UK")  # batch 1 (GER)
+            eng.combat_roll_or_advance(adj_sea, country_id="GER")  # batch 2 (UK sinks GER CR)
+            eng.combat_roll_or_advance(adj_sea, country_id="GER")  # -> done
+        eng.combat_finalize(adj_sea, country_id="UK")
+        # GER CR sunk, dived sub survives untouched and does not keep adj_sea in conflict during COMBAT
+        self.assertNotIn(("GER", "13"), eng.state.units)
+        self.assertFalse(eng.state.tiles[adj_sea].in_conflict)
+        sub_after = eng.state.units[("GER", new_subs[0].id)]
+        self.assertTrue(sub_after.dived)
+        self.assertEqual(sub_after.strength, {"SS": 1})
+
 
 if __name__ == "__main__":
     unittest.main()
