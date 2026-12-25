@@ -18,9 +18,10 @@ RUN useradd --system --create-home --home-dir /home/warroom --uid 10001 warroom 
     && mkdir -p /app/runtime/logs/ai /home/warroom/.gemini/antigravity-cli
 
 # Optional: build with --build-arg INSTALL_GEMINI_CLI=true to install Google Antigravity CLI (`agy`, no Node.js needed).
+# Use `su -p` (preserve env) so build-time HTTP_PROXY / HTTPS_PROXY args reach install.sh.
 RUN if [ "$INSTALL_GEMINI_CLI" = "true" ]; then \
         apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
-        && su - warroom -s /bin/bash -c "curl -fsSL https://antigravity.google/cli/install.sh | bash" \
+        && su -p warroom -s /bin/bash -c "HOME=/home/warroom curl -fsSL https://antigravity.google/cli/install.sh | bash" \
         && rm -rf /var/lib/apt/lists/*; \
     fi
 

@@ -108,6 +108,14 @@ def _pick_hit_target(tokens, color, stage, hits):
     ]
     if not valid:
         return None
+    # assign_combat_hit strictly requires hitting a lowest-HP token within any (troop, stance) slot.
+    slot_min_hp: dict[tuple[str, str], int] = {}
+    for tok in valid:
+        key = (tok["troop"], tok["stance"])
+        hp = int(tok["hp"])
+        if key not in slot_min_hp or hp < slot_min_hp[key]:
+            slot_min_hp[key] = hp
+    valid = [tok for tok in valid if int(tok["hp"]) == slot_min_hp[(tok["troop"], tok["stance"])]]
     if color == "white":
         # White only hits eligible hp==1 targets; kill the highest-value unit to deny repair.
         return max(

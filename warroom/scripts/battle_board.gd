@@ -330,6 +330,7 @@ var _sfx: Node
 var _reset_btn: Button
 var awaiting_ai_stances := false
 var ai_country_name: String = "AI"
+var ai_provider_name: String = "DeepSeek"
 var _confirm_btn: Button
 var _roll_btn: Button
 var _rows_box: VBoxContainer
@@ -1222,7 +1223,9 @@ func _refresh_all() -> void:
 
 		var my_escort_active := _has_active_escort_choice(st_dict, my_side, by_side)
 		var enemy_escort_active := _has_active_escort_choice(st_dict, enemy_side, by_side)
+		var handled_combat_hits := false
 		if my_escort_active:
+			handled_combat_hits = true
 			var pet: Dictionary = st_dict.get("pending_escort_target", {})
 			var escort_c := str(pet.get("color", ""))
 			var esc_lbl := Label.new()
@@ -1250,6 +1253,7 @@ func _refresh_all() -> void:
 			)
 			_hits_box.add_child(skip_btn)
 		elif _total_hits(attack_hits) > 0:
+			handled_combat_hits = true
 			if enemy_escort_active:
 				if solo_hotseat:
 					var pet_e: Dictionary = st_dict.get("pending_escort_target", {})
@@ -1283,6 +1287,7 @@ func _refresh_all() -> void:
 			else:
 				_render_hit_color_buttons(st_dict, attack_hits, active_color)
 		elif _total_hits(my_hits) > 0:
+			handled_combat_hits = true
 			if solo_hotseat:
 				var solo_lbl := Label.new()
 				solo_lbl.text = "单人代操敌方分配："
@@ -1323,7 +1328,7 @@ func _refresh_all() -> void:
 				var waiting := Label.new()
 				waiting.text = "等待轰炸方选择目标"
 				_hits_box.add_child(waiting)
-		elif any_pending:
+		elif any_pending and not handled_combat_hits:
 			var bmb_side := my_side if my_black_bmb > 0 else (enemy_side if (solo_hotseat and int(black_bmb.get(enemy_side, 0)) > 0) else "")
 			var bmb_cnt := int(black_bmb.get(bmb_side, 0)) if not bmb_side.is_empty() else 0
 			var bmb_cid := _my_country_id if bmb_side == my_side else _first_participant_on_side(bmb_side)
@@ -1510,7 +1515,7 @@ func _update_owner_hint() -> void:
 	if stage != "setup":
 		_owner_label.text = "当前操作国家：%s（战斗结算中）" % cname
 	elif _is_my_locked() and awaiting_ai_stances:
-		_owner_label.text = "已确认，等待 DeepSeek 分配%s姿态…" % ai_country_name
+		_owner_label.text = "已确认，等待 %s 分配%s姿态…" % [ai_provider_name, ai_country_name]
 	elif _is_my_locked():
 		_owner_label.text = "当前操作国家：%s（已确认锁定，等待另一方确认）" % cname
 	else:

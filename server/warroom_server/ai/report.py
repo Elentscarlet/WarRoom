@@ -310,7 +310,7 @@ def markdown_report(records):
         if not offline:
             reasoning = result.get("reasoning_content")
             missing = "接口未返回思考内容。" if enabled else "本次请求未开启思考模式。"
-            parts.append(_details("DeepSeek 思考内容", _block(reasoning) if reasoning else missing))
+            parts.append(_details(f"{source} 思考内容", _block(reasoning) if reasoning else missing))
             content = result.get("content")
             if result.get("finish_reason") == "length":
                 if counts and counts["reasoning"] == counts["output"] > 0 and not (content or "").strip():

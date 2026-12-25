@@ -1301,6 +1301,11 @@ func _on_match_request_failed(message: String) -> void:
 	match_error.emit(message)
 
 
+func request_state_sync() -> void:
+	if _game_client != null and match_version > 0:
+		_game_client.get_state()
+
+
 func zoom_in() -> void:
 	_zoom_by(ZOOM_STEP)
 

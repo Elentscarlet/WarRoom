@@ -8,6 +8,8 @@ services:
         INSTALL_GEMINI_CLI: "${INSTALL_GEMINI_CLI:-false}"
         # 如需改用开源 @google/gemini-cli，可额外设为 true
         INSTALL_NODE_GEMINI_CLI: "${INSTALL_NODE_GEMINI_CLI:-false}"
+        HTTP_PROXY: "${HTTP_PROXY:-}"
+        HTTPS_PROXY: "${HTTPS_PROXY:-}"
     image: warroom-server:latest
     container_name: warroom-server
     restart: unless-stopped

@@ -393,7 +393,7 @@ func _ready() -> void:
 	_build_game_over_banner(screen.theme)
 	if _map != null:
 		_battle_board.multiplayer_mode = true
-		_battle_board.solo_hotseat = _map.is_solo_mode
+		_battle_board.solo_hotseat = _map.is_solo_mode and not _map.solo_ai
 	var tree := get_tree()
 	var is_mp: bool = (_map != null and bool(_map.is_multiplayer_match)) or (tree != null and tree.has_meta("multiplayer_client"))
 	var is_solo_save: bool = (_map != null and bool(_map.is_loading_solo_save)) or (tree != null and tree.has_meta("solo_save_data"))
@@ -1052,6 +1052,7 @@ func _on_match_state_updated(state: Dictionary) -> void:
 	if _battle_board != null and _map != null:
 		_battle_board.awaiting_ai_stances = ai_status == "thinking" and new_phase == "COMBAT"
 		_battle_board.ai_country_name = ai_name
+		_battle_board.ai_provider_name = prov_name
 		if _battle_board.has_method("set_pending_deployments"):
 			_battle_board.set_pending_deployments(_map.pending_deployments, false)
 		if _battle_board.visible and _map.has_method("get_all_country_stockpiles"):
@@ -2015,8 +2016,11 @@ func _refresh_orders_list() -> void:
 func _on_match_error(message: String) -> void:
 	if _battle_board != null and _battle_board.has_method("reset_pending_stance_acks"):
 		_battle_board.reset_pending_stance_acks()
-		if _battle_board.visible and _map != null and _battle_board.has_method("sync_server_sessions"):
-			_battle_board.sync_server_sessions(_map.combat_sessions)
+		if _battle_board.visible and _map != null:
+			if _battle_board.has_method("sync_server_sessions"):
+				_battle_board.sync_server_sessions(_map.combat_sessions)
+			if _map.has_method("request_state_sync"):
+				_map.request_state_sync()
 	if not _pending_save_context.is_empty() or _map.is_loading_solo_save or (_country_picker_overlay != null and is_instance_valid(_country_picker_overlay)):
 		_pending_save_context.clear()
 		if _country_picker_start_btn != null and is_instance_valid(_country_picker_start_btn):

@@ -407,6 +407,21 @@ class DecisionTests(unittest.TestCase):
         ]
         picked_black = _pick_hit_target(surface_tokens, "black", "surface", {"black": 1, "white": 1})
         self.assertEqual(picked_black["unit_id"], "2")
+        # Same-slot mixed HP: black+white synergy must never pick a higher-HP token in a slot with a lower-HP token.
+        mixed_slot_tokens = [
+            {"country_id": "GER", "unit_id": "1", "troop": "arm", "stance": "进攻", "hp": 1, "max_hp": 2},
+            {"country_id": "GER", "unit_id": "2", "troop": "arm", "stance": "进攻", "hp": 2, "max_hp": 2},
+            {"country_id": "GER", "unit_id": "3", "troop": "art", "stance": "对地", "hp": 2, "max_hp": 2},
+        ]
+        picked_mixed = _pick_hit_target(mixed_slot_tokens, "black", "surface", {"black": 1, "white": 1})
+        self.assertNotEqual(picked_mixed["unit_id"], "2")
+        self.assertEqual(picked_mixed["unit_id"], "3")
+        # Even when only the mixed-HP slot exists, must pick the min-HP token ("1") so assign_combat_hit succeeds.
+        only_mixed_slot = mixed_slot_tokens[:2]
+        self.assertEqual(
+            _pick_hit_target(only_mixed_slot, "black", "surface", {"black": 1, "white": 1})["unit_id"],
+            "1",
+        )
         surface_tokens[1]["hp"] = 1
         picked_white = _pick_hit_target(surface_tokens, "white", "surface", {"white": 1})
         self.assertEqual(picked_white["unit_id"], "2")
