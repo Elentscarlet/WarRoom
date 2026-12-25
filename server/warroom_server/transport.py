@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import __version__, match_history
 from .ai import access_keys, experience, llm_client
-from .ai.billing import DAILY_BUDGET, Meter
+from .ai.billing import DAILY_BUDGET, Meter, rate_limiter
 from .ai.decision import Decision
 from .ai.io_log import DecisionLog, write_match_review, write_match_summary
 from .ai.manager import advance as advance_ai
@@ -67,16 +67,17 @@ class SurrenderVote:
     vote_id: str = field(default_factory=lambda: secrets.token_hex(8))
 
 
-_AI_SEMAPHORE: tuple[asyncio.AbstractEventLoop, int, asyncio.Semaphore] | None = None
+_AI_SEMAPHORES: dict[str, tuple[asyncio.AbstractEventLoop, int, asyncio.Semaphore]] = {}
 _BACKGROUND_SUMMARY_TASKS: set[asyncio.Task] = set()
 
 
-def _ai_semaphore(limit: int) -> asyncio.Semaphore:
-    global _AI_SEMAPHORE
+def _ai_semaphore(limit: int, provider: str = "deepseek") -> asyncio.Semaphore:
     loop = asyncio.get_running_loop()
-    if _AI_SEMAPHORE is None or _AI_SEMAPHORE[0] is not loop or _AI_SEMAPHORE[1] != limit:
-        _AI_SEMAPHORE = (loop, limit, asyncio.Semaphore(limit))
-    return _AI_SEMAPHORE[2]
+    cur = _AI_SEMAPHORES.get(provider)
+    if cur is None or cur[0] is not loop or cur[1] != limit:
+        cur = (loop, limit, asyncio.Semaphore(limit))
+        _AI_SEMAPHORES[provider] = cur
+    return cur[2]
 
 
 def _normalize_ip_addr(raw: str | None) -> str:
@@ -140,23 +141,27 @@ async def _run_experience_summary(
     status = "applied"
     before_balance = None
     try:
-        if not DAILY_BUDGET.within(cfg.daily_budget):
+        provider = getattr(cfg, "provider", "deepseek")
+        if provider == "deepseek" and not DAILY_BUDGET.within(cfg.daily_budget):
             raise llm_client.ModelError("budget")
+        if not rate_limiter(provider).within_daily(getattr(cfg, "daily_max_requests", None)):
+            raise llm_client.ModelError("rate_limit")
         before_balance, available = await llm_client.balance(cfg)
         if not available:
             raise llm_client.ModelError("balance")
         try:
-            async with _ai_semaphore(cfg.max_concurrent_ai):
+            async with _ai_semaphore(cfg.max_concurrent_ai, provider):
                 answer, usage = await llm_client.choose(messages, cfg, details=details)
             if details.get("finish_reason") == "length":
                 raise llm_client.ModelError("output_limit")
         finally:
-            try:
-                after_balance, _ = await llm_client.balance(cfg)
-                if before_balance is not None and after_balance is not None:
-                    DAILY_BUDGET.record(max(0, before_balance - after_balance))
-            except llm_client.ModelError:
-                pass
+            if before_balance is not None:
+                try:
+                    after_balance, _ = await llm_client.balance(cfg)
+                    if after_balance is not None:
+                        DAILY_BUDGET.record(max(0, before_balance - after_balance))
+                except llm_client.ModelError:
+                    pass
         if answer is None:
             raise ValueError("Response is not valid JSON")
         review = experience.validate_review(
@@ -397,6 +402,7 @@ class ClientSession:
         self._human_player_name = ""
         self.allow_deepseek = False
         self._authorized_ai_key = ""
+        self._ai_provider = ""
         self._deepseek = False
         self.meter = Meter()
         self._ai_task: asyncio.Task | None = None
@@ -439,7 +445,7 @@ class ClientSession:
             state,
             human_country=self._human_cid,
             ai_country=self._ai_cid,
-            ai_mode="deepseek" if self._deepseek else "offline",
+            ai_mode=(self._ai_provider or "deepseek") if self._deepseek else "offline",
             end_reason=end_reason,
             ai_memory=self._ai_memory,
             usage=self.meter.summary() if (self._deepseek or self.meter.rows) else None,
@@ -452,13 +458,17 @@ class ClientSession:
         return written
 
     def _schedule_experience_summary(self, state: MatchState, *, end_reason: str) -> asyncio.Task | None:
+        provider = self._ai_provider or "deepseek"
         try:
-            cfg = llm_client.load_settings().for_phase("review")
+            cfg = llm_client.load_settings(provider).for_phase("review")
         except llm_client.ModelError:
             return None
-        if not cfg.auto_experience_summary or cfg.budget <= 0:
+        if not cfg.auto_experience_summary:
             return None
-        if self.meter.spent >= cfg.budget or not DAILY_BUDGET.within(cfg.daily_budget):
+        if provider == "deepseek":
+            if cfg.budget <= 0 or self.meter.spent >= cfg.budget or not DAILY_BUDGET.within(cfg.daily_budget):
+                return None
+        if not rate_limiter(provider).within_daily(getattr(cfg, "daily_max_requests", None)):
             return None
         try:
             loop = asyncio.get_running_loop()
@@ -475,7 +485,7 @@ class ClientSession:
             state,
             human_country=self._human_cid,
             ai_country=self._ai_cid,
-            ai_mode="deepseek",
+            ai_mode=provider,
             end_reason=end_reason,
             ai_memory=ai_memory_copy,
             log_records=log_records,
@@ -636,14 +646,36 @@ class ClientSession:
             "message": "" if ok else info,
         }
 
+    @staticmethod
+    def _resolve_requested_provider(payload: dict, fallback: str = "") -> str:
+        raw = payload.get("ai_provider")
+        if isinstance(raw, str) and raw.strip():
+            norm = raw.strip().lower()
+            if norm in ("gemini_cli", "gemini"):
+                return "gemini_cli"
+            if norm == "deepseek":
+                return "deepseek"
+            if norm == "offline":
+                return ""
+        if payload.get("deepseek") is True:
+            return fallback if fallback in ("deepseek", "gemini_cli") else "deepseek"
+        return ""
+
     def _set_ai(self, enabled=False, deepseek=False, attempted=False, meter=None,
-                human_cid="GER", ai_cid="SOV", memory=None):
+                human_cid="GER", ai_cid="SOV", memory=None, provider: str = ""):
         self.cancel_ai()
         self.meter = meter or Meter()
         self._solo_ai = enabled
         self._human_cid = human_cid
         self._ai_cid = ai_cid
-        self._deepseek = enabled and deepseek
+        resolved = ""
+        if enabled:
+            if provider in ("deepseek", "gemini_cli"):
+                resolved = provider
+            elif deepseek:
+                resolved = "deepseek"
+        self._ai_provider = resolved
+        self._deepseek = bool(resolved)
         self._ai_status = ""
         self._battle_attempts = set()
         self._prepared_stances = {}
@@ -654,7 +686,13 @@ class ClientSession:
                 self._ai_status = "local_only"
             else:
                 try:
-                    self.meter.limit = llm_client.load_settings().budget
+                    loaded = llm_client.load_settings(self._ai_provider)
+                    if self._ai_provider == "gemini_cli":
+                        self.meter.limit = None
+                        self.meter.max_requests = loaded.max_requests_per_match
+                    else:
+                        self.meter.limit = loaded.budget
+                        self.meter.max_requests = loaded.max_requests_per_match
                     self._ai_status = "restored" if attempted else "ready"
                 except llm_client.ModelError as exc:
                     self._ai_status = str(exc)
@@ -703,7 +741,9 @@ class ClientSession:
             if tid is not None:
                 summary = decision.payload().get("battle", {}).get("summary", {})
                 battle_units = int(summary.get("my_units", 0)) + int(summary.get("enemy_units", 0))
-            cfg = llm_client.load_settings().for_phase(state.round_state.phase.name, battle_units=battle_units)
+            cfg = llm_client.load_settings(self._ai_provider or "deepseek").for_phase(
+                state.round_state.phase.name, battle_units=battle_units
+            )
             messages = decision.messages()
         except llm_client.ModelError as exc:
             self._ai_status = str(exc)
@@ -712,7 +752,7 @@ class ClientSession:
             self._ai_status = "unavailable"
             return False
         if not self.meter.within_budget(cfg, state, cid):
-            self._ai_status = "budget"
+            self._ai_status = self.meter.blocked[-1]["status"] if self.meter.blocked else "budget"
             return False
         self._ai_state = state
         self._ai_tile_id = tid
@@ -721,7 +761,7 @@ class ClientSession:
         return True
 
     def _precompute_combat(self, engine, cid):
-        if not self._deepseek or self._ai_status in ("missing_key", "bad_config", "local_only"):
+        if not self._deepseek or self._ai_status in ("missing_key", "disabled", "bad_config", "local_only"):
             return
         if self._ai_task is not None:
             return
@@ -752,11 +792,11 @@ class ClientSession:
         for tid in open_candidates + unopened_candidates:
             if self._start_ai(engine, cid, tid):
                 return
-            if self._ai_status in ("missing_key", "bad_config", "local_only", "budget"):
+            if self._ai_status in ("missing_key", "disabled", "bad_config", "local_only", "budget", "rate_limit"):
                 return
 
     def _defer_ai(self, engine, cid, tid=None):
-        if not self._deepseek or self._ai_status in ("missing_key", "bad_config", "local_only"):
+        if not self._deepseek or self._ai_status in ("missing_key", "disabled", "bad_config", "local_only"):
             return False
         state = engine.state
         if tid is not None:
@@ -802,30 +842,36 @@ class ClientSession:
                     amount, available = await llm_client.balance(cfg)
                     if self._ai_task is not asyncio.current_task() or self.engine is not engine:
                         return
-                    meter.update_balance(amount)
+                    if amount is not None:
+                        meter.update_balance(amount)
                     if not available:
                         raise llm_client.ModelError("balance")
                 if not meter.within_budget(cfg, state, cid):
-                    raise llm_client.ModelError("budget")
+                    raise llm_client.ModelError(
+                        "rate_limit"
+                        if not rate_limiter(getattr(cfg, "provider", "deepseek")).within_daily(getattr(cfg, "daily_max_requests", None))
+                        else "budget"
+                    )
                 if not self._ai_still_valid(engine.state, state, tid):
                     raise llm_client.ModelError("stale")
                 meter.begin(cfg, state, cid)
                 try:
                     if attempt_cfg.log_ai_io:
-                        trace = DecisionLog(state, cid, "deepseek")
+                        trace = DecisionLog(state, cid, getattr(attempt_cfg, "provider", "deepseek"))
                         await trace.write_async(
                             "input", model=attempt_cfg.model, messages=current_messages, thinking=attempt_cfg.thinking,
                             max_tokens=attempt_cfg.output_limit, reasoning_effort=attempt_cfg.reasoning_effort,
                         )
-                    async with _ai_semaphore(attempt_cfg.max_concurrent_ai):
+                    async with _ai_semaphore(attempt_cfg.max_concurrent_ai, getattr(attempt_cfg, "provider", "deepseek")):
                         answer, usage = await llm_client.choose(current_messages, attempt_cfg, details=details)
                     if details.get("finish_reason") == "length":
                         raise llm_client.ModelError("output_limit")
                 finally:
-                    if self._ai_task is asyncio.current_task():
+                    if self._ai_task is asyncio.current_task() and getattr(cfg, "provider", "deepseek") != "gemini_cli":
                         try:
                             amount, _ = await llm_client.balance(cfg)
-                            meter.update_balance(amount)
+                            if amount is not None:
+                                meter.update_balance(amount)
                         except llm_client.ModelError:
                             # A paid decision remains usable. Reconcile before the next call.
                             meter.synced = False
@@ -878,8 +924,9 @@ class ClientSession:
             if (status == "invalid_reply"
                     and attempt < cfg.invalid_reply_retries
                     and self._ai_still_valid(engine.state, state, tid)
-                    and meter.spent < cfg.budget
-                    and DAILY_BUDGET.within(cfg.daily_budget)):
+                    and (getattr(cfg, "max_requests_per_match", None) is None or len(meter.rows) < cfg.max_requests_per_match)
+                    and (getattr(cfg, "provider", "deepseek") == "gemini_cli" or (meter.spent < cfg.budget and DAILY_BUDGET.within(cfg.daily_budget)))
+                    and rate_limiter(getattr(cfg, "provider", "deepseek")).within_daily(getattr(cfg, "daily_max_requests", None))):
                 raw_prev = details.get("content")
                 if raw_prev is None and answer is not None:
                     raw_prev = json.dumps(answer, ensure_ascii=False)
@@ -1127,10 +1174,19 @@ class ClientSession:
         if self._history_recorded_match_id == state.match_id and self._final_report_cache is not None:
             return dict(self._final_report_cache)
         if self.solo_ai:
-            ai_mode = "deepseek" if self._deepseek else "offline"
-            mode = "solo_deepseek" if self._deepseek else "solo_offline"
+            if self._ai_provider == "gemini_cli":
+                ai_mode = "gemini_cli"
+                mode = "solo_gemini"
+                ai_label = "Gemini AI"
+            elif self._deepseek:
+                ai_mode = "deepseek"
+                mode = "solo_deepseek"
+                ai_label = "DeepSeek AI"
+            else:
+                ai_mode = "offline"
+                mode = "solo_offline"
+                ai_label = "离线 AI"
             human_label = self._human_player_name or self.display_name or "玩家"
-            ai_label = "DeepSeek AI" if self._deepseek else "离线 AI"
             players_by_country = {}
             for cid in state.countries:
                 if cid == self._ai_cid:
@@ -1179,6 +1235,9 @@ class ClientSession:
             if self._deepseek:
                 state["deepseek_status"] = self._ai_status
                 state["deepseek_usage"] = self.meter.summary()
+                state["ai_provider"] = self._ai_provider or "deepseek"
+            else:
+                state["ai_provider"] = "offline"
             if final_report is not None:
                 state["final_report"] = final_report
             return {"type": "state_snapshot", "state": state, "is_room_host": True}
@@ -1404,7 +1463,10 @@ class ClientSession:
             st = sess.engine.state
             pname = sess._human_player_name or sess.display_name or "玩家"
             if sess.solo_ai:
-                act = "solo_deepseek" if sess._deepseek else "solo_offline"
+                act = (
+                    "solo_gemini" if sess._ai_provider == "gemini_cli"
+                    else ("solo_deepseek" if sess._deepseek else "solo_offline")
+                )
                 countries = [sess._human_cid]
             else:
                 act = "solo_sandbox"
@@ -1443,6 +1505,7 @@ class ClientSession:
             "multiplayer": 0,
             "room_waiting": 1,
             "solo_deepseek": 2,
+            "solo_gemini": 2,
             "solo_offline": 3,
             "solo_sandbox": 4,
             "hall": 5,
@@ -1496,8 +1559,15 @@ class ClientSession:
             st = s.engine.state
             pname = s._human_player_name or s.display_name or "玩家"
             if s.solo_ai:
-                mode = "solo_deepseek" if s._deepseek else "solo_offline"
-                ai_label = "DeepSeek AI" if s._deepseek else "离线 AI"
+                if s._ai_provider == "gemini_cli":
+                    mode = "solo_gemini"
+                    ai_label = "Gemini AI"
+                elif s._deepseek:
+                    mode = "solo_deepseek"
+                    ai_label = "DeepSeek AI"
+                else:
+                    mode = "solo_offline"
+                    ai_label = "离线 AI"
                 players_info = [
                     {"player_name": pname, "countries": [s._human_cid], "is_host": True, "offline": False},
                     {"player_name": ai_label, "countries": [s._ai_cid], "is_host": False, "offline": False, "is_ai": True},
@@ -1752,7 +1822,8 @@ class ClientSession:
     def _handle_start_solo(self, payload: dict) -> dict:
         scenario_id = payload.get("scenario_id", "eastern_front")
         ai = payload.get("solo_ai") is True
-        use_deepseek = ai and payload.get("deepseek") is True
+        requested_provider = self._resolve_requested_provider(payload) if ai else ""
+        use_online_ai = bool(requested_provider)
         if "player_name" in payload and payload["player_name"] is not None:
             player_name = str(payload["player_name"]).strip()[:40]
             if not player_name:
@@ -1770,7 +1841,7 @@ class ClientSession:
         scenario_countries = scenario_data["countries"]
         if not isinstance(country_id, str) or country_id not in scenario_countries:
             raise ValueError(f"Unknown country {country_id!r} for scenario {scenario_id!r}.")
-        if use_deepseek:
+        if use_online_ai:
             self._authorize_deepseek(payload, consume=True)
 
         players = {
@@ -1791,7 +1862,7 @@ class ClientSession:
         self._final_report_cache = None
         self.engine = engine
         ai_cid = "SOV" if country_id == "GER" else "GER"
-        self._set_ai(ai, payload.get("deepseek") is True, human_cid=country_id, ai_cid=ai_cid)
+        self._set_ai(ai, use_online_ai, human_cid=country_id, ai_cid=ai_cid, provider=requested_provider)
         return self._snapshot_reply()
 
     def _handle_start_solo_from_save(self, payload: dict) -> dict:
@@ -1830,7 +1901,10 @@ class ClientSession:
             meter = Meter(save_data.get("deepseek_usage")) if ai else None
         except (KeyError, TypeError, ValueError, OverflowError):
             raise ValueError("存档中的 AI 用量记录无效。") from None
-        if ai and payload.get("deepseek") is True:
+        saved_provider = str(save_data.get("ai_provider") or ("deepseek" if save_data.get("deepseek") is True else ""))
+        requested_provider = self._resolve_requested_provider(payload, fallback=saved_provider) if ai else ""
+        use_online_ai = bool(requested_provider)
+        if use_online_ai:
             self._authorize_deepseek(payload, consume=False)
         self.finalize_match(reason="player_left")
         self._leave_current_room()
@@ -1843,8 +1917,9 @@ class ClientSession:
         self.engine = GameEngine(remapped)
         ai_cid = "SOV" if primary_cid == "GER" else "GER"
         self._set_ai(
-            ai, payload.get("deepseek") is True, save_data.get("deepseek_attempted") is True,
+            ai, use_online_ai, save_data.get("deepseek_attempted") is True,
             meter, human_cid=primary_cid, ai_cid=ai_cid, memory=save_data.get("ai_memory"),
+            provider=requested_provider,
         )
         attempted = save_data.get("deepseek_combat_attempted", [])
         if self._deepseek and isinstance(attempted, list):
@@ -1873,7 +1948,11 @@ class ClientSession:
                     k: (list(v) if isinstance(v, list) else v) for k, v in self._ai_memory.items()
                 }
             if self._deepseek:
-                save_data.update(deepseek=True, deepseek_attempted=self._attempted == eng.state.round_state)
+                save_data.update(
+                    deepseek=True,
+                    ai_provider=self._ai_provider or "deepseek",
+                    deepseek_attempted=self._attempted == eng.state.round_state,
+                )
                 save_data["deepseek_combat_attempted"] = [
                     t for t in eng.state.combat_sessions
                     if (eng.state.round_state.round_number, t) in self._battle_attempts

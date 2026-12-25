@@ -3,6 +3,11 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # 设为 true 以在镜像内安装 Google Antigravity CLI（agy，支持 Neon + Helium，无需 Node.js）
+        INSTALL_GEMINI_CLI: "${INSTALL_GEMINI_CLI:-false}"
+        # 如需改用开源 @google/gemini-cli，可额外设为 true
+        INSTALL_NODE_GEMINI_CLI: "${INSTALL_NODE_GEMINI_CLI:-false}"
     image: warroom-server:latest
     container_name: warroom-server
     restart: unless-stopped
@@ -11,10 +16,16 @@ services:
       WARROOM_PORT: "${WARROOM_PORT:-8765}"
       WARROOM_DATA_DIR: "/app/warroom/data"
       WARROOM_AI_DIR: "/app/runtime"
+      HTTP_PROXY: "${HTTP_PROXY:-}"
+      HTTPS_PROXY: "${HTTPS_PROXY:-}"
+      NO_PROXY: "${NO_PROXY:-127.0.0.1,localhost}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
     volumes:
-      # 宿主机持久化目录：存放 deepseek.ini、ai_keys.json 和 logs/ai/
-      # 建议宿主机执行: mkdir -p runtime && chown -R 10001:10001 runtime
+      # 宿主机持久化目录：存放 deepseek.ini、ai_keys.json、match_history.json 和 logs/ai/
+      # 建议宿主机执行: mkdir -p runtime/gemini_home && chown -R 10001:10001 runtime
       - "${WARROOM_RUNTIME_DIR:-./runtime}:/app/runtime"
+      # 持久化 Gemini CLI 的 Google OAuth 登录凭据
+      - "${GEMINI_HOME_DIR:-./runtime/gemini_home}:/home/warroom/.gemini"
     ports:
       - "${WARROOM_BIND_IP:-0.0.0.0}:${WARROOM_PORT:-8765}:${WARROOM_PORT:-8765}"
     logging:

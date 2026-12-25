@@ -105,6 +105,8 @@ def build_match_report(
             if is_ai:
                 if ai_mode == "deepseek":
                     p_name = "DeepSeek AI"
+                elif ai_mode == "gemini_cli":
+                    p_name = "Gemini AI"
                 elif ai_mode == "offline":
                     p_name = "离线 AI"
                 else:

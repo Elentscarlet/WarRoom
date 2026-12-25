@@ -49,7 +49,7 @@ var _heartbeat_timer := 0.0
 var _joining_room := false
 
 
-func start_solo_match(country_id: String, scenario_id: String = "eastern_front", solo_ai: bool = false, deepseek: bool = false, ai_key: String = "", player_name: String = "") -> void:
+func start_solo_match(country_id: String, scenario_id: String = "eastern_front", solo_ai: bool = false, deepseek: bool = false, ai_key: String = "", player_name: String = "", ai_provider: String = "") -> void:
 	var payload := {
 		"type": "start_solo",
 		"solo_ai": solo_ai,
@@ -57,6 +57,8 @@ func start_solo_match(country_id: String, scenario_id: String = "eastern_front",
 		"scenario_id": scenario_id,
 		"country_id": country_id,
 	}
+	if not ai_provider.strip_edges().is_empty():
+		payload["ai_provider"] = ai_provider.strip_edges()
 	if not ai_key.strip_edges().is_empty():
 		payload["ai_key"] = ai_key.strip_edges()
 	if not player_name.strip_edges().is_empty():
@@ -64,12 +66,14 @@ func start_solo_match(country_id: String, scenario_id: String = "eastern_front",
 	_send_or_queue(payload)
 
 
-func start_solo_from_save(save_data: Dictionary, deepseek: bool = false, ai_key: String = "", player_name: String = "") -> void:
+func start_solo_from_save(save_data: Dictionary, deepseek: bool = false, ai_key: String = "", player_name: String = "", ai_provider: String = "") -> void:
 	var payload := {
 		"type": "start_solo_from_save",
 		"deepseek": deepseek,
 		"save_data": save_data,
 	}
+	if not ai_provider.strip_edges().is_empty():
+		payload["ai_provider"] = ai_provider.strip_edges()
 	if not ai_key.strip_edges().is_empty():
 		payload["ai_key"] = ai_key.strip_edges()
 	if not player_name.strip_edges().is_empty():

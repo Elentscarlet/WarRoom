@@ -43,6 +43,7 @@ const SCENARIO_LABELS := {
 
 const MODE_LABELS := {
 	"solo_deepseek": "单人 · DeepSeek AI",
+	"solo_gemini": "单人 · Gemini AI",
 	"solo_offline": "单人 · 离线 AI",
 	"solo_sandbox": "单人沙盒",
 	"multiplayer": "多人联机",
@@ -237,8 +238,8 @@ func show_report(report: Dictionary, in_game_mode: bool = true) -> void:
 
 	_meta_row.add_child(_chip(str(SCENARIO_LABELS.get(sc_id, sc_id)), Color("1a3346"), Color("5aa0c8")))
 	if not mode_id.is_empty():
-		var mode_col: Color = Color("3a2b52") if mode_id == "solo_deepseek" else Color("1f3a2e")
-		var mode_bdr: Color = Color("b197fc") if mode_id == "solo_deepseek" else Color("6db37a")
+		var mode_col: Color = Color("3a2b52") if mode_id == "solo_deepseek" else (Color("183754") if mode_id == "solo_gemini" else Color("1f3a2e"))
+		var mode_bdr: Color = Color("b197fc") if mode_id == "solo_deepseek" else (Color("74c0fc") if mode_id == "solo_gemini" else Color("6db37a"))
 		_meta_row.add_child(_chip(str(MODE_LABELS.get(mode_id, mode_id)), mode_col, mode_bdr))
 	_meta_row.add_child(_chip("共 %d 轮" % rounds, Color("172838"), Color("4a6575")))
 	if duration_sec > 0:

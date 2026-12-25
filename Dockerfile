@@ -1,7 +1,12 @@
 FROM python:3.12-slim
 
+ARG INSTALL_GEMINI_CLI=false
+ARG INSTALL_NODE_GEMINI_CLI=false
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    HOME=/home/warroom \
+    PATH="/home/warroom/.local/bin:${PATH}" \
     WARROOM_HOST=0.0.0.0 \
     WARROOM_PORT=8765 \
     WARROOM_DATA_DIR=/app/warroom/data \
@@ -9,14 +14,32 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN useradd --system --create-home --home-dir /home/warroom --uid 10001 warroom \
+    && mkdir -p /app/runtime/logs/ai /home/warroom/.gemini/antigravity-cli
+
+# Optional: build with --build-arg INSTALL_GEMINI_CLI=true to install Google Antigravity CLI (`agy`, no Node.js needed).
+RUN if [ "$INSTALL_GEMINI_CLI" = "true" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+        && su - warroom -s /bin/bash -c "curl -fsSL https://antigravity.google/cli/install.sh | bash" \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
+# Optional fallback: build with --build-arg INSTALL_NODE_GEMINI_CLI=true to bundle Node.js 22 + @google/gemini-cli.
+RUN if [ "$INSTALL_NODE_GEMINI_CLI" = "true" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gnupg \
+        && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+        && apt-get install -y --no-install-recommends nodejs \
+        && npm install -g @google/gemini-cli \
+        && npm cache clean --force \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 # Pure Python stdlib server — no third-party pip packages required.
 COPY VERSION /app/VERSION
 COPY server/warroom_server /app/server/warroom_server
 COPY warroom/data /app/warroom/data
 
-RUN useradd --system --no-create-home --uid 10001 warroom \
-    && mkdir -p /app/runtime/logs/ai \
-    && chown -R warroom:warroom /app
+RUN chown -R warroom:warroom /app /home/warroom
 USER warroom
 
 EXPOSE 8765

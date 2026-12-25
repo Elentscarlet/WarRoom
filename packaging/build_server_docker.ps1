@@ -94,8 +94,23 @@ sudo chown -R 10001:10001 runtime
 ## 3. 一键启动（Docker Compose）
 
 ``````bash
+# 默认仅启用纯 Python + DeepSeek：
 docker compose up -d --build
+
+# 如需同时内置 Antigravity CLI（agy，支持 Gemini 4 Neon + Gemini Helium）：
+mkdir -p runtime/gemini_home
+sudo chown -R 10001:10001 runtime
+INSTALL_GEMINI_CLI=true docker compose up -d --build
 ``````
+
+若启用了 Antigravity CLI (`agy`) / Gemini CLI：
+1. 在 `runtime/deepseek.ini` 的 `[gemini_cli]` 段取消注释并设 `enabled = true`（默认主力 `gemini-4-neon` 负责规划与大会战，轻量 `gemini-helium` 负责小遭遇战/生产/复盘），按需填写 `proxy`（国内服务器访问 Google 必填）与限流参数（`max_concurrent_ai` / `max_requests_per_minute` / `daily_max_requests` / `max_requests_per_match`）。
+2. 首次登录 Google 账号（凭据会自动持久化到 `runtime/gemini_home/antigravity-cli/`）：
+   ``````bash
+   docker compose exec -it warroom-server agy
+   # 可执行 `docker compose exec warroom-server agy models` 核对当前账号可用模型 slug
+   # 或直接从本机复制已登录好的 ~/.gemini/* 到 runtime/gemini_home/ 并执行 chown -R 10001:10001 runtime/gemini_home
+   ``````
 
 如需修改端口（例如改为 9000）或仅绑定本机供 Nginx 反代：
 

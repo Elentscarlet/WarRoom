@@ -505,7 +505,7 @@ func _show_country_picker(picker_theme: Theme) -> void:
 			mbtn.add_theme_color_override("font_color", Color("fff3bf") if is_msel else TEXT_COLOR)
 		var ks_v: Variant = ui_refs.get("key_section", null)
 		if ks_v is Control:
-			(ks_v as Control).visible = (str(state["mode"]) == "online_ai")
+			(ks_v as Control).visible = (str(state["mode"]) in ["online_ai", "gemini_ai"])
 		var mh_v: Variant = ui_refs.get("mode_hint_lbl", null)
 		if mh_v is Label:
 			var mh_lbl: Label = mh_v as Label
@@ -519,6 +519,8 @@ func _show_country_picker(picker_theme: Theme) -> void:
 						mh_lbl.text = "你指挥 %s，对手 %s 由本地离线 AI 自动操作" % [cname, opp]
 					"online_ai":
 						mh_lbl.text = "你指挥 %s，对手 %s 由 DeepSeek 在线 AI 托管（规划/生产各1次，每处交战另计1次）" % [cname, opp]
+					"gemini_ai":
+						mh_lbl.text = "你指挥 %s，对手 %s 由 Gemini CLI 在线 AI 托管（受服务端限流保护，超限自动降级离线 AI）" % [cname, opp]
 					_:
 						mh_lbl.text = "双人手动模式：开局视角定位 %s，可自由切换操控双方" % cname
 
@@ -545,7 +547,8 @@ func _show_country_picker(picker_theme: Theme) -> void:
 		layout.add_child(mode_row)
 		for mdef in [
 			["offline_ai", "离线 AI", "本地内置策略自动托管对手，免费且即时响应"],
-			["online_ai", "在线 AI (DeepSeek)", "DeepSeek 大模型托管对手（需配置服务端或填写访问密钥）"],
+			["online_ai", "DeepSeek AI", "DeepSeek 大模型托管对手（需配置服务端或填写访问密钥）"],
+			["gemini_ai", "Gemini AI", "Gemini CLI 托管对手（服务端需启用 [gemini_cli] 并登录）"],
 			["manual", "双人手动", "本地热座模式，不启用 AI，手动操控双方"],
 		]:
 			var mkey: String = str(mdef[0])
@@ -553,7 +556,7 @@ func _show_country_picker(picker_theme: Theme) -> void:
 			mbtn.text = str(mdef[1])
 			mbtn.tooltip_text = str(mdef[2])
 			mbtn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			mbtn.custom_minimum_size = Vector2(120.0, 40.0)
+			mbtn.custom_minimum_size = Vector2(96.0, 40.0)
 			mbtn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 			mbtn.add_theme_font_size_override("font_size", 14)
 			mbtn.pressed.connect(func() -> void:
@@ -640,21 +643,22 @@ func _show_country_picker(picker_theme: Theme) -> void:
 		var mode: String = str(state["mode"])
 		if _country_picker_error_label != null:
 			_country_picker_error_label.visible = false
-		if mode == "online_ai":
+		if mode in ["online_ai", "gemini_ai"]:
 			var entered_key: String = key_input.text.strip_edges() if key_input != null else ""
 			var remember: bool = remember_check.button_pressed if remember_check != null else true
 			_cached_ai_key = entered_key
 			USER_PREFS.set_ai_key(entered_key, remember)
 			start_btn.disabled = true
 			start_btn.text = "正在连接并校验…"
-			if not _map.select_country(cid, focus_tid, true, true, entered_key):
+			var req_prov: String = "gemini_cli" if mode == "gemini_ai" else "deepseek"
+			if not _map.select_country(cid, focus_tid, true, true, entered_key, req_prov):
 				start_btn.disabled = false
 				start_btn.text = "开始游戏"
 		elif mode == "offline_ai":
-			if _map.select_country(cid, focus_tid, true, false):
+			if _map.select_country(cid, focus_tid, true, false, "", "offline"):
 				_close_country_picker()
 		else:
-			if _map.select_country(cid, focus_tid, false, false):
+			if _map.select_country(cid, focus_tid, false, false, "", ""):
 				_close_country_picker()
 
 	start_btn.pressed.connect(do_start)
@@ -928,17 +932,22 @@ func _update_ai_usage(state: Dictionary, status: String) -> void:
 	_ai_usage_button.visible = not usage.is_empty()
 	if usage.is_empty():
 		return
+	var provider: String = str(state.get("ai_provider", "deepseek"))
+	var is_gemini: bool = (provider == "gemini_cli")
+	var prov_name: String = "Gemini" if is_gemini else "DeepSeek"
 	var limit: Variant = usage.get("budget_yuan")
 	var budget := "未设置" if limit == null else "¥%.2f" % float(limit)
 	var cost := "¥%.5f" % float(usage.get("cost_yuan", 0))
+	var max_reqs: Variant = usage.get("max_requests")
 	var reasons := {
 		"missing_key": "请检查 server/deepseek.ini 中的 api_key", "local_only": "仅支持本机单人连接",
-		"authentication": "密钥验证失败", "balance": "账户余额不足", "rate_limit": "请求受限",
+		"disabled": "服务端未启用 %s 引擎（请在 server/deepseek.ini 启用）" % prov_name,
+		"authentication": "密钥或登录态验证失败", "balance": "账户余额不足", "rate_limit": "触发限流保护（RPM/日上限）",
 		"balance_query": "未能获取人民币余额",
 		"timeout": "请求超时", "network": "网络连接失败", "provider": "服务异常",
 		"output_limit": "模型输出达到上限，已切换离线策略",
 		"invalid_reply": "回复未通过校验", "stale": "局面已变化", "restored": "跳过读档前已请求的决策",
-		"unavailable": "暂时不可用", "budget": "本局剩余预算不足", "bad_config": "请检查 server/deepseek.ini 配置",
+		"unavailable": "暂时不可用", "budget": "本局剩余预算/次数已达上限", "bad_config": "请检查 server/deepseek.ini 配置",
 	}
 	var mode := "待命" if status == "ready" else "决策中" if status == "thinking" else "已采用"
 	if reasons.has(status):
@@ -948,33 +957,45 @@ func _update_ai_usage(state: Dictionary, status: String) -> void:
 	var balance := "尚未查询" if usage.get("balance_yuan") == null else "¥%.5f" % float(usage.get("balance_yuan", 0))
 	var ai_cid: String = str(state.get("ai_country_id", "GER" if str(state.get("selected_country_id", "GER")) == "SOV" else "SOV"))
 	var ai_name: String = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(ai_cid, ai_cid))
-	_ai_usage_button.text = "%s AI · %s  |  本局 %s%s / %s" % [ai_name, mode, cost, "" if synced else "（待同步）", budget]
-	var detail := "%s · DeepSeek · %s" % [ai_name, mode]
+	if is_gemini:
+		var req_cap_str := "/ %d次" % int(max_reqs) if max_reqs != null else "次"
+		_ai_usage_button.text = "%s Gemini · %s  |  本局 %d%s" % [ai_name, mode, int(usage.get("requests", 0)), req_cap_str]
+	else:
+		_ai_usage_button.text = "%s AI · %s  |  本局 %s%s / %s" % [ai_name, mode, cost, "" if synced else "（待同步）", budget]
+	var detail := "%s · %s · %s" % [ai_name, prov_name, mode]
 	if reasons.has(status):
 		detail += "（%s）" % reasons[status]
-	detail += "\n\nDeepSeek 账户余额 %s%s" % [balance, "" if synced else "（待同步）"]
-	detail += "\n本局余额减少 %s    单局预算 %s" % [cost, budget]
-	detail += "\n请求 %d 次    预算拦截 %d 次    累计等待 %.2f 秒" % [int(usage.get("requests", 0)), int(usage.get("blocked", 0)), float(usage.get("ms", 0)) / 1000.0]
+	if is_gemini:
+		detail += "\n\n引擎：Gemini CLI（无头沙盒模式）"
+		if max_reqs != null:
+			detail += "\n单局次数上限：%d 次" % int(max_reqs)
+	else:
+		detail += "\n\nDeepSeek 账户余额 %s%s" % [balance, "" if synced else "（待同步）"]
+		detail += "\n本局余额减少 %s    单局预算 %s" % [cost, budget]
+	detail += "\n请求 %d 次    限流/预算拦截 %d 次    累计等待 %.2f 秒" % [int(usage.get("requests", 0)), int(usage.get("blocked", 0)), float(usage.get("ms", 0)) / 1000.0]
 	detail += "\n\n输入 %d Token（缓存命中 %d，未命中 %d）" % [int(usage.get("hit", 0)) + int(usage.get("miss", 0)), int(usage.get("hit", 0)), int(usage.get("miss", 0))]
 	detail += "\n输出 %d Token（含推理 %d）" % [int(usage.get("output", 0)), int(usage.get("reasoning", 0))]
 	detail += "\n缺少 Token 统计的请求 %d 次" % unknown
-	detail += "\n\n余额为整个账户共享，其他密钥的消费也会影响差值。"
-	detail += "\n达到预算后停止新请求，最后一次扣费可能超出预算。"
+	if not is_gemini:
+		detail += "\n\n余额为整个账户共享，其他密钥的消费也会影响差值。"
+		detail += "\n达到预算后停止新请求，最后一次扣费可能超出预算。"
 	_ai_usage_dialog.dialog_text = detail
 	if status != _last_ai_status and reasons.has(status):
-		_show_save_toast("DeepSeek · %s，已使用离线 AI" % reasons[status], true)
+		_show_save_toast("%s · %s，已使用离线 AI" % [prov_name, reasons[status]], true)
 
 
 func _on_match_state_updated(state: Dictionary) -> void:
 	_close_country_picker()
 	var ai_status := str(state.get("deepseek_status", ""))
+	var ai_provider := str(state.get("ai_provider", "deepseek"))
+	var prov_name: String = "Gemini" if ai_provider == "gemini_cli" else "DeepSeek"
 	var ai_cid: String = str(state.get("ai_country_id", "GER" if str(state.get("selected_country_id", "GER")) == "SOV" else "SOV"))
 	var ai_name: String = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(ai_cid, ai_cid))
 	_update_ai_usage(state, ai_status)
 	if ai_status != _last_ai_status:
 		_last_ai_status = ai_status
 		if ai_status == "applied":
-			_show_save_toast("%s已采用 DeepSeek 方案" % ai_name, false)
+			_show_save_toast("%s已采用 %s 方案" % [ai_name, prov_name], false)
 	var new_phase := str(state.get("phase", ""))
 	var new_round := int(state.get("round_number", 1))
 	var drafts: Dictionary = state.get("local_drafts", {})
@@ -1046,7 +1067,7 @@ func _on_match_state_updated(state: Dictionary) -> void:
 			var win_zh := "轴心国胜利" if _map.game_winner == "axis" else ("同盟国胜利" if _map.game_winner == "allies" else "平局")
 			_turn_order_title.text = "对局结束 · %s" % win_zh
 		elif ai_status == "thinking":
-			_turn_order_title.text = "第 %d 轮 · %s正在通过 DeepSeek 决策…" % [round_number, ai_name]
+			_turn_order_title.text = "第 %d 轮 · %s正在通过 %s 决策…" % [round_number, ai_name, prov_name]
 		elif _map != null and not _map.pending_turn_order_country.is_empty():
 			var country_id: String = _map.pending_turn_order_country
 			var country_name := str(UNIT_SYMBOLS.COUNTRY_NAMES.get(country_id, country_id))

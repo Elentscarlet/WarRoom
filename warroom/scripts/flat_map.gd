@@ -466,14 +466,16 @@ func _ready() -> void:
 			if save_payload.get("deepseek", false) and save_payload.get("solo_ai", false):
 				var ai_cid: String = str(save_payload.get("ai_country_id", "GER" if str(save_payload.get("selected_country_id", "GER")) == "SOV" else "SOV"))
 				var ai_name: String = "德国" if ai_cid == "GER" else "苏联"
+				var saved_prov: String = str(save_payload.get("ai_provider", "deepseek"))
+				var prov_label: String = "Gemini" if saved_prov == "gemini_cli" else "DeepSeek"
 				var dialog := ConfirmationDialog.new()
 				dialog.title = "恢复%s AI" % ai_name
-				dialog.ok_button_text = "继续使用 DeepSeek"
+				dialog.ok_button_text = "继续使用 %s" % prov_label
 				dialog.cancel_button_text = "改用离线 AI"
 				var box := VBoxContainer.new()
 				box.add_theme_constant_override("separation", 8)
 				var info_lbl := Label.new()
-				info_lbl.text = "继续使用 DeepSeek 将发送%s视角的战况、地图及规则，按 API 用量计费。" % ai_name
+				info_lbl.text = "继续使用 %s 将发送%s视角的战况、地图及规则。" % [prov_label, ai_name]
 				info_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 				info_lbl.custom_minimum_size.x = 380
 				box.add_child(info_lbl)
@@ -492,9 +494,9 @@ func _ready() -> void:
 					if not entered.is_empty():
 						_session_ai_key = entered
 					USER_PREFS.set_ai_key(entered, remember_check.button_pressed)
-					_game_client.start_solo_from_save(save_payload, true, entered, get_solo_player_name())
+					_game_client.start_solo_from_save(save_payload, true, entered, get_solo_player_name(), saved_prov)
 				)
-				dialog.canceled.connect(func(): _game_client.start_solo_from_save(save_payload, false, "", get_solo_player_name()))
+				dialog.canceled.connect(func(): _game_client.start_solo_from_save(save_payload, false, "", get_solo_player_name(), "offline"))
 				dialog.visibility_changed.connect(func():
 					if not dialog.visible:
 						dialog.queue_free()
@@ -789,7 +791,7 @@ func get_solo_player_name() -> String:
 	return USER_PREFS.get_player_name()
 
 
-func select_country(country_id: String, focus_tile_id: String, use_ai: bool = false, deepseek: bool = false, ai_key: String = "") -> bool:
+func select_country(country_id: String, focus_tile_id: String, use_ai: bool = false, deepseek: bool = false, ai_key: String = "", ai_provider: String = "") -> bool:
 	if not _focus_camera_on_tile(focus_tile_id):
 		return false
 	if not ai_key.strip_edges().is_empty():
@@ -797,7 +799,7 @@ func select_country(country_id: String, focus_tile_id: String, use_ai: bool = fa
 	solo_ai = use_ai
 	selected_country_id = country_id
 	country_selected.emit(country_id)
-	_game_client.start_solo_match(country_id, get_selected_scenario_id(), solo_ai, deepseek, ai_key, get_solo_player_name())
+	_game_client.start_solo_match(country_id, get_selected_scenario_id(), solo_ai, deepseek, ai_key, get_solo_player_name(), ai_provider)
 	return true
 
 

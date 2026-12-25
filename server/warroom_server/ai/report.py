@@ -187,8 +187,15 @@ def _match_summary_md(record):
     if isinstance(usage, dict) and usage.get("requests"):
         lines += [
             "",
-            f"累计 DeepSeek 请求 {usage['requests']} 次 · 命中 {usage.get('hit', 0)} / 未命中 {usage.get('miss', 0)} Token · "
-            f"输出 {usage.get('output', 0)} Token · 估算花费 ¥{float(usage.get('cost_yuan', 0)):.5f}",
+            (
+                f"累计 Gemini CLI 请求 {usage['requests']} 次 · 命中 {usage.get('hit', 0)} / 未命中 {usage.get('miss', 0)} Token · "
+                f"输出 {usage.get('output', 0)} Token"
+                if record.get("ai_mode") == "gemini_cli"
+                else (
+                    f"累计 DeepSeek 请求 {usage['requests']} 次 · 命中 {usage.get('hit', 0)} / 未命中 {usage.get('miss', 0)} Token · "
+                    f"输出 {usage.get('output', 0)} Token · 估算花费 ¥{float(usage.get('cost_yuan', 0)):.5f}"
+                )
+            ),
         ]
     return "\n".join(lines)
 
@@ -266,7 +273,7 @@ def markdown_report(records):
         offline = request["event"] == "decision"
         result = request if offline else outputs.get(request["decision_id"], {})
         phase = {"PLANNING": "战略规划", "PRODUCTION": "生产", "COMBAT": "战斗姿态"}[request["phase"]]
-        source = "离线策略" if offline else "DeepSeek"
+        source = "离线策略" if offline else ("Gemini CLI" if request.get("source") == "gemini_cli" else "DeepSeek")
         time = datetime.fromisoformat(request["time"]).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
         status = result.get("status", "等待回复")
         parts += [f"## 第 {request['round']} 轮 · {phase} · {request['country']} · {source}",
