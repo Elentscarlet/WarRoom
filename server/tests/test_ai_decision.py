@@ -469,3 +469,23 @@ class DecisionTests(unittest.TestCase):
         cfg = Settings(cp)
         self.assertEqual((cfg.for_phase("COMBAT", battle_units=4).thinking, cfg.for_phase("COMBAT", battle_units=4).reasoning_effort), ("disabled", None))
         self.assertEqual((cfg.for_phase("COMBAT", battle_units=10).thinking, cfg.for_phase("COMBAT", battle_units=10).reasoning_effort), ("enabled", "low"))
+
+        # Zero enemy air auto-corrects strictly dominated CAP fighters and AA artillery
+        validated = decision.validate({"stances": {
+            "inf": {"防御": 4}, "art": {"防空": 1}, "arm": {"防御": 1},
+            "ftr": {"制空": 2}, "bmr": {"空地支援": 1},
+        }})["stances"]
+        self.assertEqual(validated["ftr"], {"对地": 2})
+        self.assertEqual(validated["art"], {"对地": 1})
+
+        # When enemy DOES have air units, CAP and AA stances are preserved as chosen
+        units_with_air = {**units, ("GER", "4"): Unit("4", tid, "air_force", {"ftr": 2}, False)}
+        session_air = open_combat_session(tid, state.tiles[tid], units_with_air)
+        state_air = replace(state, units=units_with_air, combat_sessions={tid: session_air})
+        decision_air = Decision(state_air, "SOV", tid)
+        validated_air = decision_air.validate({"stances": {
+            "inf": {"防御": 4}, "art": {"防空": 1}, "arm": {"防御": 1},
+            "ftr": {"制空": 2}, "bmr": {"空地支援": 1},
+        }})["stances"]
+        self.assertEqual(validated_air["ftr"], {"制空": 2})
+        self.assertEqual(validated_air["art"], {"防空": 1})

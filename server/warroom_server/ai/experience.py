@@ -51,7 +51,7 @@ _REVIEW_SYSTEM_PROMPT = """## 任务：战后对局经验复盘
 3. 先对照 `existing_lessons`：不要重复已有经验；若新经验能合并或替代某条旧经验，请把旧经验的 `id` 填入 `drop_ids`。
 4. 当 `track_opponent_tendencies` 为 `true` 且本局人类对手行为有明确样本时，在 `opponent_tendencies` 中提炼 0-2 条该玩家的真实习惯与针对性反制（如竞价激进/保守、造兵偏好、主攻方向、空军/防空倾向），对照 `existing_opponent_tendencies` 去重，若旧条不准确或被合并则将其 `id` 填入 `drop_tendency_ids`；否则将 `opponent_tendencies` 设为 `[]`。
 5. 如果本局过早结束（例如第1轮即投降、几乎无交战或信息不足），请将 `lessons` 和 `opponent_tendencies` 均设为 `[]`，不要硬凑。
-6. 严禁虚构输入中不存在的战斗、地块、玩家习惯或规则。"""
+6. 严禁虚构输入中不存在的战斗、地块、玩家习惯或规则，严禁出现违背规则的事实错误（例如：防空只打击空军、不能打击装甲或步兵；陆军不可沿铁路攻入敌控地块；战略轰炸不伤地面部队）。"""
 
 
 def experience_path() -> Path:

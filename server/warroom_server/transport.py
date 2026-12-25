@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from copy import copy
 import hashlib
 import ipaddress
 import json
@@ -773,6 +774,7 @@ class ClientSession:
         meter = self.meter
         meter.synced = False
         current_messages = messages
+        attempt_cfg = cfg
         status = "applied"
         usage = None
         for attempt in range(cfg.invalid_reply_retries + 1):
@@ -795,14 +797,14 @@ class ClientSession:
                     raise llm_client.ModelError("stale")
                 meter.begin(cfg, state, cid)
                 try:
-                    if cfg.log_ai_io:
+                    if attempt_cfg.log_ai_io:
                         trace = DecisionLog(state, cid, "deepseek")
                         await trace.write_async(
-                            "input", model=cfg.model, messages=current_messages, thinking=cfg.thinking,
-                            max_tokens=cfg.output_limit, reasoning_effort=cfg.reasoning_effort,
+                            "input", model=attempt_cfg.model, messages=current_messages, thinking=attempt_cfg.thinking,
+                            max_tokens=attempt_cfg.output_limit, reasoning_effort=attempt_cfg.reasoning_effort,
                         )
-                    async with _ai_semaphore(cfg.max_concurrent_ai):
-                        answer, usage = await llm_client.choose(current_messages, cfg, details=details)
+                    async with _ai_semaphore(attempt_cfg.max_concurrent_ai):
+                        answer, usage = await llm_client.choose(current_messages, attempt_cfg, details=details)
                     if details.get("finish_reason") == "length":
                         raise llm_client.ModelError("output_limit")
                 finally:
@@ -845,6 +847,20 @@ class ClientSession:
             if self._ai_task is not asyncio.current_task() or self.engine is not engine:
                 return
             self.meter.finish(status, usage)
+            if (status == "output_limit"
+                    and attempt_cfg.thinking == "enabled"
+                    and attempt_cfg.reasoning_effort in ("high", "max")
+                    and attempt < cfg.invalid_reply_retries
+                    and self._ai_still_valid(engine.state, state, tid)
+                    and meter.spent < cfg.budget
+                    and DAILY_BUDGET.within(cfg.daily_budget)):
+                attempt_cfg = copy(attempt_cfg)
+                attempt_cfg.reasoning_effort = "low"
+                current_messages = [
+                    *messages,
+                    {"role": "user", "content": "上次思考超长导致输出被截断。请大幅精简推演步骤，直接输出最终合法 JSON。"},
+                ]
+                continue
             if (status == "invalid_reply"
                     and attempt < cfg.invalid_reply_retries
                     and self._ai_still_valid(engine.state, state, tid)

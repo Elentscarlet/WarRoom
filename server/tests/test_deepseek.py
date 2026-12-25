@@ -406,7 +406,7 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
     async def test_custom_model_endpoint_and_prices(self):
         text = self.template.replace("api.deepseek.com/chat", "test.invalid/v1/chat")
         text = text.replace("model = deepseek-flash", "model = deepseek-v4-pro")
-        text = text.replace("thinking = enabled", "thinking = disabled").replace("# max_tokens = 65536", "max_tokens = 768")
+        text = text.replace("thinking = enabled", "thinking = disabled").replace("# max_tokens = 131072", "max_tokens = 768")
         self.config.write_text(text, encoding="utf-8")
         cfg = llm_client.load_settings()
         self.assertEqual(cfg.model, "deepseek-v4-pro")
@@ -626,6 +626,35 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(seen_messages[1]), 4)
         self.assertIn("Illegal route", seen_messages[1][-1]["content"])
         self.assertIn("校验失败重试", self.read_report())
+
+    async def test_output_limit_downgrades_high_effort_and_retries(self):
+        self.config.write_text(
+            self.template.replace("# reasoning_effort = high", "reasoning_effort = high"),
+            encoding="utf-8",
+        )
+        seen_efforts = []
+
+        async def mock_choose(messages, cfg, *, details=None):
+            seen_efforts.append(cfg.reasoning_effort)
+            if len(seen_efforts) == 1:
+                if details is not None:
+                    details["finish_reason"] = "length"
+                    details["reasoning_content"] = "overthinking..."
+                    details["content"] = ""
+                return None, None
+            if details is not None:
+                details["finish_reason"] = "stop"
+                details["content"] = '{"oil_bid": 0, "orders": []}'
+            return {"oil_bid": 0, "orders": []}, None
+
+        with patch.object(llm_client, "choose", side_effect=mock_choose):
+            self.start()
+            self.send("submit_planning")
+            await self.session._ai_task
+        state = self.send("get_state")["state"]
+        self.assertEqual(state["deepseek_status"], "applied")
+        self.assertEqual(seen_efforts, ["high", "low"])
+        self.assertEqual(state["planning_bids"]["SOV"], 0)
 
     async def test_germany_deepseek_ai_planning_and_combat(self):
         seen_countries = []

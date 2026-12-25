@@ -349,13 +349,30 @@ def _validate_battle_answer(cid, battle, answer):
     choices = answer["stances"]
     if not isinstance(choices, dict) or choices.keys() != allowed.keys():
         raise ValueError("Expected all participating troop types")
+    normalized = {}
     for troop, options in allowed.items():
         allocation = choices[troop]
         if (not isinstance(allocation, dict) or not set(allocation) <= set(options)
                 or any(type(n) is not int or n < 0 for n in allocation.values())
                 or sum(allocation.values()) != battle["forces"][cid][troop]):
             raise ValueError("Invalid stance or troop count")
-    return choices
+        normalized[troop] = dict(allocation)
+
+    # Deterministic safeguard: when enemy has 0 air units, CAP fighters (0 surface dice)
+    # and AA artillery (1 vs 2 surface dice) are strictly dominated and always misallocations.
+    enemy_air = int(battle.get("summary", {}).get("enemy_air_units", 0))
+    if enemy_air == 0:
+        is_sea = bool(battle.get("is_sea", False))
+        if "ftr" in normalized and normalized["ftr"].get("制空", 0) > 0:
+            surf = "对海" if is_sea else "对地"
+            if surf in allowed.get("ftr", ()):
+                moved = normalized["ftr"].pop("制空")
+                normalized["ftr"][surf] = normalized["ftr"].get(surf, 0) + moved
+        if "art" in normalized and normalized["art"].get("防空", 0) > 0:
+            if "对地" in allowed.get("art", ()):
+                moved = normalized["art"].pop("防空")
+                normalized["art"]["对地"] = normalized["art"].get("对地", 0) + moved
+    return normalized
 
 
 def _submit_battle(engine, cid, battle, answer):
