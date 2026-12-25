@@ -2241,9 +2241,12 @@ func _pending_repair_countries(st_dict: Dictionary) -> Array[String]:
 				out.append(cid)
 	var sub_opts_v: Variant = st_dict.get("escaped_sub_options", {})
 	if sub_opts_v is Dictionary:
-		for sub_cid_k in (sub_opts_v as Dictionary).keys():
+		var sub_opts_d: Dictionary = sub_opts_v as Dictionary
+		for sub_cid_k in sub_opts_d.keys():
 			var scid: String = str(sub_cid_k)
-			if not scid.is_empty() and not seen.has(scid) and not rep_confs.has(scid):
+			var opt_v: Variant = sub_opts_d[sub_cid_k]
+			var opt_can: bool = bool(opt_v.get("can_retreat", true)) if opt_v is Dictionary else false
+			if opt_can and not scid.is_empty() and not seen.has(scid) and not rep_confs.has(scid):
 				seen[scid] = true
 				out.append(scid)
 	return out
@@ -2340,22 +2343,39 @@ func _refresh_sub_retreat_bar(stage: String) -> void:
 	var opts: Dictionary = opts_v as Dictionary
 	var sub_cid: String = _active_repair_country(st_dict) if solo_hotseat else _my_country_id
 	if not opts.has(sub_cid):
-		_sub_retreat_box.visible = false
-		return
+		if solo_hotseat and not opts.is_empty():
+			sub_cid = _my_country_id if opts.has(_my_country_id) else str(opts.keys()[0])
+		else:
+			_sub_retreat_box.visible = false
+			return
 	var rep_confs: Array = st_dict.get("repair_confirmations", [])
 	if multiplayer_mode and not solo_hotseat and rep_confs.has(sub_cid):
 		_sub_retreat_box.visible = false
 		return
 
-	var info: Dictionary = opts[sub_cid]
-	var cnt: int = int(info.get("count", 0))
-	var valid_tiles_v: Variant = info.get("valid_tiles", [])
-	var valid_tiles: Array = valid_tiles_v if valid_tiles_v is Array else []
-	if cnt <= 0 or valid_tiles.is_empty():
+	var info_v: Variant = opts.get(sub_cid, {})
+	if not (info_v is Dictionary):
 		_sub_retreat_box.visible = false
 		return
-	var selected_tile: String = str(info.get("selected_tile", _current_tile_id))
+	var info: Dictionary = info_v as Dictionary
+	var cnt: int = int(info.get("count", 0))
+	if cnt <= 0:
+		_sub_retreat_box.visible = false
+		return
 	var cname: String = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(sub_cid, sub_cid))
+	var can_retreat: bool = bool(info.get("can_retreat", true))
+	var valid_tiles_v: Variant = info.get("valid_tiles", [])
+	var valid_tiles: Array = valid_tiles_v if valid_tiles_v is Array else []
+	if not can_retreat or valid_tiles.is_empty():
+		var navy_lim: int = int(info.get("navy_limit", 0))
+		_sub_retreat_box.visible = true
+		var blocked_lbl := Label.new()
+		blocked_lbl.text = "[%s] %d 艘潜艇紧急下潜脱战，但海军指挥兵牌已达上限 (%d/%d)，无法拆出撤离，将留在原编队。" % [cname, cnt, navy_lim, navy_lim]
+		blocked_lbl.add_theme_font_size_override("font_size", 11)
+		blocked_lbl.add_theme_color_override("font_color", Color("adb5bd"))
+		_sub_retreat_box.add_child(blocked_lbl)
+		return
+	var selected_tile: String = str(info.get("selected_tile", _current_tile_id))
 
 	_sub_retreat_box.visible = true
 	var lbl := Label.new()

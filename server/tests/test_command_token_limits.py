@@ -210,7 +210,11 @@ class CommandTokenLimitsTests(unittest.TestCase):
             eng.combat_roll_or_advance("A-8", country_id="GER")
             eng.combat_roll_or_advance("A-8", country_id="GER")
         snap = eng.state.to_snapshot()["combat_sessions"]["A-8"]
-        self.assertNotIn("GER", snap.get("escaped_sub_options", {}))
+        ger_sub_opt = snap.get("escaped_sub_options", {}).get("GER", {})
+        self.assertFalse(ger_sub_opt.get("can_retreat", True))
+        self.assertEqual(ger_sub_opt.get("valid_tiles"), [])
+        self.assertEqual(ger_sub_opt.get("blocked_reason"), "navy_command_limit")
+        self.assertEqual(ger_sub_opt.get("navy_limit"), 6)
         with self.assertRaises(ValueError):
             eng.combat_retreat_sub("GER", "A-8", adj_sea)
 

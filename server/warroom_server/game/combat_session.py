@@ -1232,12 +1232,18 @@ def escaped_sub_options(
     out: dict[str, dict] = {}
     for cid, cnt in counts.items():
         valid = valid_sub_retreat_tiles(tid, cid, countries, tiles, scenario_id)
-        if valid and _sub_retreat_has_command_token(session, cid, units):
-            out[cid] = {
+        if valid:
+            can_retreat = _sub_retreat_has_command_token(session, cid, units)
+            entry: dict = {
                 "count": cnt,
-                "valid_tiles": valid,
-                "selected_tile": selected.get(cid, tid),
+                "can_retreat": can_retreat,
+                "valid_tiles": valid if can_retreat else [],
+                "selected_tile": selected.get(cid, tid) if can_retreat else tid,
+                "navy_limit": command_token_limit(cid, UnitType.NAVY),
             }
+            if not can_retreat:
+                entry["blocked_reason"] = "navy_command_limit"
+            out[cid] = entry
     return out
 
 
