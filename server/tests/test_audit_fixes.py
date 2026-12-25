@@ -535,6 +535,81 @@ class AuditFixesTests(unittest.TestCase):
         self.assertEqual(len(left_units), 1)
         self.assertEqual(left_units[0].strength, {"arm": 1})
 
+    def test_victory_checked_after_all_combat_and_ignores_contested_capitals(self) -> None:
+        engine = GameEngine.from_scenario(
+            {"GER": "p1", "SOV": "p2"},
+            OfficerAssignments("p1"),
+        )
+        st = engine.state
+        # Put both G1 and R1 in conflict in COMBAT phase.
+        units = {k: u for k, u in st.units.items() if u.tile_id not in ("G1", "R1")}
+        units[("SOV", "920")] = Unit(id="920", tile_id="G1", unit_type=UnitType.ARMY, strength={"arm": 2}, used=False)
+        units[("GER", "921")] = Unit(id="921", tile_id="G1", unit_type=UnitType.ARMY, strength={"inf": 1}, used=False)
+        units[("GER", "922")] = Unit(id="922", tile_id="R1", unit_type=UnitType.ARMY, strength={"arm": 2}, used=False)
+        units[("SOV", "923")] = Unit(id="923", tile_id="R1", unit_type=UnitType.ARMY, strength={"inf": 2}, used=False)
+        countries = dict(st.countries)
+        countries["GER"] = replace(
+            countries["GER"],
+            unit_ids=[u for u in countries["GER"].unit_ids if ("GER", u) in units] + ["921", "922"],
+        )
+        countries["SOV"] = replace(
+            countries["SOV"],
+            unit_ids=[u for u in countries["SOV"].unit_ids if ("SOV", u) in units] + ["920", "923"],
+        )
+        tiles = dict(st.tiles)
+        tiles["G1"] = replace(tiles["G1"], in_conflict=True, conflict_flipped=False)
+        tiles["R1"] = replace(tiles["R1"], in_conflict=True, conflict_flipped=False)
+        engine._state = replace(
+            st,
+            round_state=RoundState(round_number=1, phase=Phase.COMBAT, officers=st.round_state.officers),
+            countries=countries,
+            tiles=tiles,
+            units=units,
+        )
+
+        # 1. Resolving G1 first (SOV captures G1) must NOT prematurely declare Allies win while R1 is unresolved.
+        after_g1 = engine.resolve_tile_battle(
+            "G1",
+            [{"country_id": "SOV", "unit_id": "920", "strength": {"arm": 2}}],
+        )
+        self.assertIn("G1", after_g1.countries["SOV"].tile_ids)
+        self.assertIsNone(after_g1.game_winner)
+
+        # 2. If R1 remains contested (both sides survive), finishing combat phase must NOT declare victory.
+        after_r1_tie = engine.resolve_tile_battle(
+            "R1",
+            [
+                {"country_id": "GER", "unit_id": "922", "strength": {"arm": 1}},
+                {"country_id": "SOV", "unit_id": "923", "strength": {"inf": 1}},
+            ],
+        )
+        self.assertTrue(after_r1_tie.tiles["R1"].in_conflict)
+        self.assertIsNone(after_r1_tie.game_winner)
+        after_combat_contested = engine.finish_combat_phase("p1")
+        self.assertIsNone(after_combat_contested.game_winner)
+
+        # 3. When SOV cleanly holds both G1 and R1 (neither in conflict), finish_combat_phase declares Allies win.
+        engine2 = GameEngine.from_scenario({"GER": "p1", "SOV": "p2"}, OfficerAssignments("p1"))
+        st2 = engine2.state
+        u2 = {k: u for k, u in st2.units.items() if u.tile_id != "G1"}
+        u2[("SOV", "930")] = Unit(id="930", tile_id="G1", unit_type=UnitType.ARMY, strength={"arm": 2}, used=False)
+        c2 = dict(st2.countries)
+        c2["GER"] = replace(c2["GER"], unit_ids=[u for u in c2["GER"].unit_ids if ("GER", u) in u2])
+        c2["SOV"] = replace(c2["SOV"], unit_ids=[u for u in c2["SOV"].unit_ids if ("SOV", u) in u2] + ["930"])
+        t2 = dict(st2.tiles)
+        t2["G1"] = replace(t2["G1"], in_conflict=True, conflict_flipped=False)
+        engine2._state = replace(
+            st2,
+            round_state=RoundState(round_number=1, phase=Phase.COMBAT, officers=st2.round_state.officers),
+            countries=c2,
+            tiles=t2,
+            units=u2,
+        )
+        engine2.resolve_tile_battle("G1", [{"country_id": "SOV", "unit_id": "930", "strength": {"arm": 2}}])
+        self.assertIsNone(engine2.state.game_winner)
+        ended = engine2.finish_combat_phase("p1")
+        self.assertEqual(ended.game_winner, "allies")
+
 
 if __name__ == "__main__":
     unittest.main()

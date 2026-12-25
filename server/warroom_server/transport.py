@@ -1,25 +1,26 @@
 import asyncio
 import base64
 from copy import copy
+from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import json
 import secrets
 import socket
 import struct
-from time import monotonic
+from time import monotonic, time
 import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import __version__
+from . import __version__, match_history
 from .ai import access_keys, experience, llm_client
 from .ai.billing import DAILY_BUDGET, Meter
 from .ai.decision import Decision
 from .ai.io_log import DecisionLog, write_match_review, write_match_summary
 from .ai.manager import advance as advance_ai
 from .game.engine import GameEngine
-from .game.movement import AXIS_COUNTRIES, ALLIED_COUNTRIES, PinChoiceRequired
+from .game.movement import AXIS_COUNTRIES, ALLIED_COUNTRIES, PinChoiceRequired, RouteChoiceRequired
 from .game.phases import OfficerAssignments, Phase
 from .game.refit import deployment_excess, valid_air_landing_tiles
 from .game.save_load import deserialize_match_state, remap_state_players, serialize_match_state
@@ -183,6 +184,7 @@ async def _run_experience_summary(
         player_profile_id = str(applied.get("player_profile_id") or "")
         if applied.get("duplicate"):
             status = "duplicate"
+        await asyncio.to_thread(match_history.attach_match_review, match_id, review)
     except asyncio.CancelledError:
         raise
     except llm_client.ModelError as exc:
@@ -229,6 +231,10 @@ class Room:
     reconnect_tokens: dict[str, str] = field(default_factory=dict)
     offline: set[str] = field(default_factory=set)
     surrender_votes: dict[str, SurrenderVote] = field(default_factory=dict)
+    created_at: float = field(default_factory=time)
+    started_at: float | None = None
+    history_recorded_match_id: str = ""
+    final_report_cache: dict | None = None
 
     def voters(self, side: str) -> set[str]:
         return {
@@ -367,6 +373,7 @@ class RoomManager:
 
 
 _GLOBAL_ROOMS = RoomManager()
+_ACTIVE_SESSIONS: set["ClientSession"] = set()
 
 
 class ClientSession:
@@ -377,8 +384,11 @@ class ClientSession:
         player_id: str = "local_player",
         room_manager: RoomManager | None = None,
         writer: asyncio.StreamWriter | None = None,
+        session_registry: set["ClientSession"] | None = None,
     ) -> None:
         self.player_id = player_id
+        self.display_name = ""
+        self.connected_at = time()
         self.engine: GameEngine | None = None
         self._solo_ai = False
         self._human_cid = "GER"
@@ -400,8 +410,12 @@ class ClientSession:
         self._summary_task: asyncio.Task | None = None
         self._ai_status = ""
         self._pending_offline_logs: list[tuple[DecisionLog, dict]] | None = None
+        self._match_started_at: float | None = None
+        self._history_recorded_match_id = ""
+        self._final_report_cache: dict | None = None
         self.room: Room | None = None
         self._room_manager = room_manager or _GLOBAL_ROOMS
+        self._sessions = session_registry if session_registry is not None else _ACTIVE_SESSIONS
         self._writer = writer
 
     @property
@@ -1081,6 +1095,72 @@ class ClientSession:
             ]
         return reply
 
+    def _record_finished_match_if_needed(self, eng: GameEngine) -> dict | None:
+        state = eng.state
+        if not state.game_winner:
+            return None
+        if self.room is not None:
+            room = self.room
+            if room.history_recorded_match_id == state.match_id and room.final_report_cache is not None:
+                return dict(room.final_report_cache)
+            players_by_country: dict[str, dict] = {}
+            for cid, country in state.countries.items():
+                is_ai = country.player_id.startswith("ai_")
+                pname = room.players.get(country.player_id, "") if not is_ai else ""
+                players_by_country[cid] = {
+                    "player_name": pname or ("AI" if is_ai else country.player_id),
+                    "is_ai": is_ai,
+                }
+            report = match_history.build_match_report(
+                state,
+                mode="multiplayer",
+                players_by_country=players_by_country,
+                ai_mode="",
+                started_at=room.started_at,
+                game_version=__version__,
+            )
+            match_history.record_finished_match(report)
+            room.history_recorded_match_id = state.match_id
+            room.final_report_cache = report
+            return dict(report)
+
+        if self._history_recorded_match_id == state.match_id and self._final_report_cache is not None:
+            return dict(self._final_report_cache)
+        if self.solo_ai:
+            ai_mode = "deepseek" if self._deepseek else "offline"
+            mode = "solo_deepseek" if self._deepseek else "solo_offline"
+            human_label = self._human_player_name or self.display_name or "玩家"
+            ai_label = "DeepSeek AI" if self._deepseek else "离线 AI"
+            players_by_country = {}
+            for cid in state.countries:
+                if cid == self._ai_cid:
+                    players_by_country[cid] = {"player_name": ai_label, "is_ai": True}
+                else:
+                    players_by_country[cid] = {"player_name": human_label, "is_ai": False}
+            usage = self.meter.summary() if (self._deepseek or self.meter.rows) else None
+        else:
+            ai_mode = ""
+            mode = "solo_sandbox"
+            human_label = self._human_player_name or self.display_name or "玩家"
+            players_by_country = {
+                cid: {"player_name": human_label, "is_ai": False}
+                for cid in state.countries
+            }
+            usage = None
+        report = match_history.build_match_report(
+            state,
+            mode=mode,
+            players_by_country=players_by_country,
+            ai_mode=ai_mode,
+            started_at=self._match_started_at,
+            usage=usage,
+            game_version=__version__,
+        )
+        match_history.record_finished_match(report)
+        self._history_recorded_match_id = state.match_id
+        self._final_report_cache = report
+        return dict(report)
+
     def _snapshot_reply(self) -> dict:
         eng = self._require_engine()
         if self.solo_ai:
@@ -1093,16 +1173,23 @@ class ClientSession:
             if eng.state.game_winner:
                 self.finalize_match()
             self._precompute_combat(eng, self._ai_cid)
+            final_report = self._record_finished_match_if_needed(eng)
             state = eng.state.to_snapshot(viewer_player_id=self.player_id)
             state.update(solo_ai=True, selected_country_id=self._human_cid, ai_country_id=self._ai_cid)
             if self._deepseek:
                 state["deepseek_status"] = self._ai_status
                 state["deepseek_usage"] = self.meter.summary()
+            if final_report is not None:
+                state["final_report"] = final_report
             return {"type": "state_snapshot", "state": state, "is_room_host": True}
+        final_report = self._record_finished_match_if_needed(eng)
         viewer = self.player_id if self.room is not None else None
+        snap = self.room.snapshot(self.player_id) if self.room else eng.state.to_snapshot()
+        if final_report is not None:
+            snap["final_report"] = final_report
         reply: dict = {
             "type": "state_snapshot",
-            "state": self.room.snapshot(self.player_id) if self.room else eng.state.to_snapshot(),
+            "state": snap,
             "is_room_host": (self.room is None or self.player_id == self.room.host_player_id),
         }
         if viewer is not None:
@@ -1122,6 +1209,12 @@ class ClientSession:
             raise PermissionError("AI 对局不允许手动修改结算。")
         if msg_type == "ping":
             return {"type": "pong"}
+        if msg_type == "register_hall":
+            return self._handle_register_hall(payload)
+        if msg_type == "get_hall_state":
+            return self._handle_get_hall_state(payload)
+        if msg_type == "get_match_report":
+            return self._handle_get_match_report(payload)
         if msg_type == "verify_ai_key":
             return self._handle_verify_ai_key(payload)
         if msg_type == "create_room":
@@ -1278,6 +1371,197 @@ class ClientSession:
             return self._handle_combat_finalize(payload)
         raise ValueError(f"Unsupported message type: {msg_type!r}.")
 
+    def _session_presence(self, sess: "ClientSession") -> dict:
+        if sess.room is not None:
+            room = sess.room
+            pname = room.players.get(sess.player_id) or sess.display_name or sess.player_id
+            owned = [cid for cid, pid in room.country_assignments.items() if pid == sess.player_id]
+            if room.engine is not None and not room.engine.state.game_winner:
+                st = room.engine.state
+                return {
+                    "player_id": sess.player_id,
+                    "player_name": pname,
+                    "activity": "multiplayer",
+                    "scenario_id": st.scenario_id,
+                    "room_id": room.room_id,
+                    "countries": owned,
+                    "round_number": st.round_state.round_number,
+                    "phase": st.round_state.phase.name,
+                    "is_self": sess is self,
+                }
+            return {
+                "player_id": sess.player_id,
+                "player_name": pname,
+                "activity": "room_waiting",
+                "scenario_id": room.scenario_id,
+                "room_id": room.room_id,
+                "countries": owned,
+                "round_number": 0,
+                "phase": "",
+                "is_self": sess is self,
+            }
+        if sess.engine is not None and not sess.engine.state.game_winner:
+            st = sess.engine.state
+            pname = sess._human_player_name or sess.display_name or "玩家"
+            if sess.solo_ai:
+                act = "solo_deepseek" if sess._deepseek else "solo_offline"
+                countries = [sess._human_cid]
+            else:
+                act = "solo_sandbox"
+                countries = []
+            return {
+                "player_id": sess.player_id,
+                "player_name": pname,
+                "activity": act,
+                "scenario_id": st.scenario_id,
+                "room_id": "",
+                "countries": countries,
+                "round_number": st.round_state.round_number,
+                "phase": st.round_state.phase.name,
+                "is_self": sess is self,
+            }
+        return {
+            "player_id": sess.player_id,
+            "player_name": sess.display_name or sess._human_player_name or "游客",
+            "activity": "hall",
+            "scenario_id": "",
+            "room_id": "",
+            "countries": [],
+            "round_number": 0,
+            "phase": "",
+            "is_self": sess is self,
+        }
+
+    def _build_hall_state(self) -> dict:
+        now_ts = time()
+        sessions = list(self._sessions)
+        if self not in sessions:
+            sessions.append(self)
+
+        online_players = [self._session_presence(s) for s in sessions]
+        order_map = {
+            "multiplayer": 0,
+            "room_waiting": 1,
+            "solo_deepseek": 2,
+            "solo_offline": 3,
+            "solo_sandbox": 4,
+            "hall": 5,
+        }
+        online_players.sort(
+            key=lambda item: (
+                0 if item.get("is_self") else 1,
+                order_map.get(str(item.get("activity")), 9),
+                str(item.get("player_name", "")).lower(),
+            )
+        )
+
+        active_matches: list[dict] = []
+        # 1. Multiplayer rooms (waiting or playing).
+        for room in list(self._room_manager.rooms.values()):
+            if room.engine is not None and room.engine.state.game_winner:
+                continue
+            is_playing = room.engine is not None
+            players_info: list[dict] = []
+            for pid, pname in room.players.items():
+                if pid in room.offline and not is_playing:
+                    continue
+                owned = [cid for cid, owner in room.country_assignments.items() if owner == pid]
+                players_info.append({
+                    "player_name": pname,
+                    "countries": owned,
+                    "is_host": pid == room.host_player_id,
+                    "offline": pid in room.offline,
+                })
+            ref_ts = room.started_at if (is_playing and room.started_at) else room.created_at
+            active_matches.append({
+                "kind": "multiplayer_room",
+                "room_id": room.room_id,
+                "status": "playing" if is_playing else "waiting",
+                "mode": "multiplayer",
+                "scenario_id": room.engine.state.scenario_id if is_playing else room.scenario_id,
+                "round_number": room.engine.state.round_state.round_number if is_playing else 0,
+                "phase": room.engine.state.round_state.phase.name if is_playing else "",
+                "player_count": len([p for p in players_info if not p["offline"]]),
+                "max_players": len(room.country_assignments),
+                "players": players_info,
+                "from_save": room.saved_state is not None,
+                "can_join": not is_playing,
+                "duration_sec": max(0, int(round(now_ts - ref_ts))),
+            })
+
+        # 2. Active solo matches.
+        for s in sessions:
+            if s.room is not None or s.engine is None or s.engine.state.game_winner:
+                continue
+            st = s.engine.state
+            pname = s._human_player_name or s.display_name or "玩家"
+            if s.solo_ai:
+                mode = "solo_deepseek" if s._deepseek else "solo_offline"
+                ai_label = "DeepSeek AI" if s._deepseek else "离线 AI"
+                players_info = [
+                    {"player_name": pname, "countries": [s._human_cid], "is_host": True, "offline": False},
+                    {"player_name": ai_label, "countries": [s._ai_cid], "is_host": False, "offline": False, "is_ai": True},
+                ]
+            else:
+                mode = "solo_sandbox"
+                players_info = [
+                    {"player_name": pname, "countries": list(st.countries.keys()), "is_host": True, "offline": False},
+                ]
+            ref_ts = s._match_started_at or s.connected_at
+            active_matches.append({
+                "kind": "solo_match",
+                "match_id": st.match_id,
+                "room_id": "",
+                "status": "playing",
+                "mode": mode,
+                "scenario_id": st.scenario_id,
+                "round_number": st.round_state.round_number,
+                "phase": st.round_state.phase.name,
+                "player_count": 1,
+                "max_players": 1,
+                "players": players_info,
+                "from_save": False,
+                "can_join": False,
+                "duration_sec": max(0, int(round(now_ts - ref_ts))),
+            })
+
+        active_matches.sort(
+            key=lambda m: (
+                0 if m["status"] == "waiting" else 1,
+                0 if m["kind"] == "multiplayer_room" else 1,
+                -int(m.get("round_number", 0)),
+            )
+        )
+
+        return {
+            "type": "hall_state",
+            "server_time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "online_players": online_players,
+            "active_matches": active_matches,
+            "recent_reports": match_history.list_match_summaries(limit=50),
+        }
+
+    def _handle_register_hall(self, payload: dict) -> dict:
+        raw_name = payload.get("player_name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            self.display_name = raw_name.strip()[:40]
+        return self._build_hall_state()
+
+    def _handle_get_hall_state(self, payload: dict) -> dict:
+        raw_name = payload.get("player_name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            self.display_name = raw_name.strip()[:40]
+        return self._build_hall_state()
+
+    def _handle_get_match_report(self, payload: dict) -> dict:
+        match_id = str(payload.get("match_id", "")).strip()
+        if not match_id:
+            raise ValueError("match_id 不能为空。")
+        report = match_history.get_match_report(match_id)
+        if report is None:
+            raise ValueError("未找到对应的战报记录。")
+        return {"type": "match_report", "report": report}
+
     def _handle_create_room(self, payload: dict) -> dict:
         if "player_name" in payload and payload["player_name"] is not None:
             player_name = str(payload["player_name"]).strip()[:40]
@@ -1308,6 +1592,7 @@ class ClientSession:
         )
         self.finalize_match(reason="player_left")
         self._set_ai()
+        self.display_name = player_name
         self.room = room
         self.engine = None
         if self._writer is not None:
@@ -1351,11 +1636,12 @@ class ClientSession:
                 if self._writer is None or req_pid == self.player_id:
                     self.player_id = req_pid
         if reconnected and self.player_id in room.players and payload.get("player_name") in (None, ""):
-            pass
+            self.display_name = room.players[self.player_id]
         else:
             if has_explicit_name and not explicit_name:
                 raise ValueError("玩家 ID 不能为空。")
             room.players[self.player_id] = player_name
+            self.display_name = player_name
         room.issue_reconnect_token(self.player_id)
         room.offline.discard(self.player_id)
         if room.host_player_id in room.offline and not room.clients:
@@ -1447,6 +1733,9 @@ class ClientSession:
             snapshot = restored.to_snapshot(viewer_player_id=self.player_id)
             self.room.with_room_info(snapshot, self.player_id)
             self.room.engine = engine
+            self.room.started_at = time()
+            self.room.history_recorded_match_id = ""
+            self.room.final_report_cache = None
             return {"type": "state_snapshot", "state": snapshot,
                     "is_room_host": True, "my_player_id": self.player_id}
         scenario_path = _scenario_path(self.room.scenario_id)
@@ -1455,6 +1744,9 @@ class ClientSession:
         if payload.get("auto_settle_economy", True):
             engine.settle_economy(self.room.host_player_id, expected_round=1)
         self.room.engine = engine
+        self.room.started_at = time()
+        self.room.history_recorded_match_id = ""
+        self.room.final_report_cache = None
         return self._snapshot_reply()
 
     def _handle_start_solo(self, payload: dict) -> dict:
@@ -1492,6 +1784,11 @@ class ClientSession:
         self.finalize_match(reason="player_left")
         self._leave_current_room()
         self._human_player_name = player_name
+        if player_name:
+            self.display_name = player_name
+        self._match_started_at = time()
+        self._history_recorded_match_id = ""
+        self._final_report_cache = None
         self.engine = engine
         ai_cid = "SOV" if country_id == "GER" else "GER"
         self._set_ai(ai, payload.get("deepseek") is True, human_cid=country_id, ai_cid=ai_cid)
@@ -1538,6 +1835,11 @@ class ClientSession:
         self.finalize_match(reason="player_left")
         self._leave_current_room()
         self._human_player_name = player_name
+        if player_name:
+            self.display_name = player_name
+        self._match_started_at = time()
+        self._history_recorded_match_id = ""
+        self._final_report_cache = None
         self.engine = GameEngine(remapped)
         ai_cid = "SOV" if primary_cid == "GER" else "GER"
         self._set_ai(
@@ -1656,11 +1958,25 @@ class ClientSession:
                 raise ValueError("Invalid leave_by_tile payload.")
             if payload.get("version") != eng.state.version:
                 raise ValueError("局面已变化，请重新执行移动指令。")
+        raw_path = payload.get("path")
+        explicit_path: list[str] | None = None
+        if raw_path is not None:
+            if not isinstance(raw_path, list) or not all(isinstance(t, str) and t for t in raw_path):
+                raise ValueError("Invalid path payload.")
+            if payload.get("version") is not None and payload.get("version") != eng.state.version:
+                raise ValueError("局面已变化，请重新执行移动指令。")
+            explicit_path = list(raw_path)
         try:
             eng.execute_movement_order(
                 self._advance_actor(eng), country_id, order_index,
                 leave_strength=leave_strength, leave_by_tile=choices,
+                path=explicit_path,
             )
+        except RouteChoiceRequired as pending_route:
+            return {
+                "type": "movement_route_choice", "order_index": order_index,
+                "country_id": country_id, "version": eng.state.version, **pending_route.info,
+            }
         except PinChoiceRequired as pending:
             return {
                 "type": "movement_pin_choice", "order_index": order_index,
@@ -2259,11 +2575,14 @@ async def _broadcast_room(
             elif cached_sender is not None and peer_writer is cached_sender[0]:
                 await _send_ws_json(peer_writer, cached_sender[1])
             elif msg_type == "state_snapshot" and room.engine is not None:
+                snap = room.snapshot(pid)
+                if room.engine.state.game_winner and room.final_report_cache is not None:
+                    snap["final_report"] = dict(room.final_report_cache)
                 await _send_ws_json(
                     peer_writer,
                     {
                         "type": "state_snapshot",
-                        "state": room.snapshot(pid),
+                        "state": snap,
                         "my_player_id": pid,
                         "room_id": room.room_id,
                         "reconnect_token": room.issue_reconnect_token(pid),
@@ -2310,6 +2629,7 @@ async def _handle_client(
     try:
         if not await _perform_handshake(reader, writer, session):
             return
+        _ACTIVE_SESSIONS.add(session)
         keepalive_task = asyncio.create_task(_ws_keepalive_loop(writer))
 
         fragments = bytearray()
@@ -2379,6 +2699,7 @@ async def _handle_client(
     except (asyncio.IncompleteReadError, ConnectionError):
         pass
     finally:
+        _ACTIVE_SESSIONS.discard(session)
         session.finalize_match(reason="player_left")
         session.cancel_ai()
         if keepalive_task is not None:

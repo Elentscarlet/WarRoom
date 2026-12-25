@@ -1,0 +1,185 @@
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from server.warroom_server import match_history
+from server.warroom_server.ai import llm_client
+from server.warroom_server.transport import ClientSession, RoomManager
+
+
+class HallAndHistoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self._orig_cfg = llm_client.CONFIG_PATH
+        llm_client.CONFIG_PATH = Path(self._tmp.name) / "deepseek.ini"
+        self.rooms = RoomManager()
+        self.sessions: set[ClientSession] = set()
+
+    def tearDown(self) -> None:
+        llm_client.CONFIG_PATH = self._orig_cfg
+        self._tmp.cleanup()
+
+    def _make_session(self, player_id: str) -> ClientSession:
+        sess = ClientSession(
+            player_id=player_id,
+            room_manager=self.rooms,
+            session_registry=self.sessions,
+        )
+        self.sessions.add(sess)
+        return sess
+
+    def test_hall_lists_online_players_waiting_rooms_and_active_solo_matches(self) -> None:
+        hall_viewer = self._make_session("p_viewer")
+        host = self._make_session("p_host")
+        solo = self._make_session("p_solo")
+
+        # 1. Host creates a multiplayer room (waiting).
+        room_reply = host.handle_message({
+            "type": "create_room",
+            "player_name": "房主甲",
+            "scenario_id": "eastern_front",
+        })
+        room_id = room_reply["lobby"]["room_id"]
+        host.handle_message({"type": "select_room_country", "country_id": "GER", "claim": True})
+
+        # 2. Solo player starts an offline AI match.
+        solo.handle_message({
+            "type": "start_solo",
+            "scenario_id": "eastern_front",
+            "country_id": "GER",
+            "solo_ai": True,
+            "deepseek": False,
+            "player_name": "单人乙",
+        })
+
+        # 3. Hall viewer registers and fetches hall state.
+        hall = hall_viewer.handle_message({"type": "register_hall", "player_name": "围观丙"})
+        self.assertEqual(hall["type"], "hall_state")
+
+        players_by_id = {p["player_id"]: p for p in hall["online_players"]}
+        self.assertEqual(set(players_by_id.keys()), {"p_viewer", "p_host", "p_solo"})
+        self.assertEqual(players_by_id["p_viewer"]["activity"], "hall")
+        self.assertTrue(players_by_id["p_viewer"]["is_self"])
+        self.assertEqual(players_by_id["p_host"]["activity"], "room_waiting")
+        self.assertEqual(players_by_id["p_host"]["room_id"], room_id)
+        self.assertEqual(players_by_id["p_solo"]["activity"], "solo_offline")
+        self.assertEqual(players_by_id["p_solo"]["countries"], ["GER"])
+
+        matches = hall["active_matches"]
+        self.assertEqual(len(matches), 2)
+        waiting_room = next(m for m in matches if m["kind"] == "multiplayer_room")
+        self.assertEqual(waiting_room["room_id"], room_id)
+        self.assertEqual(waiting_room["status"], "waiting")
+        self.assertTrue(waiting_room["can_join"])
+
+        solo_match = next(m for m in matches if m["kind"] == "solo_match")
+        self.assertEqual(solo_match["mode"], "solo_offline")
+        self.assertEqual(solo_match["status"], "playing")
+        self.assertFalse(solo_match["can_join"])
+
+        # 4. Hall viewer can directly join the waiting room by room_id.
+        join_reply = hall_viewer.handle_message({
+            "type": "join_room",
+            "room_id": room_id,
+            "player_name": "围观丙",
+        })
+        self.assertEqual(join_reply["type"], "lobby_state")
+        self.assertEqual(join_reply["lobby"]["room_id"], room_id)
+
+    def test_finished_solo_match_records_history_and_attaches_final_report(self) -> None:
+        solo = self._make_session("p_solo")
+        viewer = self._make_session("p_viewer")
+
+        solo.handle_message({
+            "type": "start_solo",
+            "scenario_id": "eastern_front",
+            "country_id": "GER",
+            "solo_ai": True,
+            "deepseek": False,
+            "player_name": "指挥官A",
+        })
+        # Surrender to finish the match immediately.
+        end_snap = solo.handle_message({
+            "type": "vote_surrender",
+            "country_id": "GER",
+            "vote_id": "",
+            "approve": True,
+        })
+        self.assertEqual(end_snap["type"], "state_snapshot")
+        state = end_snap["state"]
+        self.assertEqual(state["game_winner"], "allies")
+        self.assertIn("final_report", state)
+        report = state["final_report"]
+        self.assertEqual(report["winner"], "allies")
+        self.assertEqual(report["mode"], "solo_offline")
+        self.assertIn("GER", report["nations"])
+        self.assertIn("SOV", report["nations"])
+        self.assertEqual(report["nations"]["GER"]["player_name"], "指挥官A")
+        self.assertEqual(report["nations"]["SOV"]["player_name"], "离线 AI")
+
+        # Hall should no longer list the finished match as active, and should list it in recent_reports.
+        hall = viewer.handle_message({"type": "get_hall_state", "player_name": "观众"})
+        self.assertEqual(hall["active_matches"], [])
+        self.assertEqual(len(hall["recent_reports"]), 1)
+        summary = hall["recent_reports"][0]
+        self.assertEqual(summary["match_id"], report["match_id"])
+        self.assertEqual(summary["winner"], "allies")
+
+        # Attach an async AI review and fetch full report via get_match_report.
+        attached = match_history.attach_match_review(
+            report["match_id"],
+            {
+                "match_summary": "苏联反攻成功。",
+                "good_plays": ["稳守莫斯科"],
+                "mistakes": ["德军过早投降"],
+            },
+        )
+        self.assertTrue(attached)
+        detail = viewer.handle_message({"type": "get_match_report", "match_id": report["match_id"]})
+        self.assertEqual(detail["type"], "match_report")
+        self.assertEqual(detail["report"]["ai_review"]["match_summary"], "苏联反攻成功。")
+
+    def test_finished_multiplayer_match_records_history_once(self) -> None:
+        p1 = self._make_session("p1")
+        p2 = self._make_session("p2")
+
+        room_id = p1.handle_message({
+            "type": "create_room",
+            "player_name": "德军玩家",
+            "scenario_id": "eastern_front",
+        })["lobby"]["room_id"]
+        p2.handle_message({"type": "join_room", "room_id": room_id, "player_name": "苏军玩家"})
+        p1.handle_message({"type": "select_room_country", "country_id": "GER", "claim": True})
+        p2.handle_message({"type": "select_room_country", "country_id": "SOV", "claim": True})
+        p1.handle_message({"type": "start_room_match"})
+
+        # Active multiplayer match should show as playing and not joinable.
+        hall_mid = p1.handle_message({"type": "get_hall_state"})
+        self.assertEqual(len(hall_mid["active_matches"]), 1)
+        self.assertEqual(hall_mid["active_matches"][0]["status"], "playing")
+        self.assertFalse(hall_mid["active_matches"][0]["can_join"])
+
+        # GER surrenders -> Allies win -> recorded once in match_history.
+        end_snap = p1.handle_message({
+            "type": "vote_surrender",
+            "country_id": "GER",
+            "vote_id": "",
+            "approve": True,
+        })
+        self.assertEqual(end_snap["state"]["game_winner"], "allies")
+        self.assertIn("final_report", end_snap["state"])
+        self.assertEqual(end_snap["state"]["final_report"]["mode"], "multiplayer")
+        self.assertEqual(end_snap["state"]["final_report"]["nations"]["GER"]["player_name"], "德军玩家")
+        self.assertEqual(end_snap["state"]["final_report"]["nations"]["SOV"]["player_name"], "苏军玩家")
+
+        # Calling get_state from p2 should not duplicate the history entry.
+        p2_snap = p2.handle_message({"type": "get_state"})
+        self.assertIn("final_report", p2_snap["state"])
+
+        summaries = match_history.list_match_summaries()
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(summaries[0]["mode"], "multiplayer")
+
+
+if __name__ == "__main__":
+    unittest.main()

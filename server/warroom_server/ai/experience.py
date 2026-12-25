@@ -3,6 +3,7 @@
 from collections import Counter
 from dataclasses import asdict
 from datetime import datetime, timezone
+from functools import lru_cache
 import json
 import logging
 from pathlib import Path
@@ -11,7 +12,10 @@ from uuid import UUID
 
 from . import llm_client
 from .io_log import _lock_for, _replace_text, _rules_hash, _unit_costs_hash
+from ..game.combat_session import LAND_SLOTS, MAX_DICE_PER_STAGE, OCEAN_SLOTS
+from ..game.morale import CASUALTY_POINTS
 from ..game.movement import AXIS_COUNTRIES
+from ..game.production import UNIT_PRODUCTION_COSTS
 
 
 VALID_TAGS = ("planning", "production", "combat", "economy")
@@ -51,7 +55,41 @@ _REVIEW_SYSTEM_PROMPT = """## 任务：战后对局经验复盘
 3. 先对照 `existing_lessons`：不要重复已有经验；若新经验能合并或替代某条旧经验，请把旧经验的 `id` 填入 `drop_ids`。
 4. 当 `track_opponent_tendencies` 为 `true` 且本局人类对手行为有明确样本时，在 `opponent_tendencies` 中提炼 0-2 条该玩家的真实习惯与针对性反制（如竞价激进/保守、造兵偏好、主攻方向、空军/防空倾向），对照 `existing_opponent_tendencies` 去重，若旧条不准确或被合并则将其 `id` 填入 `drop_tendency_ids`；否则将 `opponent_tendencies` 设为 `[]`。
 5. 如果本局过早结束（例如第1轮即投降、几乎无交战或信息不足），请将 `lessons` 和 `opponent_tendencies` 均设为 `[]`，不要硬凑。
-6. 严禁虚构输入中不存在的战斗、地块、玩家习惯或规则，严禁出现违背规则的事实错误（例如：防空只打击空军、不能打击装甲或步兵；陆军不可沿铁路攻入敌控地块；战略轰炸不伤地面部队）。"""
+6. **严格遵守上方《War Room》规则、战斗参数表（d12 骰面与受击面）及单位造价**，严禁套用现实军事或其他游戏常识，严禁虚构输入中不存在的战斗、地块或习惯。尤其注意：
+   - 炮兵（`art`）为 3/12 蓝面易损且对地仅 2 骰，并非反坦或消耗装甲集群的主力（仅少量用于凑 3 兵种优势或防空），**严禁得出“多造炮兵/用炮兵消耗装甲集群”的错误结论**；
+   - 防空只打击空军、不能打击装甲或步兵；陆军不可沿铁路攻入敌控地块；战略轰炸不伤地面部队；每轮先领经济收入、再规划竞价、最后生产；
+   - `mistakes`、`good_plays`、`lessons`、`opponent_tendencies` 须前后自洽，不可前文批评某兵种暴露、后文又推荐该配比。"""
+
+
+@lru_cache(maxsize=4)
+def _review_system_prompt(scenario: str = "eastern_front") -> str:
+    rules_root = Path(__file__).with_name("rules")
+
+    def read(name: str) -> str:
+        p = rules_root / f"{name}.md"
+        return p.read_text(encoding="utf-8").strip() if p.exists() else ""
+
+    stats = [
+        "## 战斗参数",
+        f"每方空战和地/海交战各最多 {MAX_DICE_PER_STAGE} 骰；同一战场同一兵种首行为默认姿态。",
+    ]
+    for label, slots in (("### 陆地战场", LAND_SLOTS), ("### 海域战场", OCEAN_SLOTS)):
+        stats.append("")
+        stats.append(label)
+        stats.append("| 兵种 | 姿态 | 对空骰 | 轰炸/对地海 | 耐久 |")
+        stats.append("|---|---|---:|---|---:|")
+        for slot in slots:
+            stats.append(
+                f"| {slot['troop']} | {slot['stance']} | {slot['air']} | "
+                f"{slot['surface_label']}{slot['surface']} | {slot['hp']} |"
+            )
+    stats.append("")
+    stats.append("每枚伤亡分：" + json.dumps(CASUALTY_POINTS, separators=(",", ":")))
+    costs = {troop: asdict(price) for troop, price in UNIT_PRODUCTION_COSTS.items()}
+    costs_block = "## 单位造价 (unit_costs)\n" + json.dumps(costs, ensure_ascii=False, separators=(",", ":"))
+    scenario_doc = read(scenario) or read("eastern_front")
+    parts = [p for p in (read("core"), scenario_doc, read("battle"), "\n".join(stats), costs_block, _REVIEW_SYSTEM_PROMPT) if p]
+    return "\n\n".join(parts)
 
 
 def experience_path() -> Path:
@@ -580,8 +618,9 @@ def build_match_digest(
 
 
 def build_review_messages(digest: dict) -> list[dict]:
+    scenario = str(digest.get("scenario") or "eastern_front")
     return [
-        {"role": "system", "content": _REVIEW_SYSTEM_PROMPT},
+        {"role": "system", "content": _review_system_prompt(scenario)},
         {"role": "user", "content": json.dumps(digest, ensure_ascii=False, separators=(",", ":"))},
     ]
 

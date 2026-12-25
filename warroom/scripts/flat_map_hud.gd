@@ -7,6 +7,7 @@ const PANEL_BACKGROUND := Color("091725e8")
 const WINDOW_MODE := preload("res://scripts/window_mode.gd")
 const SAVE_MANAGER := preload("res://scripts/save_manager.gd")
 const USER_PREFS := preload("res://scripts/user_prefs.gd")
+const MATCH_REPORT_DIALOG := preload("res://scripts/match_report_dialog.gd")
 const PANEL_BORDER := Color("385465")
 const TITLE_COLOR := Color("e9d5a8")
 const TEXT_COLOR := Color("dce9e9")
@@ -183,10 +184,10 @@ var _last_carrier_pending_len := -1
 var _last_turn_order_filled := -1
 var _last_medals_by_country: Dictionary = {}
 var _last_status_by_country: Dictionary = {}
-var _game_over_banner: PanelContainer
-var _game_over_title: Label
-var _game_over_reason_label: Label
+var _game_over_dialog: Control
+var _reopen_report_button: Button
 var _game_over_dismissed := false
+var _last_shown_report_sig := ""
 var _game_menu: MenuButton
 var _pending_save_context: Dictionary = {}
 var _pending_save_kind := ""
@@ -259,6 +260,8 @@ func _ready() -> void:
 			_map.save_exported.connect(_on_save_exported)
 		if _map.has_signal("pin_leave_choice_requested"):
 			_map.pin_leave_choice_requested.connect(_show_pin_leave_dialog)
+		if _map.has_signal("route_choice_requested"):
+			_map.route_choice_requested.connect(_show_route_choice_dialog)
 
 	var screen := VBoxContainer.new()
 	screen.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -1070,7 +1073,10 @@ func _on_match_state_updated(state: Dictionary) -> void:
 			_close_choice(key)
 		if _battle_board.visible:
 			_battle_board.close_board()
-		_game_over_banner.move_to_front()
+		if _game_over_dialog != null and _game_over_dialog.visible:
+			_game_over_dialog.move_to_front()
+		if _reopen_report_button != null and _reopen_report_button.visible:
+			_reopen_report_button.move_to_front()
 		return
 	if _map.is_multiplayer_match:
 		if state.get("choose_country_on_join", false) or has_node("RejoinPicker"):
@@ -1288,6 +1294,8 @@ func _on_planning_orders_changed(_orders: Array) -> void:
 
 
 func _on_unit_selected_sfx(unit: Dictionary) -> void:
+	if _map != null and str(_map.current_phase) == "PLANNING":
+		_refresh_orders_list()
 	if _sfx == null or unit.is_empty():
 		return
 	match str(unit.get("unit_type", "")):
@@ -1835,6 +1843,27 @@ func _refresh_orders_list() -> void:
 		_orders_title.text = "战略指令 (%d/%d)" % [orders.size(), _map.get_max_planning_orders()]
 		if not confirmed and _map.pending_turn_order_country.is_empty():
 			_render_merge_selection_controls("提示：Ctrl+左键/框选部队合并 · 右键己方兵牌拆分")
+			var sel_u: Dictionary = _map.get_selected_unit() if _map.has_method("get_selected_unit") else {}
+			var sel_type: String = str(sel_u.get("unit_type", ""))
+			if not sel_u.is_empty() and sel_type in ["air_force", "navy"] and orders.size() < _map.get_max_planning_orders():
+				var sel_uid: String = str(sel_u.get("id", ""))
+				var sel_tid: String = str(sel_u.get("tile_id", ""))
+				var stay_btn := Button.new()
+				stay_btn.text = "%s%s 走原地（%s → %s）" % [
+					sel_uid,
+					str(UNIT_TYPE_SUFFIXES.get(sel_type, "")),
+					sel_tid,
+					sel_tid,
+				]
+				stay_btn.tooltip_text = "空军原地出击不受压制；海军执行时将选择往返中转海域（也可直接点击当前地块）"
+				stay_btn.custom_minimum_size = Vector2(0.0, 28.0)
+				stay_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+				stay_btn.add_theme_font_size_override("font_size", 12)
+				stay_btn.add_theme_color_override("font_color", TITLE_COLOR)
+				stay_btn.pressed.connect(func() -> void:
+					_map.issue_stay_in_place_order()
+				)
+				_orders_list.add_child(stay_btn)
 
 	for index in range(orders.size()):
 		var order: Dictionary = orders[index]
@@ -1842,7 +1871,9 @@ func _refresh_orders_list() -> void:
 			order.get("unit_id", ""),
 			UNIT_TYPE_SUFFIXES.get(str(order.get("unit_type", "")), ""),
 		]
-		var summary := "%s -> %s" % [unit_name, order.get("to_tile_id", "")]
+		var from_tid_ord: String = str(order.get("from_tile_id", ""))
+		var to_tid_ord: String = str(order.get("to_tile_id", ""))
+		var summary := "%s -> %s (原地)" % [unit_name, to_tid_ord] if (not from_tid_ord.is_empty() and from_tid_ord == to_tid_ord) else "%s -> %s" % [unit_name, to_tid_ord]
 		var status := str(states[index]) if (is_movement and index < states.size()) else "pending"
 		var precheck_warn := ""
 		if not is_movement and _map != null and _map.has_method("precheck_planning_order"):
@@ -4353,7 +4384,9 @@ func _show_pin_leave_dialog(order_index: int, pin_info: Dictionary) -> void:
 		if pin_info.has("previous_choices"):
 			var choices: Dictionary = pin_info["previous_choices"].duplicate(true)
 			choices[from_tid] = req
-			_map.resume_pinned_order(cid, order_index, int(pin_info["version"]), choices)
+			var raw_path: Variant = pin_info.get("path", [])
+			var chosen_path: Array = raw_path if raw_path is Array else []
+			_map.resume_pinned_order(cid, order_index, int(pin_info["version"]), choices, chosen_path)
 		else:
 			_map.execute_movement_order(order_index, req)
 	)
@@ -4424,6 +4457,102 @@ func _show_pin_leave_dialog(order_index: int, pin_info: Dictionary) -> void:
 		plus_btns[tr] = p_btn
 
 	refresh_state.call()
+	_animate_popup_in(panel)
+
+
+func _show_route_choice_dialog(order_index: int, route_info: Dictionary) -> void:
+	if _map == null:
+		return
+	var existing := get_node_or_null("RouteChoiceOverlay")
+	if existing != null:
+		existing.queue_free()
+
+	var cid: String = str(route_info.get("country_id", _map.selected_country_id))
+	var uid: String = str(route_info.get("unit_id", ""))
+	var from_tid: String = str(route_info.get("tile_id", ""))
+	var to_tid: String = str(route_info.get("to_tile_id", from_tid))
+	var version: int = int(route_info.get("version", _map.match_version))
+	var raw_opts: Variant = route_info.get("options", [])
+	var opts: Array = raw_opts if raw_opts is Array else []
+	if opts.is_empty():
+		return
+
+	var overlay := ColorRect.new()
+	overlay.name = "RouteChoiceOverlay"
+	overlay.color = Color(0.0, 0.0, 0.0, 0.56)
+	overlay.theme = _make_theme()
+	overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+	add_child(overlay)
+
+	var center := CenterContainer.new()
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	overlay.add_child(center)
+
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size = Vector2(400.0, 0.0)
+	panel.add_theme_stylebox_override("panel", _box(Color("0b1926fa"), TITLE_COLOR, 18.0, 14.0))
+	center.add_child(panel)
+
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 10)
+	panel.add_child(vbox)
+
+	var title := _label("选择海军往返路径", 18, TITLE_COLOR)
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vbox.add_child(title)
+
+	var desc := _label(
+		"海军 #%s 执行原地往返（%s → 中转海域 → %s）。海军途径海域可能触发敌舰压制，请选择本次航线：" % [uid, from_tid, to_tid],
+		12,
+		MUTED_COLOR
+	)
+	desc.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	desc.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vbox.add_child(desc)
+
+	var list_box := VBoxContainer.new()
+	list_box.add_theme_constant_override("separation", 6)
+	vbox.add_child(list_box)
+
+	for opt_v in opts:
+		if not (opt_v is Dictionary):
+			continue
+		var opt: Dictionary = opt_v as Dictionary
+		var raw_p: Variant = opt.get("path", [])
+		if not (raw_p is Array) or (raw_p as Array).size() < 3:
+			continue
+		var path_arr: Array = raw_p as Array
+		var mid_tid: String = str(opt.get("mid_tile_id", path_arr[1]))
+		var enemy_ships: int = int(opt.get("enemy_ships", 0))
+		var route_str: String = "%s → %s → %s" % [str(path_arr[0]), mid_tid, str(path_arr[2])]
+		var note_str: String = "（敌舰 %d，可能被压制）" % enemy_ships if enemy_ships > 0 else "（无敌舰）"
+		var btn := Button.new()
+		btn.text = "%s  %s" % [route_str, note_str]
+		btn.custom_minimum_size = Vector2(0.0, 36.0)
+		btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		btn.add_theme_font_size_override("font_size", 13)
+		btn.add_theme_color_override("font_color", Color("ffd43b") if enemy_ships > 0 else Color("8ce99a"))
+		var chosen_path: Array = path_arr.duplicate()
+		btn.pressed.connect(func() -> void:
+			overlay.queue_free()
+			_map.resume_routed_order(cid, order_index, version, chosen_path)
+		)
+		list_box.add_child(btn)
+
+	var cancel_row := HBoxContainer.new()
+	cancel_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	vbox.add_child(cancel_row)
+	var cancel_btn := Button.new()
+	cancel_btn.text = "取消"
+	cancel_btn.custom_minimum_size = Vector2(120.0, 32.0)
+	cancel_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	cancel_btn.pressed.connect(func() -> void:
+		if _sfx != null:
+			_sfx.play("ui_close")
+		overlay.queue_free()
+	)
+	cancel_row.add_child(cancel_btn)
 	_animate_popup_in(panel)
 
 
@@ -5631,61 +5760,93 @@ func _render_morale_penalties_panel(cid: String) -> void:
 
 
 func _build_game_over_banner(hud_theme: Theme) -> void:
-	_game_over_banner = PanelContainer.new()
-	_game_over_banner.name = "GameOverBanner"
-	_game_over_banner.theme = hud_theme
-	_game_over_banner.custom_minimum_size = Vector2(440.0, 170.0)
-	_game_over_banner.add_theme_stylebox_override("panel", _box(Color("0b1926f5"), Color("e9d5a8"), 18.0, 14.0))
-	_game_over_banner.hide()
-	add_child(_game_over_banner)
-	_game_over_banner.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
-
-	var vbox := VBoxContainer.new()
-	vbox.add_theme_constant_override("separation", 10)
-	vbox.alignment = BoxContainer.ALIGNMENT_CENTER
-	_game_over_banner.add_child(vbox)
-
-	_game_over_title = _label("对局结束", 24, TITLE_COLOR)
-	_game_over_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	vbox.add_child(_game_over_title)
-
-	_game_over_reason_label = _label("", 13, TEXT_COLOR)
-	_game_over_reason_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_game_over_reason_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	vbox.add_child(_game_over_reason_label)
-
-	var btn_row := HBoxContainer.new()
-	btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
-	btn_row.add_theme_constant_override("separation", 12)
-	vbox.add_child(btn_row)
-
-	var inspect_btn := Button.new()
-	inspect_btn.text = "留在地图"
-	inspect_btn.custom_minimum_size = Vector2(110.0, 32.0)
-	inspect_btn.pressed.connect(func() -> void:
+	_game_over_dialog = MATCH_REPORT_DIALOG.new()
+	_game_over_dialog.name = "GameOverReportDialog"
+	_game_over_dialog.theme = hud_theme
+	_game_over_dialog.inspect_board_requested.connect(func() -> void:
 		_game_over_dismissed = true
-		_game_over_banner.hide()
+		if _reopen_report_button != null:
+			_reopen_report_button.show()
 	)
-	btn_row.add_child(inspect_btn)
+	_game_over_dialog.return_menu_requested.connect(_on_return_to_main_menu)
+	add_child(_game_over_dialog)
 
-	var menu_btn := Button.new()
-	menu_btn.text = "返回主菜单"
-	menu_btn.custom_minimum_size = Vector2(120.0, 32.0)
-	menu_btn.pressed.connect(_on_return_to_main_menu)
-	btn_row.add_child(menu_btn)
+	_reopen_report_button = Button.new()
+	_reopen_report_button.name = "ReopenFinalReportButton"
+	_reopen_report_button.theme = hud_theme
+	_reopen_report_button.text = "查看终局战报"
+	_reopen_report_button.custom_minimum_size = Vector2(148.0, 34.0)
+	_reopen_report_button.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_reopen_report_button.add_theme_font_size_override("font_size", 14)
+	_reopen_report_button.add_theme_color_override("font_color", TITLE_COLOR)
+	var btn_sb := _box(Color("112738f0"), TITLE_COLOR, 14.0, 5.0)
+	btn_sb.set_border_width_all(2)
+	btn_sb.set_corner_radius_all(6)
+	var btn_hover: StyleBoxFlat = btn_sb.duplicate() as StyleBoxFlat
+	btn_hover.bg_color = Color("1b3a52f5")
+	_reopen_report_button.add_theme_stylebox_override("normal", btn_sb)
+	_reopen_report_button.add_theme_stylebox_override("hover", btn_hover)
+	_reopen_report_button.add_theme_stylebox_override("pressed", btn_hover)
+	_reopen_report_button.hide()
+	_reopen_report_button.pressed.connect(func() -> void:
+		_game_over_dismissed = false
+		_reopen_report_button.hide()
+		_last_shown_report_sig = ""
+		_refresh_game_over_banner()
+	)
+	add_child(_reopen_report_button)
+	_reopen_report_button.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	_reopen_report_button.offset_top = 86.0
+	_reopen_report_button.offset_bottom = 120.0
+	_reopen_report_button.offset_left = -74.0
+	_reopen_report_button.offset_right = 74.0
+
+
+func _build_fallback_final_report() -> Dictionary:
+	var winner: String = str(_map.game_winner)
+	var reason: String = str(_map.game_over_reason)
+	var cas: Dictionary = _map.casualty_totals if _map.casualty_totals is Dictionary else {}
+	var ax_cas: int = 0
+	var al_cas: int = 0
+	for k in cas.keys():
+		var v: Variant = cas[k]
+		if v is Dictionary:
+			ax_cas += int((v as Dictionary).get("axis", 0))
+			al_cas += int((v as Dictionary).get("allies", 0))
+	return {
+		"scenario_id": _map.get_selected_scenario_id() if _map.has_method("get_selected_scenario_id") else "eastern_front",
+		"mode": "multiplayer" if _map.is_multiplayer_match else ("solo_offline" if _map.solo_ai else "solo_sandbox"),
+		"round_number": int(_map.current_round),
+		"winner": winner,
+		"game_over_reason": reason,
+		"nations": {},
+		"side_totals": {},
+		"casualty_totals": cas,
+		"total_casualties": {"axis": ax_cas, "allies": al_cas},
+		"battle_count": _map.battle_reports.size(),
+		"battle_highlights": _map.battle_reports,
+	}
 
 
 func _refresh_game_over_banner() -> void:
-	if _game_over_banner == null or _map == null:
+	if _game_over_dialog == null or _map == null:
 		return
 	var winner := str(_map.game_winner)
 	if winner.is_empty():
 		_game_over_dismissed = false
-		_game_over_banner.hide()
+		_last_shown_report_sig = ""
+		_game_over_dialog.hide()
+		if _reopen_report_button != null:
+			_reopen_report_button.hide()
 		return
-	if _game_over_title != null:
-		_game_over_title.text = "轴心国胜利！" if winner == "axis" else ("同盟国胜利！" if winner == "allies" else "双方平局")
-	if _game_over_reason_label != null:
-		_game_over_reason_label.text = str(_map.game_over_reason) if not str(_map.game_over_reason).is_empty() else "已达成终局胜利条件"
-	if not _game_over_dismissed:
-		_game_over_banner.show()
+	var report: Dictionary = _map.final_report if not _map.final_report.is_empty() else _build_fallback_final_report()
+	if _game_over_dismissed:
+		if _reopen_report_button != null:
+			_reopen_report_button.show()
+		return
+	if _reopen_report_button != null:
+		_reopen_report_button.hide()
+	var sig: String = "%s:%s:%d:%d" % [winner, str(report.get("match_id", "")), int(report.get("round_number", 0)), int(report.get("battle_count", 0))]
+	if not _game_over_dialog.visible or sig != _last_shown_report_sig:
+		_last_shown_report_sig = sig
+		_game_over_dialog.call("show_report", report, true)

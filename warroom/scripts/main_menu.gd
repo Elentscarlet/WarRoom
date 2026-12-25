@@ -5,6 +5,7 @@ const WINDOW_MODE := preload("res://scripts/window_mode.gd")
 const GAME_CLIENT := preload("res://scripts/network/game_client.gd")
 const SAVE_MANAGER := preload("res://scripts/save_manager.gd")
 const USER_PREFS := preload("res://scripts/user_prefs.gd")
+const MATCH_REPORT_DIALOG := preload("res://scripts/match_report_dialog.gd")
 const TERRAIN := preload("res://assets/world_terrain.jpg")
 const TEXT_COLOR := Color("e4edf0")
 const ACCENT := Color("e9d5a8")
@@ -38,6 +39,25 @@ var _scenario_page: VBoxContainer
 var _multi_connect_page: VBoxContainer
 var _lobby_page: VBoxContainer
 var _saves_page: VBoxContainer
+var _hall_page: VBoxContainer
+var _main_panel: PanelContainer
+var _hall_report_dialog: Control
+var _hall_name_input: LineEdit
+var _hall_host_input: LineEdit
+var _hall_port_input: LineEdit
+var _hall_connect_btn: Button
+var _hall_create_room_btn: Button
+var _hall_status: Label
+var _hall_summary_label: Label
+var _hall_tab_matches: Button
+var _hall_tab_players: Button
+var _hall_tab_reports: Button
+var _hall_scroll: ScrollContainer
+var _hall_list_box: VBoxContainer
+var _hall_active_tab := "matches"
+var _hall_refresh_timer := 0.0
+var _hall_connected_target := ""
+var _latest_hall: Dictionary = {}
 var _saves_title: Label
 var _saves_list_box: VBoxContainer
 var _saves_status: Label
@@ -88,6 +108,7 @@ func _ready() -> void:
 	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 	var panel := PanelContainer.new()
+	_main_panel = panel
 	panel.custom_minimum_size = Vector2(540.0, 0.0)
 	var panel_style := _box(Color("0b1824f5"), Color("435764"), 32.0, 26.0)
 	panel_style.set_corner_radius_all(10)
@@ -114,21 +135,34 @@ func _ready() -> void:
 	_add_multi_connect_page(body)
 	_add_lobby_page(body)
 	_add_saves_page(body)
+	_add_hall_page(body)
+	_hall_report_dialog = MATCH_REPORT_DIALOG.new()
+	_hall_report_dialog.name = "HallMatchReportDialog"
+	add_child(_hall_report_dialog)
 	var version_text: String = str(ProjectSettings.get_setting("application/config/version", "1.0"))
 	var version_lbl := _heading("v%s" % version_text, 11, Color("5f7886"))
 	version_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	body.add_child(version_lbl)
-	var fit_lobby := func() -> void:
+	var fit_layout := func() -> void:
+		if _hall_page != null and _hall_page.visible:
+			var target_w: float = clampf(size.x * 0.86, 660.0, 880.0)
+			panel.custom_minimum_size.x = target_w
+			var fixed_h: float = panel.get_combined_minimum_size().y - _hall_scroll.custom_minimum_size.y
+			var avail_h: float = clampf(size.y - fixed_h - 40.0, 220.0, 400.0)
+			_hall_scroll.custom_minimum_size.y = avail_h
+			return
+		panel.custom_minimum_size.x = 540.0
 		if not _lobby_page.visible:
 			return
 		# Reserve the header, status, action buttons and panel margins before sizing the grid.
 		var fixed_height := panel.get_combined_minimum_size().y - _lobby_scroll.get_combined_minimum_size().y
 		var available := maxf(0.0, size.y - fixed_height - 32.0)
 		_lobby_scroll.custom_minimum_size.y = minf(available, _lobby_countries_grid.get_combined_minimum_size().y)
-	resized.connect(fit_lobby)
-	panel.minimum_size_changed.connect(fit_lobby)
-	_lobby_countries_grid.minimum_size_changed.connect(fit_lobby)
-	_lobby_page.visibility_changed.connect(fit_lobby)
+	resized.connect(fit_layout)
+	panel.minimum_size_changed.connect(fit_layout)
+	_lobby_countries_grid.minimum_size_changed.connect(fit_layout)
+	_lobby_page.visibility_changed.connect(fit_layout)
+	_hall_page.visibility_changed.connect(fit_layout)
 	_show_modes()
 	panel.modulate.a = 0.0
 	create_tween().tween_property(panel, "modulate:a", 1.0, 0.45).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
@@ -188,19 +222,24 @@ func _add_mode_page(parent: VBoxContainer) -> void:
 	_mode_page.add_child(_heading("选择模式", 23, TEXT_COLOR))
 
 	_solo_button = _button("单人模式\n对战 AI · 选择剧本开始", &"SinglePlayer")
-	_solo_button.custom_minimum_size.y = 68.0
+	_solo_button.custom_minimum_size.y = 60.0
 	_solo_button.pressed.connect(_show_scenarios)
 	_mode_page.add_child(_solo_button)
 
 	var load_btn := _button("读取存档\n继续之前保存的对局", &"LoadSoloSave")
-	load_btn.custom_minimum_size.y = 68.0
+	load_btn.custom_minimum_size.y = 60.0
 	load_btn.pressed.connect(func() -> void: _show_saves("solo"))
 	_mode_page.add_child(load_btn)
 
 	var multiplayer := _button("多人模式\n局域网联机 · 也可从存档开房", &"Multiplayer")
-	multiplayer.custom_minimum_size.y = 68.0
+	multiplayer.custom_minimum_size.y = 60.0
 	multiplayer.pressed.connect(_show_multi_connect)
 	_mode_page.add_child(multiplayer)
+
+	var hall_btn := _button("在线大厅\n查看在线玩家 · 进行中对局 · 历史战报", &"OnlineHall")
+	hall_btn.custom_minimum_size.y = 60.0
+	hall_btn.pressed.connect(_show_hall)
+	_mode_page.add_child(hall_btn)
 
 	var fullscreen := _button("", &"ToggleFullscreen")
 	var window := get_window()
@@ -543,6 +582,117 @@ func _add_saves_page(parent: VBoxContainer) -> void:
 	_saves_page.add_child(back)
 
 
+func _add_hall_page(parent: VBoxContainer) -> void:
+	_hall_page = VBoxContainer.new()
+	_hall_page.add_theme_constant_override("separation", 10)
+	parent.add_child(_hall_page)
+
+	var header_row := HBoxContainer.new()
+	header_row.add_theme_constant_override("separation", 10)
+	_hall_page.add_child(header_row)
+	header_row.add_child(_heading("在线大厅", 22, ACCENT))
+	_hall_summary_label = _heading("未连接服务器", 13, Color("9ab0ba"))
+	_hall_summary_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_hall_summary_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_hall_summary_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	header_row.add_child(_hall_summary_label)
+
+	var hall_srv: Dictionary = USER_PREFS.get_hall_server()
+	var conn_row := HBoxContainer.new()
+	conn_row.add_theme_constant_override("separation", 8)
+	_hall_page.add_child(conn_row)
+
+	_hall_name_input = LineEdit.new()
+	_hall_name_input.placeholder_text = "玩家 ID"
+	_hall_name_input.text = USER_PREFS.get_player_name()
+	_hall_name_input.custom_minimum_size.x = 136.0
+	_hall_name_input.text_changed.connect(func(new_text: String) -> void:
+		_sync_player_name_inputs(new_text, false)
+	)
+	conn_row.add_child(_hall_name_input)
+
+	_hall_host_input = LineEdit.new()
+	_hall_host_input.placeholder_text = "服务器 IP / 域名"
+	_hall_host_input.text = str(hall_srv.get("host", "127.0.0.1"))
+	_hall_host_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	conn_row.add_child(_hall_host_input)
+
+	_hall_port_input = LineEdit.new()
+	_hall_port_input.placeholder_text = "端口"
+	_hall_port_input.text = str(hall_srv.get("port", "8765"))
+	_hall_port_input.custom_minimum_size.x = 74.0
+	conn_row.add_child(_hall_port_input)
+
+	_hall_connect_btn = Button.new()
+	_hall_connect_btn.text = "连接 / 刷新"
+	_hall_connect_btn.custom_minimum_size = Vector2(104.0, 36.0)
+	_hall_connect_btn.add_theme_font_size_override("font_size", 14)
+	_hall_connect_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_hall_connect_btn.pressed.connect(func() -> void: _connect_and_refresh_hall(true))
+	conn_row.add_child(_hall_connect_btn)
+
+	var tab_row := HBoxContainer.new()
+	tab_row.add_theme_constant_override("separation", 8)
+	_hall_page.add_child(tab_row)
+
+	_hall_tab_matches = _hall_tab_button("进行中对局 (0)", "matches")
+	_hall_tab_players = _hall_tab_button("在线玩家 (0)", "players")
+	_hall_tab_reports = _hall_tab_button("历史战报 (0)", "reports")
+	tab_row.add_child(_hall_tab_matches)
+	tab_row.add_child(_hall_tab_players)
+	tab_row.add_child(_hall_tab_reports)
+
+	_hall_scroll = ScrollContainer.new()
+	_hall_scroll.custom_minimum_size = Vector2(0.0, 310.0)
+	_hall_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_hall_page.add_child(_hall_scroll)
+
+	_hall_list_box = VBoxContainer.new()
+	_hall_list_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_hall_list_box.add_theme_constant_override("separation", 8)
+	_hall_scroll.add_child(_hall_list_box)
+
+	_hall_status = _heading("", 12, Color("9ab0ba"))
+	_hall_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_hall_page.add_child(_hall_status)
+
+	var footer := HBoxContainer.new()
+	footer.add_theme_constant_override("separation", 10)
+	_hall_page.add_child(footer)
+
+	var back_btn := _button("返回", &"HallBack")
+	back_btn.custom_minimum_size = Vector2(110.0, 44.0)
+	back_btn.pressed.connect(func() -> void:
+		_end_busy()
+		_hall_connected_target = ""
+		if _net_client != null and is_instance_valid(_net_client) and _net_client.has_method("disconnect_from_server"):
+			_net_client.disconnect_from_server()
+		_show_modes()
+	)
+	footer.add_child(back_btn)
+
+	_hall_create_room_btn = _button("在此服务器创建多人房间", &"HallCreateRoom")
+	_hall_create_room_btn.custom_minimum_size.y = 44.0
+	_hall_create_room_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_hall_create_room_btn.pressed.connect(_on_hall_create_room)
+	footer.add_child(_hall_create_room_btn)
+
+
+func _hall_tab_button(title: String, tab_key: String) -> Button:
+	var btn := Button.new()
+	btn.text = title
+	btn.toggle_mode = true
+	btn.custom_minimum_size.y = 36.0
+	btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	btn.add_theme_font_size_override("font_size", 14)
+	btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	btn.pressed.connect(func() -> void:
+		_hall_active_tab = tab_key
+		_refresh_hall_tabs_and_list()
+	)
+	return btn
+
+
 func _ensure_net_client() -> Node:
 	if _net_client != null and is_instance_valid(_net_client):
 		return _net_client
@@ -557,12 +707,20 @@ func _ensure_net_client() -> Node:
 	tree.root.add_child(_net_client)
 	tree.set_meta("multiplayer_client", _net_client)
 	_net_client.lobby_received.connect(_on_lobby_received)
+	_net_client.hall_received.connect(_on_hall_received)
+	_net_client.match_report_received.connect(_on_match_report_received)
 	_net_client.state_received.connect(_on_multi_match_started)
 	_net_client.request_failed.connect(_on_multi_error)
 	return _net_client
 
 
 func _process(delta: float) -> void:
+	if _hall_page != null and _hall_page.visible and not _busy and not _hall_connected_target.is_empty():
+		if _net_client != null and is_instance_valid(_net_client) and _net_client.has_method("is_ws_open") and bool(_net_client.call("is_ws_open")):
+			_hall_refresh_timer += delta
+			if _hall_refresh_timer >= 5.0:
+				_hall_refresh_timer = 0.0
+				_net_client.get_hall_state(_hall_name_input.text.strip_edges())
 	if not _busy or _busy_label == null or not is_instance_valid(_busy_label):
 		return
 	_busy_time += delta
@@ -586,7 +744,7 @@ func _end_busy() -> void:
 
 
 func _refresh_busy_buttons() -> void:
-	for b: Button in [_create_btn, _join_btn, _save_room_btn]:
+	for b: Button in [_create_btn, _join_btn, _save_room_btn, _hall_connect_btn, _hall_create_room_btn]:
 		if b != null:
 			b.disabled = _busy
 
@@ -618,6 +776,33 @@ func _on_multi_error(message: String) -> void:
 	_set_status(_multi_status, message, true)
 	_set_status(_lobby_status, message, true)
 	_set_status(_saves_status, message, true)
+	_set_status(_hall_status, message, true)
+	if _hall_page != null and _hall_page.visible:
+		_hall_summary_label.text = "连接失败"
+
+
+func _on_hall_received(hall: Dictionary) -> void:
+	_end_busy()
+	_latest_hall = hall
+	_hall_refresh_timer = 0.0
+	if _hall_page == null or not _hall_page.visible:
+		return
+	var raw_players: Variant = hall.get("online_players", [])
+	var raw_matches: Variant = hall.get("active_matches", [])
+	var raw_reports: Variant = hall.get("recent_reports", [])
+	var p_cnt: int = (raw_players as Array).size() if raw_players is Array else 0
+	var m_cnt: int = (raw_matches as Array).size() if raw_matches is Array else 0
+	var r_cnt: int = (raw_reports as Array).size() if raw_reports is Array else 0
+	_hall_summary_label.text = "已连接 · 在线 %d 人 · 进行中 %d 局 · 战报 %d 份" % [p_cnt, m_cnt, r_cnt]
+	var srv_time: String = str(hall.get("server_time", "")).replace("T", " ").left(19)
+	_set_status(_hall_status, "已同步（每 5 秒自动刷新）%s" % ("" if srv_time.is_empty() else "· UTC %s" % srv_time), false)
+	_refresh_hall_tabs_and_list()
+
+
+func _on_match_report_received(report: Dictionary) -> void:
+	_end_busy()
+	if _hall_report_dialog != null:
+		_hall_report_dialog.call("show_report", report, false)
 
 
 func _on_multi_match_started(state: Dictionary) -> void:
@@ -781,6 +966,10 @@ func _show_modes() -> void:
 		_lobby_page.hide()
 	if _saves_page != null:
 		_saves_page.hide()
+	if _hall_page != null:
+		_hall_page.hide()
+	if _main_panel != null:
+		_main_panel.custom_minimum_size.x = 540.0
 	_mode_page.show()
 	_solo_button.grab_focus()
 
@@ -791,6 +980,10 @@ func _show_multi_connect() -> void:
 	_lobby_page.hide()
 	if _saves_page != null:
 		_saves_page.hide()
+	if _hall_page != null:
+		_hall_page.hide()
+	if _main_panel != null:
+		_main_panel.custom_minimum_size.x = 540.0
 	_multi_status.text = ""
 	_multi_connect_page.show()
 
@@ -801,6 +994,10 @@ func _show_lobby() -> void:
 	_multi_connect_page.hide()
 	if _saves_page != null:
 		_saves_page.hide()
+	if _hall_page != null:
+		_hall_page.hide()
+	if _main_panel != null:
+		_main_panel.custom_minimum_size.x = 540.0
 	_lobby_page.show()
 
 
@@ -812,6 +1009,10 @@ func _show_scenarios() -> void:
 		_lobby_page.hide()
 	if _saves_page != null:
 		_saves_page.hide()
+	if _hall_page != null:
+		_hall_page.hide()
+	if _main_panel != null:
+		_main_panel.custom_minimum_size.x = 540.0
 	_scenario_button.set_pressed_no_signal(false)
 	_europe_button.set_pressed_no_signal(false)
 	_pacific_button.set_pressed_no_signal(false)
@@ -829,10 +1030,384 @@ func _show_saves(mode: String) -> void:
 	_scenario_page.hide()
 	_multi_connect_page.hide()
 	_lobby_page.hide()
+	if _hall_page != null:
+		_hall_page.hide()
+	if _main_panel != null:
+		_main_panel.custom_minimum_size.x = 540.0
 	_saves_title.text = "从存档创建多人房间" if mode == "multiplayer" else "读取单人存档"
 	_saves_status.text = ""
 	_refresh_saves_list()
 	_saves_page.show()
+
+
+func _show_hall() -> void:
+	_mode_page.hide()
+	_scenario_page.hide()
+	_multi_connect_page.hide()
+	_lobby_page.hide()
+	if _saves_page != null:
+		_saves_page.hide()
+	_hall_page.show()
+	_refresh_hall_tabs_and_list()
+	_connect_and_refresh_hall(true)
+
+
+func _connect_and_refresh_hall(show_busy: bool = true) -> void:
+	if _hall_host_input == null or _hall_port_input == null:
+		return
+	var host_raw: String = _hall_host_input.text
+	var port_raw: String = _hall_port_input.text
+	USER_PREFS.set_hall_server(host_raw, port_raw)
+	var pname: String = _hall_name_input.text.strip_edges() if _hall_name_input != null else ""
+	if not pname.is_empty():
+		_save_player_name_pref(pname)
+	var target: Dictionary = _resolve_server_target(host_raw, port_raw)
+	var host_str: String = str(target["host"])
+	var port_num: int = int(target["port"])
+	var is_local: bool = bool(target["is_local"])
+	var target_url: String = str(target["url"])
+	var client := _ensure_net_client()
+	if target_url != _hall_connected_target or not (client.has_method("is_ws_open") and bool(client.call("is_ws_open"))):
+		if is_local:
+			client.configure_remote("127.0.0.1", port_num, true, "0.0.0.0")
+		else:
+			client.configure_remote(host_str, port_num, false, "", target_url)
+		_hall_connected_target = target_url
+	if show_busy:
+		_begin_busy(_hall_status, "正在连接大厅 %s:%d" % [host_str, port_num])
+	_hall_refresh_timer = 0.0
+	client.register_hall(pname)
+
+
+func _on_hall_create_room() -> void:
+	var pname: String = _hall_name_input.text.strip_edges() if _hall_name_input != null else ""
+	if pname.is_empty():
+		_set_status(_hall_status, "请先在上方输入玩家 ID 再创建房间", true)
+		if _hall_name_input != null:
+			_hall_name_input.grab_focus()
+		return
+	_save_player_name_pref(pname)
+	USER_PREFS.set_hall_server(_hall_host_input.text, _hall_port_input.text)
+	USER_PREFS.set_multi_server(_hall_host_input.text, _hall_port_input.text)
+	var target: Dictionary = _resolve_server_target(_hall_host_input.text, _hall_port_input.text)
+	var host_str: String = str(target["host"])
+	var port_num: int = int(target["port"])
+	var is_local: bool = bool(target["is_local"])
+	var client := _ensure_net_client()
+	if is_local:
+		client.configure_remote("127.0.0.1", port_num, true, "0.0.0.0")
+	else:
+		client.configure_remote(host_str, port_num, false, "", str(target["url"]))
+	_hall_connected_target = str(target["url"])
+	_begin_busy(_hall_status, "正在创建房间")
+	client.create_room(pname, "eastern_front")
+
+
+func _on_hall_join_room(room_id: String) -> void:
+	var pname: String = _hall_name_input.text.strip_edges() if _hall_name_input != null else ""
+	if pname.is_empty():
+		_set_status(_hall_status, "请先在上方输入玩家 ID 再加入房间", true)
+		if _hall_name_input != null:
+			_hall_name_input.grab_focus()
+		return
+	_save_player_name_pref(pname)
+	USER_PREFS.set_hall_server(_hall_host_input.text, _hall_port_input.text)
+	USER_PREFS.set_multi_server(_hall_host_input.text, _hall_port_input.text)
+	var client := _ensure_net_client()
+	_begin_busy(_hall_status, "正在加入房间 %s" % room_id)
+	client.join_room(room_id, pname)
+
+
+func _refresh_hall_tabs_and_list() -> void:
+	if _hall_list_box == null:
+		return
+	var raw_matches: Variant = _latest_hall.get("active_matches", [])
+	var raw_players: Variant = _latest_hall.get("online_players", [])
+	var raw_reports: Variant = _latest_hall.get("recent_reports", [])
+	var matches: Array = raw_matches if raw_matches is Array else []
+	var players: Array = raw_players if raw_players is Array else []
+	var reports: Array = raw_reports if raw_reports is Array else []
+
+	_hall_tab_matches.text = "进行中对局 (%d)" % matches.size()
+	_hall_tab_players.text = "在线玩家 (%d)" % players.size()
+	_hall_tab_reports.text = "历史战报 (%d)" % reports.size()
+	_hall_tab_matches.set_pressed_no_signal(_hall_active_tab == "matches")
+	_hall_tab_players.set_pressed_no_signal(_hall_active_tab == "players")
+	_hall_tab_reports.set_pressed_no_signal(_hall_active_tab == "reports")
+
+	for ch in _hall_list_box.get_children():
+		_hall_list_box.remove_child(ch)
+		ch.queue_free()
+
+	if _hall_active_tab == "matches":
+		_populate_hall_matches(matches)
+	elif _hall_active_tab == "players":
+		_populate_hall_players(players)
+	else:
+		_populate_hall_reports(reports)
+
+
+func _populate_hall_matches(matches: Array) -> void:
+	if matches.is_empty():
+		var empty_lbl := _heading("当前暂无进行中的对局或等待中的房间", 14, Color("9ab0ba"))
+		empty_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		_hall_list_box.add_child(empty_lbl)
+		return
+	for item_v in matches:
+		if not (item_v is Dictionary):
+			continue
+		var m: Dictionary = item_v as Dictionary
+		var status: String = str(m.get("status", "playing"))
+		var mode: String = str(m.get("mode", ""))
+		var sc_id: String = str(m.get("scenario_id", "eastern_front"))
+		var sc_lbl: String = str(SCENARIO_LABELS.get(sc_id, sc_id))
+		var room_id: String = str(m.get("room_id", ""))
+		var rnd: int = int(m.get("round_number", 0))
+		var ph_key: String = str(m.get("phase", ""))
+		var ph_lbl: String = str(SAVE_MANAGER.PHASE_LABELS.get(ph_key, ph_key))
+		var can_join: bool = bool(m.get("can_join", false)) and not room_id.is_empty()
+		var duration_sec: int = int(m.get("duration_sec", 0))
+
+		var card := PanelContainer.new()
+		var border_col: Color = Color("51cf66") if can_join else Color("3d5a6c")
+		card.add_theme_stylebox_override("panel", _box(Color("112434"), border_col, 12.0, 9.0))
+		_hall_list_box.add_child(card)
+
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 10)
+		card.add_child(row)
+
+		var info := VBoxContainer.new()
+		info.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		info.add_theme_constant_override("separation", 4)
+		row.add_child(info)
+
+		var top := HBoxContainer.new()
+		top.add_theme_constant_override("separation", 6)
+		info.add_child(top)
+
+		var badge_text: String = "联机 · 等待中" if status == "waiting" else ("联机 · 对局中" if mode == "multiplayer" else ("DeepSeek AI" if mode == "solo_deepseek" else ("离线 AI" if mode == "solo_offline" else "沙盒")))
+		var badge_bg: Color = Color("1f472d") if status == "waiting" else (Color("3a2b52") if mode == "solo_deepseek" else Color("1c3448"))
+		var badge_bdr: Color = Color("69db7c") if status == "waiting" else (Color("b197fc") if mode == "solo_deepseek" else Color("5aa0c8"))
+		top.add_child(_hall_chip(badge_text, badge_bg, badge_bdr))
+
+		var title_str: String = ""
+		if not room_id.is_empty():
+			title_str = "房间 %s · %s" % [room_id, sc_lbl]
+			if bool(m.get("from_save", false)):
+				title_str += "（存档）"
+		else:
+			title_str = sc_lbl
+		if status == "playing" and rnd > 0:
+			title_str += " · 第 %d 轮 %s" % [rnd, ph_lbl]
+		elif status == "waiting":
+			title_str += " · %d/%d 席" % [int(m.get("player_count", 0)), int(m.get("max_players", 2))]
+		var title_lbl := _heading(title_str, 15, TEXT_COLOR)
+		title_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		title_lbl.clip_text = true
+		title_lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		top.add_child(title_lbl)
+
+		var p_parts: Array[String] = []
+		var raw_p: Variant = m.get("players", [])
+		if raw_p is Array:
+			for pv in (raw_p as Array):
+				if not (pv is Dictionary):
+					continue
+				var pd: Dictionary = pv as Dictionary
+				var pn: String = str(pd.get("player_name", "玩家"))
+				var raw_cs: Variant = pd.get("countries", [])
+				var c_labels: Array[String] = []
+				if raw_cs is Array:
+					for cv in (raw_cs as Array):
+						c_labels.append(str(COUNTRY_LABELS.get(str(cv), str(cv))))
+				if not c_labels.is_empty():
+					pn += "(%s)" % "/".join(c_labels)
+				if bool(pd.get("is_host", false)) and mode == "multiplayer":
+					pn += "[房主]"
+				p_parts.append(pn)
+		var sub_str: String = "参战：%s" % (" vs ".join(p_parts) if not p_parts.is_empty() else "等待玩家加入")
+		if duration_sec > 0:
+			sub_str += " · 已进行 %s" % MATCH_REPORT_DIALOG._format_duration(duration_sec)
+		var sub_lbl := _heading(sub_str, 12, Color("9eb6c0"))
+		sub_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		info.add_child(sub_lbl)
+
+		if can_join:
+			var target_room: String = room_id
+			var join_b := Button.new()
+			join_b.text = "一键加入"
+			join_b.custom_minimum_size = Vector2(92.0, 38.0)
+			join_b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+			join_b.add_theme_font_size_override("font_size", 14)
+			join_b.add_theme_color_override("font_color", Color("d3f9d8"))
+			join_b.add_theme_stylebox_override("normal", _box(Color("1f563d"), Color("51cf66"), 10.0, 6.0))
+			join_b.add_theme_stylebox_override("hover", _box(Color("286b4c"), Color("8ce99a"), 10.0, 6.0))
+			join_b.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+			join_b.pressed.connect(func() -> void: _on_hall_join_room(target_room))
+			row.add_child(join_b)
+
+
+func _populate_hall_players(players: Array) -> void:
+	if players.is_empty():
+		var empty_lbl := _heading("当前没有在线玩家", 14, Color("9ab0ba"))
+		empty_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		_hall_list_box.add_child(empty_lbl)
+		return
+	var activity_labels := {
+		"hall": ["在线大厅", Color("162b3a"), Color("5aa0c8")],
+		"room_waiting": ["房间等待中", Color("1f472d"), Color("69db7c")],
+		"multiplayer": ["多人联机中", Color("1f3a52"), Color("74c0fc")],
+		"solo_deepseek": ["DeepSeek 对局", Color("3a2b52"), Color("b197fc")],
+		"solo_offline": ["离线 AI 对局", Color("1b3d38"), Color("63e6be")],
+		"solo_sandbox": ["单人沙盒中", Color("2c333a"), Color("868e96")],
+	}
+	for pv in players:
+		if not (pv is Dictionary):
+			continue
+		var p: Dictionary = pv as Dictionary
+		var pname: String = str(p.get("player_name", "游客"))
+		var is_self: bool = bool(p.get("is_self", false))
+		var act: String = str(p.get("activity", "hall"))
+		var sc_id: String = str(p.get("scenario_id", ""))
+		var room_id: String = str(p.get("room_id", ""))
+		var rnd: int = int(p.get("round_number", 0))
+		var ph_key: String = str(p.get("phase", ""))
+
+		var card := PanelContainer.new()
+		card.add_theme_stylebox_override("panel", _box(Color("112434"), ACCENT if is_self else Color("344f60"), 12.0, 8.0))
+		_hall_list_box.add_child(card)
+
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 10)
+		card.add_child(row)
+
+		var name_lbl := _heading(pname, 15, ACCENT if is_self else TEXT_COLOR)
+		row.add_child(name_lbl)
+		if is_self:
+			row.add_child(_hall_chip("我", Color("3b3116"), ACCENT))
+
+		var meta_arr: Array = activity_labels.get(act, ["在线", Color("162b3a"), Color("5aa0c8")])
+		row.add_child(_hall_chip(str(meta_arr[0]), meta_arr[1] as Color, meta_arr[2] as Color))
+
+		var detail_parts: Array[String] = []
+		if not room_id.is_empty():
+			detail_parts.append("房间 %s" % room_id)
+		if not sc_id.is_empty():
+			detail_parts.append(str(SCENARIO_LABELS.get(sc_id, sc_id)))
+		var raw_cs: Variant = p.get("countries", [])
+		if raw_cs is Array and not (raw_cs as Array).is_empty():
+			var c_names: Array[String] = []
+			for c in (raw_cs as Array):
+				c_names.append(str(COUNTRY_LABELS.get(str(c), str(c))))
+			detail_parts.append("/".join(c_names))
+		if rnd > 0:
+			detail_parts.append("第%d轮 %s" % [rnd, str(SAVE_MANAGER.PHASE_LABELS.get(ph_key, ph_key))])
+		var detail_lbl := _heading(" · ".join(detail_parts), 12, Color("9eb6c0"))
+		detail_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		detail_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		detail_lbl.clip_text = true
+		detail_lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		row.add_child(detail_lbl)
+
+
+func _populate_hall_reports(reports: Array) -> void:
+	if reports.is_empty():
+		var empty_lbl := _heading("暂无已结束的历史战报（完成一场对局后将自动归档）", 14, Color("9ab0ba"))
+		empty_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		_hall_list_box.add_child(empty_lbl)
+		return
+	for rv in reports:
+		if not (rv is Dictionary):
+			continue
+		var r: Dictionary = rv as Dictionary
+		var match_id: String = str(r.get("match_id", ""))
+		var winner: String = str(r.get("winner", ""))
+		var mode: String = str(r.get("mode", ""))
+		var sc_id: String = str(r.get("scenario_id", "eastern_front"))
+		var rnd: int = int(r.get("round_number", 1))
+		var b_cnt: int = int(r.get("battle_count", 0))
+		var fin_at: String = MATCH_REPORT_DIALOG._format_time_short(str(r.get("finished_at", "")))
+		var reason: String = str(r.get("game_over_reason", "")).strip_edges()
+
+		var card := PanelContainer.new()
+		card.add_theme_stylebox_override("panel", _box(Color("112434"), Color("3d5a6c"), 12.0, 9.0))
+		_hall_list_box.add_child(card)
+
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 10)
+		card.add_child(row)
+
+		var info := VBoxContainer.new()
+		info.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		info.add_theme_constant_override("separation", 4)
+		row.add_child(info)
+
+		var top := HBoxContainer.new()
+		top.add_theme_constant_override("separation", 6)
+		info.add_child(top)
+
+		var win_txt: String = "轴心胜" if winner == "axis" else ("同盟胜" if winner == "allies" else "平局")
+		var win_bg: Color = Color("4a1e24") if winner == "axis" else (Color("183b2c") if winner == "allies" else Color("423514"))
+		var win_bdr: Color = Color("ff8787") if winner == "axis" else (Color("69db7c") if winner == "allies" else Color("ffd43b"))
+		top.add_child(_hall_chip(win_txt, win_bg, win_bdr))
+
+		var mode_txt: String = "DeepSeek" if mode == "solo_deepseek" else ("离线AI" if mode == "solo_offline" else ("联机" if mode == "multiplayer" else "沙盒"))
+		var mode_bg: Color = Color("3a2b52") if mode == "solo_deepseek" else Color("1c3448")
+		var mode_bdr: Color = Color("b197fc") if mode == "solo_deepseek" else Color("5aa0c8")
+		top.add_child(_hall_chip(mode_txt, mode_bg, mode_bdr))
+
+		if bool(r.get("has_review", false)):
+			top.add_child(_hall_chip("AI复盘", Color("222040"), Color("9775fa")))
+
+		var title_lbl := _heading("%s · 共 %d 轮 · %d 场战役" % [str(SCENARIO_LABELS.get(sc_id, sc_id)), rnd, b_cnt], 14, TEXT_COLOR)
+		title_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		title_lbl.clip_text = true
+		title_lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		top.add_child(title_lbl)
+
+		if not fin_at.is_empty():
+			top.add_child(_heading(fin_at, 11, Color("7f99a5")))
+
+		var p_parts: Array[String] = []
+		var raw_p: Variant = r.get("players", [])
+		if raw_p is Array:
+			for pv in (raw_p as Array):
+				if not (pv is Dictionary):
+					continue
+				var pd: Dictionary = pv as Dictionary
+				var cid: String = str(pd.get("country_id", ""))
+				p_parts.append("%s(%s)" % [str(pd.get("player_name", "玩家")), str(COUNTRY_LABELS.get(cid, cid))])
+		var sub_txt: String = " · ".join(p_parts)
+		if not reason.is_empty():
+			sub_txt += "  |  %s" % reason
+		var sub_lbl := _heading(sub_txt, 12, Color("9eb6c0"))
+		sub_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		info.add_child(sub_lbl)
+
+		var target_mid: String = match_id
+		var view_btn := Button.new()
+		view_btn.text = "查看战报"
+		view_btn.custom_minimum_size = Vector2(88.0, 36.0)
+		view_btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		view_btn.add_theme_font_size_override("font_size", 13)
+		view_btn.add_theme_color_override("font_color", ACCENT)
+		view_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		view_btn.pressed.connect(func() -> void:
+			if _net_client != null and not target_mid.is_empty():
+				_begin_busy(_hall_status, "正在读取战报详情")
+				_net_client.get_match_report(target_mid)
+		)
+		row.add_child(view_btn)
+
+
+func _hall_chip(text: String, bg: Color, border: Color) -> PanelContainer:
+	var chip := PanelContainer.new()
+	var sb := _box(bg, border, 6.0, 1.0)
+	sb.set_corner_radius_all(4)
+	chip.add_theme_stylebox_override("panel", sb)
+	chip.add_child(_heading(text, 11, TEXT_COLOR))
+	return chip
 
 
 func _refresh_saves_list() -> void:
@@ -1076,6 +1651,10 @@ func _sync_player_name_inputs(raw_name: String, from_solo: bool) -> void:
 		_name_input.text = raw_name
 	elif not from_solo and _solo_name_input != null and _solo_name_input.text != raw_name:
 		_solo_name_input.text = raw_name
+	if _hall_name_input != null and _hall_name_input.text != raw_name:
+		_hall_name_input.text = raw_name
+	if _name_input != null and _name_input.text != raw_name:
+		_name_input.text = raw_name
 	if _solo_status != null and not raw_name.strip_edges().is_empty():
 		_solo_status.visible = false
 	_save_player_name_pref(raw_name)

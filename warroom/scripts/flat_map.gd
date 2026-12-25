@@ -19,6 +19,7 @@ signal unit_split_requested(unit: Dictionary)
 signal refit_selection_changed(units: Array)
 signal save_exported(save_data: Dictionary)
 signal pin_leave_choice_requested(order_index: int, pin_info: Dictionary)
+signal route_choice_requested(order_index: int, route_info: Dictionary)
 
 const MAX_PLANNING_ORDERS := 9
 const USER_PREFS := preload("res://scripts/user_prefs.gd")
@@ -40,6 +41,7 @@ var _requested_country := ""
 var combat_sessions: Dictionary = {}
 var game_winner := ""
 var game_over_reason := ""
+var final_report: Dictionary = {}
 var surrender_votes: Dictionary = {}
 var current_round := 1
 var current_phase := ""
@@ -437,6 +439,8 @@ func _ready() -> void:
 	if _game_client.has_signal("units_updated"):
 		_game_client.units_updated.connect(_on_units_updated)
 	_game_client.movement_pin_choice.connect(_on_movement_pin_choice)
+	if _game_client.has_signal("movement_route_choice"):
+		_game_client.movement_route_choice.connect(_on_movement_route_choice)
 	_game_client.request_failed.connect(_on_match_request_failed)
 	if _game_client.has_signal("save_exported"):
 		_game_client.save_exported.connect(_on_save_exported)
@@ -1080,6 +1084,8 @@ func _on_match_state_received(state: Dictionary) -> void:
 	var raw_win: Variant = state.get("game_winner")
 	game_winner = str(raw_win) if raw_win != null else ""
 	game_over_reason = str(state.get("game_over_reason", ""))
+	var raw_fr: Variant = state.get("final_report")
+	final_report = raw_fr if raw_fr is Dictionary else {}
 	surrender_votes = state.get("surrender_votes", {})
 	if is_multiplayer_match and not my_player_id.is_empty():
 		owned_country_ids.clear()
@@ -2178,7 +2184,22 @@ func _on_movement_pin_choice(info: Dictionary) -> void:
 		pin_leave_choice_requested.emit(int(info["order_index"]), info)
 
 
-func resume_pinned_order(cid: String, order_index: int, version: int, choices: Dictionary) -> void:
+func _on_movement_route_choice(info: Dictionary) -> void:
+	if info.get("country_id") == selected_country_id and int(info["version"]) == match_version:
+		route_choice_requested.emit(int(info["order_index"]), info)
+
+
+func resume_routed_order(cid: String, order_index: int, version: int, path: Array) -> void:
+	if selected_country_id != cid or active_movement_country != cid or match_version != version:
+		match_error.emit("局面已变化，请重新执行移动指令。")
+		return
+	var clean_path: Array[String] = []
+	for t in path:
+		clean_path.append(str(t))
+	_game_client.execute_movement_order(cid, order_index, {}, {}, version, clean_path)
+
+
+func resume_pinned_order(cid: String, order_index: int, version: int, choices: Dictionary, path: Array = []) -> void:
 	if selected_country_id != cid or active_movement_country != cid or match_version != version:
 		match_error.emit("局面已变化，请重新执行移动指令。")
 		return
@@ -2186,7 +2207,43 @@ func resume_pinned_order(cid: String, order_index: int, version: int, choices: D
 	for strength in choices.values():
 		for troop in strength:
 			strength[troop] = int(strength[troop])
-	_game_client.execute_movement_order(cid, order_index, {}, choices, version)
+	var clean_path: Array[String] = []
+	for t in path:
+		clean_path.append(str(t))
+	_game_client.execute_movement_order(cid, order_index, {}, choices, version, clean_path)
+
+
+func get_selected_unit() -> Dictionary:
+	return _selected_unit.duplicate(true)
+
+
+func issue_stay_in_place_order() -> bool:
+	if _edit_mode or current_phase != "PLANNING" or is_planning_confirmed() or _selected_unit.is_empty():
+		return false
+	var utype: String = str(_selected_unit.get("unit_type", ""))
+	if utype not in ["air_force", "navy"]:
+		return false
+	var tid: String = str(_selected_unit.get("tile_id", ""))
+	var tile: Dictionary = get_tile(tid)
+	if tile.is_empty():
+		return false
+	if utype == "navy" and str(tile.get("kind", "")) != "sea":
+		return false
+	var orders := get_planning_orders()
+	if orders.size() >= get_max_planning_orders():
+		return false
+	orders.append({
+		"country_id": str(_selected_unit.get("country_id", "")),
+		"unit_id": str(_selected_unit.get("id", "")),
+		"unit_type": utype,
+		"from_tile_id": tid,
+		"to_tile_id": tid,
+	})
+	planning_orders_changed.emit(orders)
+	_selected_unit = {}
+	_screen_labels.queue_redraw()
+	unit_selected.emit(_selected_unit)
+	return true
 
 
 func skip_movement_order(order_index: int) -> void:
@@ -2524,14 +2581,16 @@ func _select_at(screen_position: Vector2) -> void:
 	var tile := get_tile_at_map_point(point)
 	var id := str(tile.get("id", ""))
 
+	var sel_type: String = str(_selected_unit.get("unit_type", ""))
+	var allow_same_tile: bool = sel_type in ["air_force", "navy"]
 	if (
 		not _edit_mode
 		and current_phase == "PLANNING"
 		and not is_planning_confirmed()
 		and not _selected_unit.is_empty()
 		and id != ""
-		and id != str(_selected_unit.get("tile_id", ""))
-		and (str(_selected_unit.get("unit_type", "")) != "navy" or str(tile.get("kind", "")) == "sea")
+		and (id != str(_selected_unit.get("tile_id", "")) or allow_same_tile)
+		and (sel_type != "navy" or str(tile.get("kind", "")) == "sea")
 	):
 		var orders := get_planning_orders()
 		if orders.size() < get_max_planning_orders():
@@ -3000,6 +3059,19 @@ func _draw_planning_order_arrows(viewport_size: Vector2, copy_from: int, copy_to
 		for p in pairs:
 			var sa: Vector2 = p[0]
 			var sb: Vector2 = p[1]
+			if from_id == to_id:
+				var radius := 18.0
+				var center := sa + Vector2(0.0, -radius * 0.72)
+				_screen_labels.draw_arc(center, radius, -PI * 0.35, PI * 1.45, 24, Color("07111ed8"), 4.6, true)
+				_screen_labels.draw_arc(center, radius, -PI * 0.35, PI * 1.45, 24, arrow_col, 2.4, true)
+				var end_ang := PI * 1.45
+				var tip := center + Vector2(cos(end_ang), sin(end_ang)) * radius
+				var tang := Vector2(-sin(end_ang), cos(end_ang)).normalized()
+				var perp := Vector2(-tang.y, tang.x)
+				var w1 := tip - tang * 9.0 + perp * 5.0
+				var w2 := tip - tang * 9.0 - perp * 5.0
+				_screen_labels.draw_colored_polygon(PackedVector2Array([tip, w1, w2]), arrow_col)
+				continue
 			var dir := (sb - sa)
 			var dist := dir.length()
 			if dist < 4.0:
@@ -3044,6 +3116,27 @@ func precheck_planning_order(order: Dictionary, order_index: int = -1, all_order
 	if to_tile.is_empty():
 		return "未找到目标地块 %s" % to_id
 	if from_id == to_id:
+		if unit_type == "air_force":
+			if str(to_tile.get("kind", "")) == "impassable" or not bool(to_tile.get("scenario_enabled", true)):
+				return "目标地块不可通行"
+			return ""
+		if unit_type == "navy":
+			if str(from_tile.get("kind", "")) != "sea":
+				return "海军只能在海域间移动"
+			var raw_nbrs: Variant = from_tile.get("neighbors", [])
+			var has_sea_nbr := false
+			if raw_nbrs is Array:
+				for nb_v in (raw_nbrs as Array):
+					var nb_id := str(nb_v)
+					if nb_id == from_id:
+						continue
+					var nb_tile := get_tile(nb_id)
+					if not nb_tile.is_empty() and str(nb_tile.get("kind", "")) == "sea" and bool(nb_tile.get("scenario_enabled", true)):
+						has_sea_nbr = true
+						break
+			if not has_sea_nbr:
+				return "当前海域无连通相邻海域，无法执行原地往返"
+			return ""
 		return "起点与目标相同"
 	if not bool(to_tile.get("scenario_enabled", true)):
 		return "目标地块未在当前剧本启用"

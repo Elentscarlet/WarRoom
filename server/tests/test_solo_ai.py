@@ -185,3 +185,51 @@ class SoloAITests(unittest.TestCase):
         self.assertEqual(self.state.round_state.phase, Phase.REFIT_DEPLOY)
         self.assertFalse(self.state.pending_deployments.get("SOV"))
         self.assertIn("SOV", self.state.phase_confirmations)
+
+    def test_axis_ai_resolves_bombing_miss_and_hit_dice_without_hanging(self):
+        from dataclasses import replace
+        from server.warroom_server.game.models import Unit, UnitType
+        from server.warroom_server.game.phases import RoundState
+
+        # Human plays SOV, AI plays GER (Axis) with a bomber on R4 (osr=1, no oil/iron).
+        sess = ClientSession("human")
+        sess.handle_message({
+            "type": "start_solo",
+            "country_id": "SOV",
+            "scenario_id": "eastern_front",
+            "solo_ai": True,
+        })
+        eng = sess.engine
+        st = eng.state
+        units = {k: u for k, u in st.units.items() if u.tile_id != "R4"}
+        units[("GER", "99")] = Unit("99", "R4", UnitType.AIR_FORCE, {"bmr": 1}, False)
+        units[("SOV", "98")] = Unit("98", "R4", UnitType.ARMY, {"inf": 2}, False)
+        countries = dict(st.countries)
+        countries["GER"] = replace(countries["GER"], unit_ids=[u for u in countries["GER"].unit_ids if ("GER", u) in units] + ["99"])
+        countries["SOV"] = replace(countries["SOV"], unit_ids=[u for u in countries["SOV"].unit_ids if ("SOV", u) in units] + ["98"])
+        tiles = dict(st.tiles)
+        tiles["R4"] = replace(tiles["R4"], in_conflict=True, conflict_flipped=False)
+        eng._state = replace(
+            st,
+            round_state=RoundState(round_number=1, phase=Phase.COMBAT, officers=st.round_state.officers),
+            countries=countries,
+            tiles=tiles,
+            units=units,
+        )
+        # Open session, GER confirms bomber in default 战略轰炸 stance (e.g. chosen by DeepSeek).
+        eng.combat_open_session("R4")
+        eng.combat_confirm("GER", "R4", True)
+        # Patch roll_d12_batch so bombing rolls 1 green (miss), 1 red (miss on R4), 1 yellow (osr), 1 black (infra/osr).
+        bomb_roll = {"yellow": 1, "blue": 0, "green": 1, "red": 1, "white": 0, "black": 1}
+        with patch.object(combat, "roll_d12_batch", lambda n: dict(bomb_roll) if n == 4 else {c: 0 for c in combat.COLORS}):
+            sess.handle_message({"type": "combat_confirm", "country_id": "SOV", "tile_id": "R4", "confirmed": True})
+            cur = eng.state.combat_sessions["R4"]
+            if cur["stage"] == "air":
+                sess.handle_message({"type": "combat_roll_or_advance", "tile_id": "R4", "country_id": "SOV"})
+            cur = eng.state.combat_sessions["R4"]
+            self.assertEqual(cur["stage"], "bombing")
+            # Axis AI must have resolved ALL 4 bombing dice (including miss dice) without hanging on pending_bombing!
+            self.assertIsNone(cur.get("pending_bombing"))
+            self.assertEqual(cur["remaining_dice"]["axis"], 0)
+            self.assertEqual(len(cur.get("bomb_results", [])), 4)
+            self.assertIn("未命中", cur.get("bomb_results", []))

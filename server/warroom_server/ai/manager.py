@@ -3,7 +3,7 @@
 from ..game import combat_session as combat
 from ..game.engine import GameEngine
 from ..game.models import available_command_tokens
-from ..game.movement import PinChoiceRequired, are_enemies
+from ..game.movement import PinChoiceRequired, RouteChoiceRequired, are_enemies
 from ..game.phases import Phase
 from ..game.refit import MAX_UNIT_SIZE, _unit_type_for_troop, deployment_excess, naval_deploy_sea_tiles
 from .decision import Decision
@@ -40,10 +40,17 @@ def _take(counts, amount, priority=None):
 
 def _move(engine, actor, cid, index):
     choices = {}
+    chosen_path = None
     while True:
         try:
-            engine.execute_movement_order(actor, cid, index, leave_by_tile=choices)
+            engine.execute_movement_order(actor, cid, index, leave_by_tile=choices, path=chosen_path)
             return
+        except RouteChoiceRequired as exc:
+            opts = exc.info.get("options") or []
+            if not opts or chosen_path is not None:
+                break
+            best_opt = min(opts, key=lambda o: (int(o.get("enemy_ships", 0)), str(o.get("mid_tile_id", ""))))
+            chosen_path = list(best_opt["path"])
         except PinChoiceRequired as exc:
             info = exc.info
             if info["tile_id"] in choices:
@@ -323,14 +330,31 @@ def _fight(engine, cid, tid, session):
             engine.combat_auto_roll(tid)
         return
     bomb = session.get("pending_bombing")
-    if bomb and bomb["side"] == side:
-        state = engine.state
-        targets = combat._bomb_targets(session, side, bomb["color"], state.countries,
-                                       state.tiles, state.pending_deployments)
-        if targets:
+    if bomb:
+        if bomb["side"] == side:
+            state = engine.state
+            targets = (
+                bomb.get("options")
+                or combat._bomb_targets(
+                    session, side, bomb["color"], state.countries, state.tiles, state.pending_deployments
+                )
+                or [["miss", ""]]
+            )
             chosen = _pick_bomb_target(targets, state.tiles[tid])
             engine.combat_assign_bombing_die(cid, tid, bomb["color"], *chosen)
             engine.combat_auto_roll(tid)
+        return
+    if int((session.get("pending_bombing_black") or {}).get(side, 0)) > 0:
+        state = engine.state
+        targets = (
+            combat._bomb_targets(
+                session, side, "black", state.countries, state.tiles, state.pending_deployments
+            )
+            or [["miss", ""]]
+        )
+        chosen = _pick_bomb_target(targets, state.tiles[tid])
+        engine.combat_assign_bombing_die(cid, tid, "black", *chosen)
+        engine.combat_auto_roll(tid)
         return
     hits = session["pending_hits"].get(enemy, {})
     color = next((c for c in combat.COLORS if hits.get(c)), None)

@@ -7,8 +7,11 @@ signal combat_session_updated(tile_id: String, session: Dictionary, version: int
 signal production_assignment_updated(payload: Dictionary)
 signal units_updated(payload: Dictionary)
 signal lobby_received(lobby: Dictionary)
+signal hall_received(hall: Dictionary)
+signal match_report_received(report: Dictionary)
 signal save_exported(save_data: Dictionary)
 signal movement_pin_choice(info: Dictionary)
+signal movement_route_choice(info: Dictionary)
 signal left_room()
 signal request_failed(message: String)
 
@@ -192,6 +195,28 @@ func get_state() -> void:
 	_send_or_queue({"type": "get_state"})
 
 
+func is_ws_open() -> bool:
+	return _peer.get_ready_state() == WebSocketPeer.STATE_OPEN
+
+
+func register_hall(player_name: String = "") -> void:
+	var payload := {"type": "register_hall"}
+	if not player_name.strip_edges().is_empty():
+		payload["player_name"] = player_name.strip_edges()
+	_send_or_queue(payload)
+
+
+func get_hall_state(player_name: String = "") -> void:
+	var payload := {"type": "get_hall_state"}
+	if not player_name.strip_edges().is_empty():
+		payload["player_name"] = player_name.strip_edges()
+	_send_or_queue(payload)
+
+
+func get_match_report(match_id: String) -> void:
+	_send_or_queue({"type": "get_match_report", "match_id": match_id})
+
+
 func combat_open_session(tile_id: String) -> void:
 	_send_or_queue({"type": "combat_open_session", "tile_id": tile_id})
 
@@ -324,7 +349,7 @@ func pick_turn_order_slot(country_id: String, slot_index: int) -> void:
 	})
 
 
-func execute_movement_order(country_id: String, order_index: int, leave_strength: Dictionary = {}, leave_by_tile: Dictionary = {}, version: int = -1) -> void:
+func execute_movement_order(country_id: String, order_index: int, leave_strength: Dictionary = {}, leave_by_tile: Dictionary = {}, version: int = -1, path: Array = []) -> void:
 	var msg := {
 		"type": "execute_movement_order",
 		"country_id": country_id,
@@ -335,6 +360,10 @@ func execute_movement_order(country_id: String, order_index: int, leave_strength
 	if not leave_by_tile.is_empty():
 		msg["leave_by_tile"] = leave_by_tile
 		msg["version"] = version
+	if not path.is_empty():
+		msg["path"] = path
+		if version >= 0:
+			msg["version"] = version
 	_send_or_queue(msg)
 
 
@@ -625,7 +654,7 @@ func _queue_rejoin_if_needed() -> void:
 func _send_or_queue(payload: Dictionary) -> void:
 	var msg_type := str(payload.get("type", ""))
 	if _peer.get_ready_state() != WebSocketPeer.STATE_OPEN:
-		if msg_type not in ["create_room", "create_room_from_save", "join_room", "leave_room", "start_solo", "start_solo_from_save", "ping"]:
+		if msg_type not in ["create_room", "create_room_from_save", "join_room", "leave_room", "start_solo", "start_solo_from_save", "ping", "register_hall", "get_hall_state", "get_match_report"]:
 			_queue_rejoin_if_needed()
 	_pending_messages.append(payload)
 	if _peer.get_ready_state() == WebSocketPeer.STATE_OPEN:
@@ -855,8 +884,14 @@ func _drain_packets() -> void:
 			_reconnect_token = str(parsed["lobby"].get("reconnect_token", _reconnect_token))
 			is_room_host = (my_player_id == str(parsed["lobby"].get("host_player_id", "")))
 			lobby_received.emit(parsed["lobby"])
+		elif msg_type == "hall_state":
+			hall_received.emit(parsed)
+		elif msg_type == "match_report" and parsed.get("report") is Dictionary:
+			match_report_received.emit(parsed["report"])
 		elif msg_type == "movement_pin_choice":
 			movement_pin_choice.emit(parsed)
+		elif msg_type == "movement_route_choice":
+			movement_route_choice.emit(parsed)
 		elif msg_type == "save_exported" and parsed.get("save_data") is Dictionary:
 			save_exported.emit(parsed["save_data"])
 		elif msg_type == "left_room":

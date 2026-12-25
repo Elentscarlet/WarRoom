@@ -370,6 +370,7 @@ def check_victory(
     scenario_id: str,
     countries: Mapping[str, Country],
     units: Mapping[tuple[str, str], Unit],
+    tiles: Mapping[str, Tile] | None = None,
 ) -> tuple[str | None, str]:
     from .movement import ALLIED_COUNTRIES, AXIS_COUNTRIES
 
@@ -380,6 +381,10 @@ def check_victory(
     owner_by_tile: dict[str, str] = {}
     for cid, c in countries.items():
         for tid in c.tile_ids:
+            if tiles is not None:
+                tile = tiles.get(tid)
+                if tile is not None and tile.in_conflict:
+                    continue
             owner_by_tile[tid] = cid
 
     axis_wins = False

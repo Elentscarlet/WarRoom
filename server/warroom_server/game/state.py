@@ -315,6 +315,10 @@ class MatchState:
             unit = self.units.get((active_cid, uid))
             if unit is None or unit.used:
                 continue
+            to_tid = str(order.get("to_tile_id", ""))
+            if unit.unit_type == UnitType.NAVY and to_tid == unit.tile_id and not order.get("path"):
+                # Navy round-trip chooses intermediate route first; pin choice follows interactively.
+                continue
             curr_tile = self.tiles.get(unit.tile_id)
             if curr_tile is None:
                 continue

@@ -441,10 +441,31 @@ def _find_step_path(
     return None
 
 
+class RouteChoiceRequired(Exception):
+    """Navy round-trip (A -> M -> A) requires the player to pick the intermediate sea tile."""
+
+    def __init__(self, unit: Unit, destination: str, options: list[dict]):
+        super().__init__(f"Choose route for {unit.id} ({unit.tile_id} -> {destination}).")
+        self.info = {
+            "tile_id": unit.tile_id,
+            "to_tile_id": destination,
+            "unit_id": unit.id,
+            "options": options,
+            "paths": [list(opt["path"]) for opt in options],
+        }
+
+
 class PinChoiceRequired(Exception):
     """The order can be replayed on fresh copies after the player chooses."""
 
-    def __init__(self, unit: Unit, destination: str, must_leave: int, splits: list[dict]):
+    def __init__(
+        self,
+        unit: Unit,
+        destination: str,
+        must_leave: int,
+        splits: list[dict],
+        path: list[str] | None = None,
+    ):
         super().__init__(f"Choose troops to leave on {unit.tile_id}.")
         self.info = {
             "tile_id": unit.tile_id, "to_tile_id": destination,
@@ -452,6 +473,34 @@ class PinChoiceRequired(Exception):
             "must_leave": must_leave,
             "previous_choices": {s["tile_id"]: s["left_strength"] for s in splits},
         }
+        if path is not None:
+            self.info["path"] = list(path)
+
+
+def navy_round_trip_paths(
+    country_id: str,
+    start_tile_id: str,
+    countries: Mapping[str, Country],
+    tiles: Mapping[str, Tile],
+    scenario_id: str = "",
+) -> list[list[str]]:
+    """Return all legal 2-step navy round-trip paths [A, M, A] from sea tile A."""
+    start_tile = tiles.get(start_tile_id)
+    if start_tile is None or not start_tile.is_sea or start_tile.is_impassable:
+        return []
+    paths: list[list[str]] = []
+    for mid in sorted(start_tile.neighbor_ids):
+        if mid == start_tile_id:
+            continue
+        mid_tile = tiles.get(mid)
+        if mid_tile is None or not mid_tile.is_sea or mid_tile.is_impassable:
+            continue
+        if (
+            can_cross_sea_passage(start_tile_id, mid, country_id, countries, tiles, scenario_id)
+            and can_cross_sea_passage(mid, start_tile_id, country_id, countries, tiles, scenario_id)
+        ):
+            paths.append([start_tile_id, mid, start_tile_id])
+    return paths
 
 
 def _execute_step_by_step(
@@ -499,7 +548,7 @@ def _execute_step_by_step(
             if leave_by_tile is not None:
                 requested = leave_by_tile.get(unit.tile_id, requested)
                 if requested is None and sum(n > 0 for n in unit.strength.values()) > 1:
-                    raise PinChoiceRequired(unit, path[-1], must_leave, splits)
+                    raise PinChoiceRequired(unit, path[-1], must_leave, splits, path=path)
                 if requested is not None and (
                     not isinstance(requested, Mapping)
                     or any(type(n) is not int or not 0 <= n <= unit.strength.get(k, 0)
@@ -550,11 +599,31 @@ def find_movement_route(
     explicit_path=None,
 ) -> tuple[list[str] | None, str]:
     """Check the requested route without executing a move."""
-    if to_tile_id not in tiles or to_tile_id == unit.tile_id:
+    if to_tile_id not in tiles:
         return None, "invalid"
     start_tile = tiles[unit.tile_id]
     dest_tile = tiles[to_tile_id]
     if dest_tile.is_impassable:
+        return None, "invalid"
+    if to_tile_id == unit.tile_id:
+        if unit.unit_type == UnitType.AIR_FORCE:
+            # Air units cannot be pinned; same-tile sortie marks the unit used in place.
+            return [unit.tile_id, unit.tile_id], "step"
+        if unit.unit_type == UnitType.NAVY:
+            if not start_tile.is_sea:
+                return None, "invalid"
+            candidates = navy_round_trip_paths(
+                country_id, unit.tile_id, countries, tiles, scenario_id
+            )
+            if explicit_path is not None:
+                if (
+                    isinstance(explicit_path, (list, tuple))
+                    and len(explicit_path) == 3
+                    and [str(t) for t in explicit_path] in candidates
+                ):
+                    return [str(t) for t in explicit_path], "step"
+                return None, "invalid"
+            return (candidates[0], "step") if candidates else (None, "invalid")
         return None, "invalid"
     if country_id == "CHN" and unit.unit_type == UnitType.ARMY and dest_tile.is_sea:
         return None, "invalid"
@@ -661,21 +730,53 @@ def _execute_single_order(
     scenario_id: str = "",
     leave_strength_override: Mapping[str, int] | None = None,
     leave_by_tile: Mapping[str, Mapping[str, int]] | None = None,
+    path_override: list[str] | None = None,
+    require_route_choice: bool = False,
 ) -> dict:
     unit_id = str(order.get("unit_id", ""))
     to_tile_id = str(order.get("to_tile_id", ""))
     from_tile_id = order.get("from_tile_id")
-    explicit_path = order.get("path")
+    explicit_path = path_override if path_override is not None else order.get("path")
     leave_req = leave_strength_override if leave_strength_override is not None else order.get("leave_strength")
     unit_key = (country_id, unit_id)
 
     unit = updated_units.get(unit_key)
-    if unit is None or unit.used or to_tile_id not in tiles or to_tile_id == unit.tile_id:
+    if unit is None or unit.used or to_tile_id not in tiles:
+        return {"country_id": country_id, "unit_id": unit_id, "to_tile_id": to_tile_id, "status": "invalid"}
+    if to_tile_id == unit.tile_id and unit.unit_type not in (UnitType.AIR_FORCE, UnitType.NAVY):
         return {"country_id": country_id, "unit_id": unit_id, "to_tile_id": to_tile_id, "status": "invalid"}
     if from_tile_id is not None and str(from_tile_id) != unit.tile_id:
         return {"country_id": country_id, "unit_id": unit_id, "to_tile_id": to_tile_id, "status": "invalid"}
 
     start_tile = tiles[unit.tile_id]
+    if (
+        require_route_choice
+        and unit.unit_type == UnitType.NAVY
+        and to_tile_id == unit.tile_id
+        and explicit_path is None
+    ):
+        candidates = navy_round_trip_paths(
+            country_id, unit.tile_id, updated_countries, tiles, scenario_id
+        )
+        if not candidates:
+            return {"country_id": country_id, "unit_id": unit_id, "to_tile_id": to_tile_id, "status": "invalid"}
+        options: list[dict] = []
+        for cand in candidates:
+            mid = cand[1]
+            enemy_ships = sum(
+                _unit_total_strength(u)
+                for (uc, _), u in updated_units.items()
+                if u.tile_id == mid
+                and u.unit_type == UnitType.NAVY
+                and are_enemies(country_id, uc, pact_active=pact_active)
+            )
+            options.append({
+                "path": list(cand),
+                "mid_tile_id": mid,
+                "enemy_ships": enemy_ships,
+            })
+        raise RouteChoiceRequired(unit, to_tile_id, options)
+
     path, mode = find_movement_route(
         country_id, unit, to_tile_id, updated_countries, tiles, updated_units, railways,
         pact_active=pact_active, scenario_id=scenario_id, explicit_path=explicit_path,
@@ -909,6 +1010,7 @@ def execute_movement_order(
     scenario_id: str = "",
     leave_strength: Mapping[str, int] | None = None,
     leave_by_tile: Mapping[str, Mapping[str, int]] | None = None,
+    path: list[str] | None = None,
 ) -> tuple[RoundState, dict[str, Country], dict[tuple[str, str], Unit], dict[str, tuple[str, ...]], int, dict]:
     if round_state.phase != Phase.MOVEMENT:
         raise ValueError("Movement orders can only be executed during the MOVEMENT phase.")
@@ -934,6 +1036,8 @@ def execute_movement_order(
         scenario_id=scenario_id,
         leave_strength_override=leave_strength,
         leave_by_tile=leave_by_tile if leave_by_tile is not None else {},
+        path_override=path,
+        require_route_choice=True,
     )
     entry["order_index"] = order_index
     actually_moved = entry["status"] == "moved" or (

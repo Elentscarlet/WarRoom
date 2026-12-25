@@ -275,7 +275,8 @@ class GameEngine:
             raise ValueError("无效的中立国指挥选择。")
         return self.execute_movement_order(
             player_id, pending["invader"], pending["order_index"],
-            pending["leave_strength"], pending["leave_by_tile"], defender=defender,
+            pending["leave_strength"], pending["leave_by_tile"],
+            path=pending.get("path"), defender=defender,
         )
 
     def execute_movement_order(
@@ -285,7 +286,9 @@ class GameEngine:
         order_index: int,
         leave_strength: Mapping[str, int] | None = None,
         leave_by_tile: Mapping[str, Mapping[str, int]] | None = None,
-        *, defender: str | None = None,
+        *,
+        path: list[str] | None = None,
+        defender: str | None = None,
     ) -> MatchState:
         if self._state.neutral_choice and defender is None:
             raise ValueError("请先由防守方选择指挥国家。")
@@ -319,6 +322,7 @@ class GameEngine:
             scenario_id=self._state.scenario_id,
             leave_strength=leave_strength,
             leave_by_tile=leave_by_tile,
+            path=path,
         )
         next_tiles = dict(self._state.tiles)
         choices = neutral_candidates(entry, updated_countries, next_tiles, updated_units,
@@ -329,6 +333,7 @@ class GameEngine:
                 "tile_id": entry["to_tile_id"], "actor": choices[0], "options": choices,
                 "invader": country_id, "order_index": order_index,
                 "leave_strength": leave_strength, "leave_by_tile": leave_by_tile,
+                "path": list(path) if path is not None else None,
             })
             return self._state
         spawned = apply_neutral_entry(
@@ -789,9 +794,6 @@ class GameEngine:
             conflict_flipped=post_battle_conflict,
         )
 
-        winner, win_reason = _check_victory(
-            self._state.scenario_id, next_countries, next_units
-        )
         next_reports = self._state.battle_reports
         if battle_participants:
             # The original controller paid the raid losses, even if the tile just changed hands.
@@ -822,8 +824,6 @@ class GameEngine:
             round_lost_tile_vp=next_lost_vp,
             pact_active=next_pact_active,
             battle_reports=next_reports,
-            game_winner=winner or self._state.game_winner,
-            game_over_reason=win_reason or self._state.game_over_reason,
         )
         return self._state
 
@@ -1024,6 +1024,9 @@ class GameEngine:
             pact_active=self._state.pact_active,
             ignore_used_air=True,
         )
+        winner, win_reason = _check_victory(
+            self._state.scenario_id, next_countries, next_units, next_tiles
+        )
         self._state = replace(
             self._state,
             version=self._state.version + 1,
@@ -1037,6 +1040,8 @@ class GameEngine:
             combat_start_contested_sea_tiles=(),
             completed_sea_raids=(),
             phase_confirmations=(),
+            game_winner=winner or self._state.game_winner,
+            game_over_reason=win_reason or self._state.game_over_reason,
         )
         return self._state
 
@@ -1651,9 +1656,6 @@ class GameEngine:
             self._state.units,
             self._state.turn_order,
         )
-        winner, win_reason = _check_victory(
-            self._state.scenario_id, collapsed_countries, self._state.units
-        )
         # Refresh conflict markers and flip any still-active conflicts back to front side for the new round.
         refreshed_tiles = {
             tid: replace(t, conflict_flipped=False) if t.conflict_flipped else t
@@ -1664,6 +1666,9 @@ class GameEngine:
                 pact_active=self._state.pact_active,
             ).items()
         }
+        winner, win_reason = _check_victory(
+            self._state.scenario_id, collapsed_countries, self._state.units, refreshed_tiles
+        )
         # Automatically settle economy for the newly started round so it advances to PLANNING.
         econ_res = _settle_economy(
             next_round,

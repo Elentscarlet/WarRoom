@@ -501,6 +501,121 @@ class MovementPhaseTests(unittest.TestCase):
         self.assertEqual(s6.units[("GER", "01")].tile_id, "S1")
         self.assertEqual(s6.movement_log[0]["status"], "pinned_stopped")
 
+    def test_air_and_navy_same_tile_movement_and_navy_route_selection(self) -> None:
+        from server.warroom_server.game.movement import PinChoiceRequired, RouteChoiceRequired
+        from server.warroom_server.transport import ClientSession, RoomManager
+
+        tiles = {
+            "L1": _make_tile("L1", ["A"]),
+            "A": _make_tile("A", ["B", "C", "L1"], is_sea=True),
+            "B": _make_tile("B", ["A"], is_sea=True),
+            "C": _make_tile("C", ["A"], is_sea=True),
+            "ISOLATED_SEA": _make_tile("ISOLATED_SEA", ["L1"], is_sea=True),
+        }
+
+        # 1. Air force same-tile move succeeds directly without route choice or pinning; army fails.
+        units_air = {
+            ("GER", "01"): Unit("01", "L1", UnitType.AIR_FORCE, {"ftr": 2}, False),
+            ("GER", "02"): Unit("02", "L1", UnitType.ARMY, {"inf": 2}, False),
+            ("SOV", "01"): Unit("01", "L1", UnitType.ARMY, {"inf": 5}, False),
+        }
+        eng_air = _make_engine(
+            tiles,
+            units_air,
+            {},
+            ("GER", "SOV"),
+            {
+                "GER": [
+                    {"unit_id": "01", "to_tile_id": "L1"},
+                    {"unit_id": "02", "to_tile_id": "L1"},
+                ]
+            },
+            tile_owners={"GER": ["L1"]},
+        )
+        s_air1 = eng_air.execute_movement_order("p1", "GER", 0)
+        self.assertTrue(s_air1.units[("GER", "01")].used)
+        self.assertEqual(s_air1.units[("GER", "01")].tile_id, "L1")
+        self.assertEqual(s_air1.movement_order_states["GER"][0], "moved")
+        s_air2 = eng_air.execute_movement_order("p1", "GER", 1)
+        self.assertFalse(s_air2.units[("GER", "02")].used)
+        self.assertEqual(s_air2.movement_order_states["GER"][1], "invalid")
+
+        # 2. Navy same-tile move requires interactive route choice (A-B-A vs A-C-A), and respects pinning on chosen mid tile.
+        units_navy = {
+            ("GER", "01"): Unit("01", "A", UnitType.NAVY, {"CR": 2, "SS": 1}, False),
+            ("SOV", "01"): Unit("01", "C", UnitType.NAVY, {"CR": 1}, False),
+        }
+        eng_navy = _make_engine(
+            tiles,
+            units_navy,
+            {},
+            ("GER", "SOV"),
+            {"GER": [{"unit_id": "01", "to_tile_id": "A"}]},
+        )
+        # No path supplied -> RouteChoiceRequired listing A-B-A (0 enemy) and A-C-A (1 enemy).
+        with self.assertRaises(RouteChoiceRequired) as rc_ctx:
+            eng_navy.execute_movement_order("p1", "GER", 0)
+        info = rc_ctx.exception.info
+        self.assertEqual(info["paths"], [["A", "B", "A"], ["A", "C", "A"]])
+        opts_by_mid = {o["mid_tile_id"]: o["enemy_ships"] for o in info["options"]}
+        self.assertEqual(opts_by_mid, {"B": 0, "C": 1})
+
+        # Picking A -> C -> A hits 1 enemy ship on C -> raises PinChoiceRequired on C preserving path!
+        with self.assertRaises(PinChoiceRequired) as pin_ctx:
+            eng_navy.execute_movement_order("p1", "GER", 0, path=["A", "C", "A"])
+        self.assertEqual(pin_ctx.exception.info["tile_id"], "C")
+        self.assertEqual(pin_ctx.exception.info["must_leave"], 1)
+        self.assertEqual(pin_ctx.exception.info["path"], ["A", "C", "A"])
+
+        # Replaying with chosen path and leave_by_tile leaves 1 SS on C and returns 2 CR to A.
+        after_c = eng_navy.execute_movement_order(
+            "p1", "GER", 0, leave_by_tile={"C": {"SS": 1}}, path=["A", "C", "A"]
+        )
+        self.assertEqual(after_c.units[("GER", "01")].tile_id, "A")
+        self.assertEqual(after_c.units[("GER", "01")].strength, {"CR": 2})
+        self.assertTrue(after_c.units[("GER", "01")].used)
+        left_on_c = [u for (cid, _), u in after_c.units.items() if cid == "GER" and u.tile_id == "C"]
+        self.assertEqual(len(left_on_c), 1)
+        self.assertEqual(left_on_c[0].strength, {"SS": 1})
+
+        # 3. Picking clean A -> B -> A via ClientSession transport returns movement_route_choice then moves cleanly.
+        eng_b = _make_engine(
+            tiles,
+            units_navy,
+            {},
+            ("GER", "SOV"),
+            {"GER": [{"unit_id": "01", "to_tile_id": "A"}]},
+        )
+        sess = ClientSession(player_id="p1", room_manager=RoomManager())
+        sess.engine = eng_b
+        r1 = sess.handle_message({"type": "execute_movement_order", "country_id": "GER", "order_index": 0})
+        self.assertEqual(r1["type"], "movement_route_choice")
+        self.assertEqual(r1["paths"], [["A", "B", "A"], ["A", "C", "A"]])
+        r2 = sess.handle_message({
+            "type": "execute_movement_order",
+            "country_id": "GER",
+            "order_index": 0,
+            "path": ["A", "B", "A"],
+            "version": r1["version"],
+        })
+        self.assertEqual(r2["type"], "state_snapshot")
+        self.assertEqual(eng_b.state.units[("GER", "01")].tile_id, "A")
+        self.assertEqual(eng_b.state.units[("GER", "01")].strength, {"CR": 2, "SS": 1})
+        self.assertTrue(eng_b.state.units[("GER", "01")].used)
+
+        # 4. Navy in isolated sea tile (no adjacent sea tile) cannot round-trip -> invalid.
+        units_iso = {("GER", "01"): Unit("01", "ISOLATED_SEA", UnitType.NAVY, {"CR": 1}, False)}
+        eng_iso = _make_engine(
+            tiles,
+            units_iso,
+            {},
+            ("GER",),
+            {"GER": [{"unit_id": "01", "to_tile_id": "ISOLATED_SEA"}]},
+        )
+        s_iso = eng_iso.execute_movement_order("p1", "GER", 0)
+        self.assertEqual(s_iso.movement_order_states["GER"][0], "invalid")
+        self.assertFalse(s_iso.units[("GER", "01")].used)
+
 
 if __name__ == "__main__":
     unittest.main()

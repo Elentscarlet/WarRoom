@@ -80,6 +80,35 @@ static func set_solo_server(host: String, port: String) -> void:
 	_save_cfg(cfg)
 
 
+static func get_hall_server() -> Dictionary:
+	var cfg := _load_cfg()
+	var host: String = str(cfg.get_value(SECTION_SERVER, "hall_host", "")).strip_edges()
+	var port: String = str(cfg.get_value(SECTION_SERVER, "hall_port", "")).strip_edges()
+	if host.is_empty():
+		var solo_h: String = str(cfg.get_value(SECTION_SERVER, "solo_host", "")).strip_edges()
+		if not solo_h.is_empty():
+			host = solo_h
+			if port.is_empty():
+				port = str(cfg.get_value(SECTION_SERVER, "solo_port", "8765")).strip_edges()
+		else:
+			host = str(cfg.get_value(SECTION_SERVER, "multi_host", "127.0.0.1")).strip_edges()
+			if port.is_empty():
+				port = str(cfg.get_value(SECTION_SERVER, "multi_port", "8765")).strip_edges()
+	return {
+		"host": host if not host.is_empty() else "127.0.0.1",
+		"port": port if not port.is_empty() else "8765",
+	}
+
+
+static func set_hall_server(host: String, port: String) -> void:
+	var cfg := _load_cfg()
+	var clean_host: String = host.strip_edges()
+	var clean_port: String = port.strip_edges()
+	cfg.set_value(SECTION_SERVER, "hall_host", clean_host if not clean_host.is_empty() else "127.0.0.1")
+	cfg.set_value(SECTION_SERVER, "hall_port", clean_port if not clean_port.is_empty() else "8765")
+	_save_cfg(cfg)
+
+
 static func is_remember_ai_key() -> bool:
 	var cfg := _load_cfg()
 	return bool(cfg.get_value(SECTION_AI, "remember_key", true))
