@@ -1,8 +1,7 @@
 ## 当前阶段：生产
-只返回含 `allocations`、`relief_payment`、`reserve_reason` 的 JSON，格式示例：
-{"allocations":{"R1":{"art":2,"inf":1}},"relief_payment":{},"reserve_reason":"保留石油用于下轮竞价。"}
+只返回含 `allocations`、`relief_payment`、`reserve_reason` 的 JSON：
+{"allocations":{"R1":{"art":2,"inf":1}},"relief_payment":{},"reserve_reason":"留油下轮竞价"}
 
-- **分配 (`allocations`)**：按 `sites` 所列有空位的非争夺工厂填兵种与正整数数量，单厂合计 ≤ 剩余产能；省略 0 数量与空工厂（勿输出 `{"R1":{}}`），不产填 `{}`。舰艇（`SS`/`CR`/`CV`/`BB`）仅可在 `naval_sites` 所列港口厂生产（订单填工厂编号，部署到对应海域）；陆空部署在所分配工厂。优先在靠近前线或首都的安全工厂造兵，避免在偏远工厂造兵（铁路失效后无法前运）。
-- **配比与减压**：结合受击面与资源结构造兵——有油铁时优先集中造 `arm`（吃 2/12 绿面、攻防兼备）组建主力突击团；`art` 少量配 1~2 门用于锁/破 3 兵种优势或按敌机压力补防空，勿过度堆炮拉宽蓝面；缺油时以 `osr` 造纯 `inf` 扛线并辅以空军或少量拳头坦；海战优先 `BB`/`CV` 辅以少量 `SS`（慎堆 `CR`）。留意 `command_tokens` 余量避免满牌难部署；当 `stress` 接近 `pressure_limit` 时，减压优先消耗多余 `osr`，除非不减压会立刻触发铁路/港口瘫痪或经济崩溃，否则勿用珍贵的 `oil`/`iron` 买减压。
-- **费用与减压**：按 `unit_costs` 计算，仅用 `stockpile`（不预支 `expected_income`）。`relief_payment` 为减压资源总量（如 `{"iron":2,"osr":3}`，不买 `{}`），每 `relief_cost` 点任意可用资源降 1 压力，须为整倍数且份数 ≤ `max_relief`，不撤销已结算惩罚；`can_spend_oil` 为 `false` 时禁耗石油。
-- **结余 (`reserve_reason`)**：库存可跨轮保留，清零无奖励，无需为清库存造无用单位；有任意结余须用一句中文写明保留资源及用途/限制，用完填 `""`。
+- **分配 (`allocations`)**：按 `sites` 非争夺工厂填正整数兵种数，单厂合计 ≤ 剩余产能；省去 0 与空厂，不产填 `{}`。舰艇仅在 `naval_sites` 港口厂造；优先靠前线或首都的安全厂，避开偏远厂（铁路断后难前运）。
+- **配比与减压**：有油铁优先集中造 `arm`（2/12 绿面主力）与必要 `ftr`；`art` 按需少量造 1~2 门锁优势或防空，勿过度堆炮；缺油用 `osr` 造 `inf` 扛线；留意 `command_tokens` 余量。`stress` 逼近 `pressure_limit` 时优先用 `osr` 减压，非临近瘫痪/停产勿烧 `oil`/`iron`。
+- **费用与结余**：按 `unit_costs` 仅花 `stockpile`（不预支收入）；`relief_payment` 总量须为 `relief_cost` 整倍数且 ≤ `max_relief`，`can_spend_oil` 为 `false` 禁耗油。库存可跨轮保留，有结余须用一句中文写明 `reserve_reason`，用完填 `""`。
