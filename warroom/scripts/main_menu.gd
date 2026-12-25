@@ -60,6 +60,9 @@ var _selected_scenario_id := ""
 var _net_client: Node = null
 var _name_input: LineEdit
 var _remember_name_check: CheckBox
+var _solo_name_input: LineEdit
+var _solo_remember_name_check: CheckBox
+var _solo_status: Label
 var _host_input: LineEdit
 var _port_input: LineEdit
 var _solo_host_input: LineEdit
@@ -238,6 +241,37 @@ func _add_scenario_page(parent: VBoxContainer) -> void:
 	_global_button.toggle_mode = true
 	_scenario_page.add_child(_global_button)
 
+	var solo_name_row := HBoxContainer.new()
+	solo_name_row.add_theme_constant_override("separation", 8)
+	_scenario_page.add_child(solo_name_row)
+	_solo_name_input = LineEdit.new()
+	_solo_name_input.placeholder_text = "请输入玩家 ID（必填）"
+	_solo_name_input.text = USER_PREFS.get_player_name()
+	_solo_name_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_solo_name_input.text_changed.connect(func(new_text: String) -> void:
+		_sync_player_name_inputs(new_text, true)
+	)
+	solo_name_row.add_child(_solo_name_input)
+	_solo_remember_name_check = CheckBox.new()
+	_solo_remember_name_check.text = "记住ID"
+	_solo_remember_name_check.button_pressed = USER_PREFS.is_remember_player_name()
+	_solo_remember_name_check.tooltip_text = "勾选后自动保存玩家 ID，下次进入无需重新输入"
+	_solo_remember_name_check.add_theme_font_size_override("font_size", 14)
+	_solo_remember_name_check.add_theme_color_override("font_color", TEXT_COLOR)
+	_solo_remember_name_check.add_theme_color_override("font_pressed_color", ACCENT)
+	var solo_cb_empty := StyleBoxEmpty.new()
+	solo_cb_empty.content_margin_left = 4.0
+	solo_cb_empty.content_margin_right = 4.0
+	for st: String in ["normal", "hover", "pressed", "hover_pressed", "focus"]:
+		_solo_remember_name_check.add_theme_stylebox_override(st, solo_cb_empty)
+	_solo_remember_name_check.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_solo_remember_name_check.toggled.connect(func(pressed: bool) -> void:
+		if _remember_name_check != null:
+			_remember_name_check.set_pressed_no_signal(pressed)
+		USER_PREFS.set_player_name(_solo_name_input.text, pressed)
+	)
+	solo_name_row.add_child(_solo_remember_name_check)
+
 	var solo_srv: Dictionary = USER_PREFS.get_solo_server()
 	var solo_srv_row := HBoxContainer.new()
 	solo_srv_row.add_theme_constant_override("separation", 8)
@@ -251,6 +285,10 @@ func _add_scenario_page(parent: VBoxContainer) -> void:
 	_solo_port_input.custom_minimum_size.x = 76.0
 	solo_srv_row.add_child(_solo_port_input)
 	_scenario_page.add_child(solo_srv_row)
+
+	_solo_status = _heading("", 13, Color("ff8787"))
+	_solo_status.visible = false
+	_scenario_page.add_child(_solo_status)
 
 	var actions := HBoxContainer.new()
 	actions.add_theme_constant_override("separation", 10)
@@ -290,10 +328,10 @@ func _add_multi_connect_page(parent: VBoxContainer) -> void:
 	name_row.add_theme_constant_override("separation", 8)
 	_multi_connect_page.add_child(name_row)
 	_name_input = LineEdit.new()
-	_name_input.placeholder_text = "玩家 ID / 昵称"
+	_name_input.placeholder_text = "请输入玩家 ID（必填）"
 	_name_input.text = USER_PREFS.get_player_name()
 	_name_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_name_input.text_changed.connect(func(new_text: String) -> void: _save_player_name_pref(new_text))
+	_name_input.text_changed.connect(func(new_text: String) -> void: _sync_player_name_inputs(new_text, false))
 	name_row.add_child(_name_input)
 	_remember_name_check = CheckBox.new()
 	_remember_name_check.text = "记住ID"
@@ -308,7 +346,11 @@ func _add_multi_connect_page(parent: VBoxContainer) -> void:
 	for st: String in ["normal", "hover", "pressed", "hover_pressed", "focus"]:
 		_remember_name_check.add_theme_stylebox_override(st, cb_empty)
 	_remember_name_check.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
-	_remember_name_check.toggled.connect(func(_pressed: bool) -> void: _save_player_name_pref(_name_input.text))
+	_remember_name_check.toggled.connect(func(pressed: bool) -> void:
+		if _solo_remember_name_check != null:
+			_solo_remember_name_check.set_pressed_no_signal(pressed)
+		_save_player_name_pref(_name_input.text)
+	)
 	name_row.add_child(_remember_name_check)
 
 	var multi_srv: Dictionary = USER_PREFS.get_multi_server()
@@ -341,10 +383,12 @@ func _add_multi_connect_page(parent: VBoxContainer) -> void:
 	create_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	create_btn.pressed.connect(func() -> void:
 		var pname: String = _name_input.text.strip_edges()
+		if pname.is_empty():
+			_set_status(_multi_status, "请先输入玩家 ID（不能为空）", true)
+			_name_input.grab_focus()
+			return
 		_save_player_name_pref(pname)
 		USER_PREFS.set_multi_server(_host_input.text, _port_input.text)
-		if pname.is_empty():
-			pname = "房主"
 		var target := _resolve_multi_target()
 		var host_str: String = str(target["host"])
 		var port_num: int = int(target["port"])
@@ -364,15 +408,17 @@ func _add_multi_connect_page(parent: VBoxContainer) -> void:
 	var join_btn := _button("加入房间", &"JoinRoom")
 	join_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	join_btn.pressed.connect(func() -> void:
+		var pname: String = _name_input.text.strip_edges()
+		if pname.is_empty():
+			_set_status(_multi_status, "请先输入玩家 ID（不能为空）", true)
+			_name_input.grab_focus()
+			return
 		var code: String = _room_input.text.strip_edges().to_upper()
 		if code.is_empty():
 			_set_status(_multi_status, "请输入房间号", true)
 			return
-		var pname: String = _name_input.text.strip_edges()
 		_save_player_name_pref(pname)
 		USER_PREFS.set_multi_server(_host_input.text, _port_input.text)
-		if pname.is_empty():
-			pname = "玩家"
 		var target := _resolve_multi_target()
 		var host_str: String = str(target["host"])
 		var port_num: int = int(target["port"])
@@ -937,10 +983,11 @@ func _on_save_chosen(save_path: String) -> void:
 	var sc_id: String = str(save_data.get("scenario_id", "eastern_front"))
 	if _saves_mode == "multiplayer":
 		var pname: String = _name_input.text.strip_edges()
+		if pname.is_empty():
+			_set_status(_saves_status, "请先返回联机页面输入玩家 ID（不能为空）", true)
+			return
 		_save_player_name_pref(pname)
 		USER_PREFS.set_multi_server(_host_input.text, _port_input.text)
-		if pname.is_empty():
-			pname = "房主"
 		var target := _resolve_multi_target()
 		var host_str: String = str(target["host"])
 		var port_num: int = int(target["port"])
@@ -957,8 +1004,14 @@ func _on_save_chosen(save_path: String) -> void:
 		var tree := get_tree()
 		if tree == null:
 			return
+		var pname: String = _solo_name_input.text.strip_edges() if _solo_name_input != null else USER_PREFS.get_player_name()
+		if pname.is_empty():
+			_set_status(_saves_status, "请先在单人模式或联机页面输入玩家 ID（不能为空）", true)
+			return
+		_save_player_name_pref(pname)
 		var h: String = _solo_host_input.text if _solo_host_input != null else ""
 		var p: String = _solo_port_input.text if _solo_port_input != null else "8765"
+		tree.set_meta("solo_player_name", pname)
 		tree.set_meta("solo_server_target", _resolve_server_target(h, p))
 		tree.set_meta("selected_scenario_id", sc_id)
 		tree.set_meta("solo_save_data", save_data)
@@ -1018,15 +1071,39 @@ func _refresh_multi_create_labels() -> void:
 		_save_room_btn.text = "从存档创建房间(本机开服)" if is_local else "从存档创建房间(云服务器)"
 
 
+func _sync_player_name_inputs(raw_name: String, from_solo: bool) -> void:
+	if from_solo and _name_input != null and _name_input.text != raw_name:
+		_name_input.text = raw_name
+	elif not from_solo and _solo_name_input != null and _solo_name_input.text != raw_name:
+		_solo_name_input.text = raw_name
+	if _solo_status != null and not raw_name.strip_edges().is_empty():
+		_solo_status.visible = false
+	_save_player_name_pref(raw_name)
+
+
 func _save_player_name_pref(raw_name: String) -> void:
-	var remember: bool = _remember_name_check != null and _remember_name_check.button_pressed
+	var remember: bool = true
+	if _solo_remember_name_check != null:
+		remember = _solo_remember_name_check.button_pressed
+	elif _remember_name_check != null:
+		remember = _remember_name_check.button_pressed
 	USER_PREFS.set_player_name(raw_name, remember)
 
 
 func _start_game() -> void:
+	var pname: String = _solo_name_input.text.strip_edges() if _solo_name_input != null else ""
+	if pname.is_empty():
+		if _solo_status != null:
+			_solo_status.text = "请先输入玩家 ID（不能为空）"
+			_solo_status.visible = true
+		if _solo_name_input != null:
+			_solo_name_input.grab_focus()
+		return
+	_save_player_name_pref(pname)
 	var h: String = _solo_host_input.text if _solo_host_input != null else ""
 	var p: String = _solo_port_input.text if _solo_port_input != null else "8765"
 	USER_PREFS.set_solo_server(h, p)
+	get_tree().set_meta("solo_player_name", pname)
 	get_tree().set_meta("solo_server_target", _resolve_server_target(h, p))
 	get_tree().set_meta("selected_scenario_id", _selected_scenario_id if not _selected_scenario_id.is_empty() else "eastern_front")
 	get_tree().change_scene_to_file(BOARD_SCENE)

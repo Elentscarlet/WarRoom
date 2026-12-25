@@ -26,6 +26,7 @@ a = Analysis(
         "server.warroom_server.ai.billing",
         "server.warroom_server.ai.context",
         "server.warroom_server.ai.decision",
+        "server.warroom_server.ai.experience",
         "server.warroom_server.ai.io_log",
         "server.warroom_server.ai.llm_client",
         "server.warroom_server.ai.manager",

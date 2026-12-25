@@ -5,6 +5,7 @@ extends Node
 signal state_received(state: Dictionary)
 signal combat_session_updated(tile_id: String, session: Dictionary, version: int)
 signal production_assignment_updated(payload: Dictionary)
+signal units_updated(payload: Dictionary)
 signal lobby_received(lobby: Dictionary)
 signal save_exported(save_data: Dictionary)
 signal movement_pin_choice(info: Dictionary)
@@ -16,6 +17,7 @@ const DEFAULT_PORT := 8765
 const INITIAL_SPAWN_DELAY := 0.35
 const RETRY_INTERVAL := 0.2
 const ATTEMPT_TIMEOUT := 1.0
+const REMOTE_ATTEMPT_TIMEOUT := 5.0
 const CONNECT_TIMEOUT := 15.0
 const MAX_MESSAGE_BYTES := 16 * 1024 * 1024
 const HEARTBEAT_INTERVAL := 20.0
@@ -44,7 +46,7 @@ var _heartbeat_timer := 0.0
 var _joining_room := false
 
 
-func start_solo_match(country_id: String, scenario_id: String = "eastern_front", solo_ai: bool = false, deepseek: bool = false, ai_key: String = "") -> void:
+func start_solo_match(country_id: String, scenario_id: String = "eastern_front", solo_ai: bool = false, deepseek: bool = false, ai_key: String = "", player_name: String = "") -> void:
 	var payload := {
 		"type": "start_solo",
 		"solo_ai": solo_ai,
@@ -54,10 +56,12 @@ func start_solo_match(country_id: String, scenario_id: String = "eastern_front",
 	}
 	if not ai_key.strip_edges().is_empty():
 		payload["ai_key"] = ai_key.strip_edges()
+	if not player_name.strip_edges().is_empty():
+		payload["player_name"] = player_name.strip_edges()
 	_send_or_queue(payload)
 
 
-func start_solo_from_save(save_data: Dictionary, deepseek: bool = false, ai_key: String = "") -> void:
+func start_solo_from_save(save_data: Dictionary, deepseek: bool = false, ai_key: String = "", player_name: String = "") -> void:
 	var payload := {
 		"type": "start_solo_from_save",
 		"deepseek": deepseek,
@@ -65,6 +69,8 @@ func start_solo_from_save(save_data: Dictionary, deepseek: bool = false, ai_key:
 	}
 	if not ai_key.strip_edges().is_empty():
 		payload["ai_key"] = ai_key.strip_edges()
+	if not player_name.strip_edges().is_empty():
+		payload["player_name"] = player_name.strip_edges()
 	_send_or_queue(payload)
 
 
@@ -774,7 +780,7 @@ func _process(delta: float) -> void:
 			_connecting = false
 			_peer.close()
 			request_failed.emit("连接 Python 结算服务超时")
-		elif _attempt_elapsed >= ATTEMPT_TIMEOUT:
+		elif _attempt_elapsed >= (ATTEMPT_TIMEOUT if auto_spawn_server else REMOTE_ATTEMPT_TIMEOUT):
 			_peer.close()
 			_schedule_retry()
 	elif ready_state == WebSocketPeer.STATE_CLOSED:
@@ -829,6 +835,8 @@ func _drain_packets() -> void:
 				combat_session_updated.emit(tid_u, sess_u, ver_u)
 		elif msg_type == "production_assignment_update":
 			production_assignment_updated.emit(parsed)
+		elif msg_type == "units_update":
+			units_updated.emit(parsed)
 		elif msg_type == "lobby_state" and parsed.get("lobby") is Dictionary:
 			_joining_room = false
 			my_player_id = str(parsed["lobby"].get("my_player_id", my_player_id))

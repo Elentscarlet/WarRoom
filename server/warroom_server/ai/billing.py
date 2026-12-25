@@ -62,6 +62,7 @@ class Settings:
     def __init__(self, config):
         api = config["deepseek"]
         self.log_ai_io = api.getboolean("log_ai_io", fallback=True)
+        self.auto_experience_summary = api.getboolean("auto_experience_summary", fallback=True)
         self.key = api["api_key"].strip()
         if not self.key.isascii() or not self.key.isprintable() or " " in self.key:
             raise ValueError("Invalid key")
@@ -95,9 +96,9 @@ class Settings:
             raise ValueError("Invalid retry count")
         self._phase_thinking = {}
         self._phase_effort = {}
-        for phase in ("planning", "combat", "production"):
+        for phase in ("planning", "combat", "production", "review"):
             raw_t = (api.get(f"{phase}_thinking") or "").strip()
-            t_val = raw_t if raw_t else ("disabled" if phase == "combat" else self.thinking)
+            t_val = raw_t if raw_t else ("disabled" if phase in ("combat", "review") else self.thinking)
             if t_val not in ("enabled", "disabled"):
                 raise ValueError("Invalid phase thinking mode")
             raw_e = (api.get(f"{phase}_reasoning_effort") or "").strip()

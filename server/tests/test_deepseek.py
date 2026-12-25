@@ -49,11 +49,18 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(DAILY_BUDGET.reset)
 
     async def asyncTearDown(self):
+        from server.warroom_server.transport import _BACKGROUND_SUMMARY_TASKS
         task = self.session._ai_task
         self.session.cancel_ai()
         if task is not None:
             try:
                 await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        for bg in list(_BACKGROUND_SUMMARY_TASKS):
+            bg.cancel()
+            try:
+                await bg
             except (asyncio.CancelledError, Exception):
                 pass
 
@@ -979,3 +986,439 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(_send_ws_json(writer, {"a": 1}), _send_ws_json(writer, {"b": 2}))
         self.assertFalse(writer.overlap)
         self.assertEqual(len(writer.frames), 2)
+
+    async def test_auto_experience_summary_on_leave_and_match_end_feeds_future_matches(self):
+        from dataclasses import replace as dc_replace
+        from server.warroom_server.ai import experience
+
+        seen_payloads = []
+        review_calls = []
+
+        async def mock_choose(messages, cfg, *, details=None):
+            data = json.loads(messages[1]["content"])
+            seen_payloads.append(data)
+            if data["phase"] == "REVIEW":
+                review_calls.append(data)
+                if len(review_calls) == 1:
+                    return {
+                        "match_summary": "前期油价竞拍过高导致中期缺油，fake-private-key 不应泄露。",
+                        "mistakes": ["第1轮盲目高价竞拍石油"],
+                        "good_plays": ["稳守列宁格勒防线"],
+                        "lessons": [
+                            {"tag": "planning", "rule": "前期仅小规模调兵时竞价不超过1油，留油造装甲"},
+                            {"tag": "production", "rule": "莫斯科与伏尔加优先混造装甲与炮兵维持兵种优势"},
+                            {"tag": "combat", "rule": "敌无空军时战斗机必选对地，炮兵选对地"},
+                        ],
+                        "drop_ids": [],
+                    }, {"prompt_tokens": 120, "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 120,
+                        "completion_tokens": 60, "completion_tokens_details": {"reasoning_tokens": 0}}
+                # Second match review replaces L1 and adds an economy lesson.
+                return {
+                    "match_summary": "通过控油和前线工厂集中产兵赢下对局。",
+                    "mistakes": [],
+                    "good_plays": ["控油反击成功"],
+                    "lessons": [
+                        {"tag": "planning", "rule": "开局控油在0至1点，关键抢攻回合再高价竞价"},
+                        {"tag": "economy", "rule": "压力接近上限且有富余民用物资时优先减压"},
+                    ],
+                    "drop_ids": ["L1"],
+                }, None
+            return answer(messages, cfg, details=details)
+
+        with patch.object(llm_client, "choose", side_effect=mock_choose):
+            # Match 1: player leaves at round 3 -> triggers automatic post-match review.
+            self.start()
+            await self.session._ai_task
+            st3 = dc_replace(
+                self.session.engine.state,
+                round_state=dc_replace(self.session.engine.state.round_state, round_number=3),
+            )
+            self.session.engine._state = st3
+            first_match_id = st3.match_id
+            self.assertTrue(self.session.finalize_match(reason="player_left"))
+            self.assertIsNotNone(self.session._summary_task)
+            await self.session._summary_task
+
+            self.assertEqual(len(review_calls), 1)
+            self.assertEqual(review_calls[0]["ai_outcome"], "incomplete_leave")
+            self.assertEqual(review_calls[0]["ai_country"], "SOV")
+            self.assertTrue(review_calls[0]["ai_decisions"])
+
+            # Verify experience store, markdown report, and secret redaction.
+            exp_path = experience.experience_path()
+            self.assertTrue(exp_path.exists())
+            exp_text = exp_path.read_text(encoding="utf-8")
+            exp_md = exp_path.with_suffix(".md").read_text(encoding="utf-8")
+            self.assertNotIn("fake-private-key", exp_text)
+            self.assertNotIn("fake-private-key", exp_md)
+            self.assertIn("[REDACTED]", exp_text)
+            self.assertIn("AI 跨局实战经验库", exp_md)
+
+            first_report = (self.config.parent / "logs" / "ai" / f"{first_match_id}.md").read_text(encoding="utf-8")
+            self.assertIn("赛后 AI 自动复盘", first_report)
+            self.assertNotIn("fake-private-key", first_report)
+
+            # Match 2 (same country SOV): receives phase-filtered experience in PLANNING & PRODUCTION!
+            self.start()
+            await self.session._ai_task
+            m2_planning = seen_payloads[-1]
+            self.assertEqual(m2_planning["phase"], "PLANNING")
+            self.assertEqual(
+                m2_planning["experience"],
+                ["[planning] 前期仅小规模调兵时竞价不超过1油，留油造装甲"],
+            )
+
+            # Advance to production -> receives production lesson, not combat lesson.
+            self.send("submit_planning", oil_bid=0)
+            self.send("pick_turn_order_slot", slot_index=1)
+            self.send("finish_combat_phase")
+            self.send("finish_refit_phase")
+            self.send("resolve_morale")
+            await self.session._ai_task
+            m2_prod = seen_payloads[-1]
+            self.assertEqual(m2_prod["phase"], "PRODUCTION")
+            self.assertEqual(
+                m2_prod["experience"],
+                ["[production] 莫斯科与伏尔加优先混造装甲与炮兵维持兵种优势"],
+            )
+
+            # Match 2 ends via surrender -> triggers 2nd review with existing_lessons and drop_ids=["L1"].
+            self.send("vote_surrender", approve=True)
+            self.assertIsNotNone(self.session._summary_task)
+            await self.session._summary_task
+            self.assertEqual(len(review_calls), 2)
+            self.assertEqual({x["id"] for x in review_calls[1]["existing_lessons"]}, {"L1", "L2", "L3"})
+
+            # Verify L1 was dropped and replaced by L4 + L5, and GER does not get SOV lessons.
+            sov_planning = experience.load_lessons("eastern_front", "SOV", phase="PLANNING")
+            self.assertEqual(sov_planning, [
+                "[planning] 开局控油在0至1点，关键抢攻回合再高价竞价",
+                "[economy] 压力接近上限且有富余民用物资时优先减压",
+            ])
+            sov_combat = experience.load_lessons("eastern_front", "SOV", phase="COMBAT")
+            self.assertEqual(sov_combat, ["[combat] 敌无空军时战斗机必选对地，炮兵选对地"])
+            self.assertEqual(experience.load_lessons("eastern_front", "GER", phase="PLANNING"), [])
+
+    async def test_auto_experience_summary_can_be_disabled(self):
+        self.config.write_text(
+            self.template.replace("auto_experience_summary = true", "auto_experience_summary = false"),
+            encoding="utf-8",
+        )
+        with patch.object(llm_client, "choose", side_effect=answer) as mock:
+            self.start()
+            await self.session._ai_task
+            self.assertEqual(mock.await_count, 1)
+            self.send("vote_surrender", approve=True)
+            self.assertIsNone(self.session._summary_task)
+            self.assertEqual(mock.await_count, 1)
+            self.assertFalse((self.config.parent / "logs" / "ai" / "experience.json").exists())
+
+    async def test_deepseek_combat_stance_and_midbattle_hit_use_incremental_update(self):
+        from server.warroom_server.game import combat_session as combat
+        choice = {"stances": {"inf": {"防御": 4}, "art": {"对地": 1}, "arm": {"防御": 2}}}
+        with patch.object(llm_client, "choose", return_value=(choice, None)):
+            await self.open_battle()
+            # Adjusting human stances during setup returns lightweight combat_session_update.
+            reply = self.send(
+                "combat_set_stance",
+                tile_id="G7",
+                updates=[{"troop": "inf", "from_stance": "防御", "to_stance": "进攻", "count": 1}],
+            )
+            self.assertEqual(reply["type"], "combat_session_update")
+            self.assertEqual(reply["tile_id"], "G7")
+            self.assertIn("session", reply)
+
+            # Confirm triggers AI and rolls first surface batch with 2 black hits so human allocates manually.
+            with patch.object(
+                combat, "roll_d12_batch",
+                lambda n: {c: (2 if c == "black" and n > 0 else 0) for c in combat.COLORS},
+            ):
+                confirm_reply = self.send("combat_confirm", tile_id="G7")
+                self.assertEqual(confirm_reply["type"], "state_snapshot")
+                await self.session._ai_task
+                sess = self.session.engine.state.combat_sessions["G7"]
+                self.assertEqual(sess["stage"], "surface")
+                self.assertGreaterEqual(sess["pending_hits"]["allies"].get("black", 0), 2)
+                # Allocating 1 hit while battle stays in surface returns lightweight combat_session_update.
+                hit_reply = self.send(
+                    "combat_assign_hit",
+                    country_id="SOV",
+                    actor_country_id="GER",
+                    tile_id="G7",
+                    color="black",
+                    troop="inf",
+                    stance="防御",
+                )
+                self.assertEqual(hit_reply["type"], "combat_session_update")
+                self.assertEqual(hit_reply["tile_id"], "G7")
+
+    async def test_split_merge_and_deploy_return_incremental_units_update(self):
+        from dataclasses import replace as dc_replace
+        from server.warroom_server.game.phases import Phase
+
+        with patch.object(llm_client, "choose", side_effect=answer):
+            self.start()
+            await self.session._ai_task
+            # Split and merge during PLANNING return lightweight units_update.
+            split_reply = self.send(
+                "split_unit",
+                source_unit_id="48",
+                split_strength={"inf": 1},
+            )
+            self.assertEqual(split_reply["type"], "units_update")
+            self.assertIn("units", split_reply)
+            new_uid = self.session.engine.state.countries["GER"].unit_ids[-1]
+            merge_reply = self.send(
+                "merge_units",
+                source_unit_id=new_uid,
+                target_unit_id="48",
+            )
+            self.assertEqual(merge_reply["type"], "units_update")
+            self.assertNotIn(f"GER:{new_uid}", merge_reply["units"])
+
+            # Deploy create and deploy add during REFIT_DEPLOY also return units_update.
+            st = self.session.engine.state
+            self.session.engine._state = dc_replace(
+                st,
+                round_state=dc_replace(st.round_state, phase=Phase.REFIT_DEPLOY),
+                pending_deployments={"GER": {"G1": {"inf": 2}}},
+            )
+            create_reply = self.send(
+                "deploy_create_unit",
+                tile_id="G1",
+                deploy_strength={"inf": 1},
+            )
+            self.assertEqual(create_reply["type"], "units_update")
+            self.assertEqual(create_reply["pending_deployments"]["GER"]["G1"]["inf"], 1)
+            created_uid = self.session.engine.state.countries["GER"].unit_ids[-1]
+            add_reply = self.send(
+                "deploy_add_to_unit",
+                tile_id="G1",
+                target_unit_id=created_uid,
+                deploy_strength={"inf": 1},
+            )
+            self.assertEqual(add_reply["type"], "units_update")
+            self.assertEqual(add_reply["units"][f"GER:{created_uid}"]["strength"]["inf"], 2)
+
+    async def test_player_profile_ip_or_id_union_and_tendency_injection(self):
+        from server.warroom_server.ai import experience
+
+        seen_payloads = []
+        review_round = [0]
+
+        async def mock_choose(messages, cfg, *, details=None):
+            data = json.loads(messages[1]["content"])
+            seen_payloads.append(data)
+            if data["phase"] == "REVIEW":
+                review_round[0] += 1
+                idx = review_round[0]
+                if idx == 1:
+                    return {
+                        "match_summary": "对手开局高油抢攻。",
+                        "lessons": [],
+                        "opponent_tendencies": ["习惯第1轮高价抢油，前线偏重装甲突击"],
+                    }, None
+                if idx == 2:
+                    return {
+                        "match_summary": "对手改为稳健控油。",
+                        "lessons": [],
+                        "opponent_tendencies": ["偏好稳健控油并集中空军轰炸莫斯科"],
+                        "drop_tendency_ids": ["T1"],
+                    }, None
+                if idx == 3:
+                    return {
+                        "match_summary": "同一对手换网后继续延续轰炸思路。",
+                        "lessons": [],
+                        "opponent_tendencies": [],
+                    }, None
+                if idx == 4:
+                    return {
+                        "match_summary": "新玩家偏好南线步炮推进。",
+                        "lessons": [],
+                        "opponent_tendencies": ["南线偏好步炮推进，注意增援乌克兰"],
+                    }, None
+                return {
+                    "match_summary": "跨IP与ID关联确认同一玩家。",
+                    "lessons": [],
+                    "opponent_tendencies": [],
+                }, None
+            return answer(messages, cfg, details=details)
+
+        with patch.object(llm_client, "choose", side_effect=mock_choose):
+            # Match 1: IP 10.0.0.1 + ID Alice -> creates P1 with T1.
+            self.session._client_ip = "10.0.0.1"
+            self.session.handle_message({
+                "type": "start_solo", "country_id": "GER", "solo_ai": True,
+                "deepseek": True, "player_name": "Alice",
+            })
+            await self.session._ai_task
+            self.assertNotIn("opponent_tendencies", seen_payloads[-1])
+            # Verify save preserves human_player_name.
+            saved = self.send("export_save")["save_data"]
+            self.assertEqual(saved.get("human_player_name"), "Alice")
+            self.send("vote_surrender", approve=True)
+            await self.session._summary_task
+
+            exp_md = experience.experience_path().with_suffix(".md").read_text(encoding="utf-8")
+            self.assertIn("人类玩家倾向画像", exp_md)
+            self.assertIn("Alice", exp_md)
+            self.assertIn("10.0.0.1", exp_md)
+
+            # Match 2: Same IP (10.0.0.1), different ID (AliceAlt) -> matches P1 and injects T1!
+            self.session._client_ip = "10.0.0.1"
+            self.session.handle_message({
+                "type": "start_solo", "country_id": "GER", "solo_ai": True,
+                "deepseek": True, "player_name": "AliceAlt",
+            })
+            await self.session._ai_task
+            self.assertEqual(
+                seen_payloads[-1].get("opponent_tendencies"),
+                ["习惯第1轮高价抢油，前线偏重装甲突击"],
+            )
+            self.send("vote_surrender", approve=True)
+            await self.session._summary_task
+
+            # Match 3: Different IP (10.0.0.2), same ID (Alice) -> still matches P1 with updated T2!
+            self.session._client_ip = "10.0.0.2"
+            self.session.handle_message({
+                "type": "start_solo", "country_id": "GER", "solo_ai": True,
+                "deepseek": True, "player_name": "Alice",
+            })
+            await self.session._ai_task
+            self.assertEqual(
+                seen_payloads[-1].get("opponent_tendencies"),
+                ["偏好稳健控油并集中空军轰炸莫斯科"],
+            )
+            self.send("vote_surrender", approve=True)
+            await self.session._summary_task
+
+            # Match 4: Different IP (10.0.0.3) and different ID (Bob) -> isolated P2, no P1 tendencies!
+            self.session._client_ip = "10.0.0.3"
+            self.session.handle_message({
+                "type": "start_solo", "country_id": "GER", "solo_ai": True,
+                "deepseek": True, "player_name": "Bob",
+            })
+            await self.session._ai_task
+            self.assertNotIn("opponent_tendencies", seen_payloads[-1])
+            self.send("vote_surrender", approve=True)
+            await self.session._summary_task
+
+            # Match 5: IP 10.0.0.3 + ID Alice -> bridges P1 and P2, reads union and merges profiles!
+            self.session._client_ip = "10.0.0.3"
+            self.session.handle_message({
+                "type": "start_solo", "country_id": "GER", "solo_ai": True,
+                "deepseek": True, "player_name": "Alice",
+            })
+            await self.session._ai_task
+            bridged = seen_payloads[-1].get("opponent_tendencies") or []
+            self.assertIn("偏好稳健控油并集中空军轰炸莫斯科", bridged)
+            self.assertIn("南线偏好步炮推进，注意增援乌克兰", bridged)
+            self.send("vote_surrender", approve=True)
+            await self.session._summary_task
+
+            store = json.loads(experience.experience_path().read_text(encoding="utf-8"))
+            self.assertEqual(list(store["players"].keys()), ["P1"])
+            p1 = store["players"]["P1"]
+            self.assertEqual(set(p1["ips"]), {"10.0.0.1", "10.0.0.2", "10.0.0.3"})
+            self.assertEqual(set(p1["names"]), {"Alice", "AliceAlt", "Bob"})
+
+            # Loading a save without explicit player_name restores saved human_player_name.
+            restored_session = ClientSession("restored")
+            restored_session.allow_deepseek = True
+            restored_session.handle_message({"type": "start_solo_from_save", "save_data": saved})
+            self.assertEqual(restored_session._human_player_name, "Alice")
+
+    async def test_ai_surrender_guardrails_deepseek_and_offline(self):
+        from dataclasses import replace as dc_replace
+
+        # 1. Round 1 normal match: can_surrender is absent; DeepSeek attempting surrender is rejected.
+        seen = []
+
+        async def premature_surrender(messages, cfg, *, details=None):
+            data = json.loads(messages[1]["content"])
+            seen.append(data)
+            return {"surrender": True, "plan_note": "开局直接投降"}, None
+
+        with patch.object(llm_client, "choose", side_effect=premature_surrender):
+            self.start()
+            await self.session._ai_task
+            self.assertNotIn("can_surrender", seen[0])
+            st = self.send("get_state")["state"]
+            self.assertIsNone(st["game_winner"])
+            self.assertEqual(st["deepseek_status"], "invalid_reply")
+
+        # 2. Round 3 with SOV capital lost: can_surrender is True; DeepSeek surrender ends the match.
+        seen.clear()
+
+        async def valid_surrender(messages, cfg, *, details=None):
+            data = json.loads(messages[1]["content"])
+            seen.append(data)
+            if data["phase"] == "REVIEW":
+                return {"match_summary": "莫斯科失守后AI主动投降。", "lessons": []}, None
+            return {"surrender": True, "plan_note": "莫斯科失守且兵力枯竭"}, None
+
+        with patch.object(llm_client, "choose", side_effect=valid_surrender):
+            self.start()
+            await self.session._ai_task
+            st = self.session.engine.state
+            sov = st.countries["SOV"]
+            ger = st.countries["GER"]
+            st_hopeless = dc_replace(
+                st,
+                round_state=dc_replace(st.round_state, round_number=3),
+                planning_bids={},
+                planning_orders={},
+                countries={
+                    **st.countries,
+                    "SOV": dc_replace(sov, tile_ids=[t for t in sov.tile_ids if t != "R1"]),
+                    "GER": dc_replace(ger, tile_ids=list(ger.tile_ids) + ["R1"]),
+                },
+            )
+            self.session.engine._state = st_hopeless
+            self.session._attempted = None
+            self.session._ai_status = "ready"
+            self.send("get_state")
+            self.assertIsNotNone(self.session._ai_task)
+            await self.session._ai_task
+            self.assertTrue(seen[-1].get("can_surrender") or any(p.get("can_surrender") for p in seen))
+            final_state = self.session.engine.state
+            self.assertEqual(final_state.game_winner, "axis")
+            self.assertIn("莫斯科失守且兵力枯竭", final_state.game_over_reason)
+            if self.session._summary_task is not None:
+                await self.session._summary_task
+            self.assertIn("AI 主动投降", self.read_report())
+
+        # 3. Offline AI surrenders in round 3 when all its ground armies are wiped out.
+        offline_session = ClientSession("offline-test")
+        offline_session.handle_message({
+            "type": "start_solo", "country_id": "GER", "solo_ai": True, "deepseek": False,
+        })
+        st = offline_session.engine.state
+        remaining_units = {
+            k: u for k, u in st.units.items()
+            if k[0] != "SOV" or u.unit_type.value != "army"
+        }
+        offline_session.engine._state = dc_replace(
+            st,
+            round_state=dc_replace(st.round_state, round_number=3),
+            planning_bids={},
+            planning_orders={},
+            units=remaining_units,
+        )
+        reply = offline_session.handle_message({"type": "get_state"})
+        self.assertEqual(reply["state"]["game_winner"], "axis")
+        self.assertIn("投降", reply["state"]["game_over_reason"])
+
+    def test_empty_player_name_rejected_when_explicitly_provided(self):
+        s = ClientSession("name-check")
+        with self.assertRaises(ValueError):
+            s.handle_message({"type": "start_solo", "country_id": "GER", "player_name": ""})
+        with self.assertRaises(ValueError):
+            s.handle_message({"type": "start_solo", "country_id": "GER", "player_name": "   "})
+        with self.assertRaises(ValueError):
+            s.handle_message({"type": "create_room", "player_name": ""})
+        room_reply = s.handle_message({"type": "create_room", "player_name": "HostA"})
+        room_id = room_reply["lobby"]["room_id"]
+        guest = ClientSession("guest-check")
+        with self.assertRaises(ValueError):
+            guest.handle_message({"type": "join_room", "room_id": room_id, "player_name": "  "})

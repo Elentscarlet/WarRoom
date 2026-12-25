@@ -193,6 +193,7 @@ class BattleSlotControl extends Control:
 	var move_handler: Callable
 	var click_handler: Callable
 	var _hovered := false
+	var _render_sig := ""
 
 	func _ready() -> void:
 		mouse_filter = Control.MOUSE_FILTER_STOP
@@ -321,6 +322,7 @@ var _comp_allies_box: HBoxContainer
 var _adv_label: RichTextLabel
 var _stage_label: Label
 var _hits_box: HBoxContainer
+var _dice_scroll: ScrollContainer
 var _dice_bar: VBoxContainer
 var _repair_box: HBoxContainer
 var _sfx: Node
@@ -348,6 +350,10 @@ var _confirmed_by_tile: Dictionary = {}
 var _participants_by_tile: Dictionary = {}
 var _combat_by_tile: Dictionary = {}  # tile_id -> { stage, rolled, pending_hits: {axis:{}, allies:{}}, active_color, adv, log }
 var _pending_target_choices: Array[Dictionary] = []  # disambiguate multi-country/unit slot targets
+var _pending_stance_acks: int = 0
+var _comp_cache: Dictionary = {}
+var _dice_bar_sig: String = ""
+var _last_emitted_confirmation: Dictionary = {}
 
 
 func _ready() -> void:
@@ -360,12 +366,17 @@ func _ready() -> void:
 	backdrop.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add_child(backdrop)
 
-	var center := CenterContainer.new()
-	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	add_child(center)
+	var outer_margin := MarginContainer.new()
+	outer_margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	outer_margin.add_theme_constant_override("margin_left", 24)
+	outer_margin.add_theme_constant_override("margin_right", 24)
+	outer_margin.add_theme_constant_override("margin_top", 16)
+	outer_margin.add_theme_constant_override("margin_bottom", 16)
+	add_child(outer_margin)
 
 	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(1220.0, 740.0)
+	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	panel.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	var style := StyleBoxFlat.new()
 	style.bg_color = PANEL_BG
 	style.border_color = Color("4b6f86")
@@ -373,15 +384,15 @@ func _ready() -> void:
 	style.set_corner_radius_all(10)
 	style.shadow_color = Color(0.0, 0.0, 0.0, 0.45)
 	style.shadow_size = 12
-	style.content_margin_left = 18
-	style.content_margin_right = 18
-	style.content_margin_top = 14
-	style.content_margin_bottom = 14
+	style.content_margin_left = 16
+	style.content_margin_right = 16
+	style.content_margin_top = 12
+	style.content_margin_bottom = 12
 	panel.add_theme_stylebox_override("panel", style)
-	center.add_child(panel)
+	outer_margin.add_child(panel)
 
 	var vbox := VBoxContainer.new()
-	vbox.add_theme_constant_override("separation", 10)
+	vbox.add_theme_constant_override("separation", 8)
 	panel.add_child(vbox)
 
 	var top_bar := HBoxContainer.new()
@@ -439,13 +450,13 @@ func _ready() -> void:
 	vbox.add_child(combat_panel)
 
 	var cb_box := VBoxContainer.new()
-	cb_box.add_theme_constant_override("separation", 6)
+	cb_box.add_theme_constant_override("separation", 4)
 	combat_panel.add_child(cb_box)
 
 	_stage_label = Label.new()
 	_stage_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_stage_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_stage_label.add_theme_font_size_override("font_size", 20)
+	_stage_label.add_theme_font_size_override("font_size", 18)
 	_stage_label.add_theme_color_override("font_color", TITLE_COLOR)
 	cb_box.add_child(_stage_label)
 
@@ -453,7 +464,7 @@ func _ready() -> void:
 	_total_power_label.bbcode_enabled = true
 	_total_power_label.fit_content = true
 	_total_power_label.scroll_active = false
-	_total_power_label.custom_minimum_size = Vector2(0.0, 64.0)
+	_total_power_label.custom_minimum_size = Vector2(0.0, 38.0)
 	_total_power_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	cb_box.add_child(_total_power_label)
 
@@ -502,10 +513,17 @@ func _ready() -> void:
 	_roll_btn.pressed.connect(_on_roll_or_advance)
 	cb_top.add_child(_roll_btn)
 
+	_dice_scroll = ScrollContainer.new()
+	_dice_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_dice_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	_dice_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_dice_scroll.visible = false
+	cb_box.add_child(_dice_scroll)
+
 	_dice_bar = VBoxContainer.new()
-	_dice_bar.add_theme_constant_override("separation", 4)
-	_dice_bar.visible = false
-	cb_box.add_child(_dice_bar)
+	_dice_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_dice_bar.add_theme_constant_override("separation", 3)
+	_dice_scroll.add_child(_dice_bar)
 
 	_hits_box = HBoxContainer.new()
 	_hits_box.add_theme_constant_override("separation", 6)
@@ -593,16 +611,20 @@ func set_my_country(country_id: String) -> void:
 	_refresh_all()
 
 
-func set_stockpiles(stockpiles: Dictionary) -> void:
+func set_stockpiles(stockpiles: Dictionary, refresh: bool = true) -> void:
 	_stockpiles = stockpiles.duplicate(true)
-	if visible:
+	if refresh and visible:
 		_refresh_all()
 
 
-func set_pending_deployments(deps: Dictionary) -> void:
+func set_pending_deployments(deps: Dictionary, refresh: bool = true) -> void:
 	_pending_deployments = deps.duplicate(true)
-	if visible:
+	if refresh and visible:
 		_refresh_all()
+
+
+func reset_pending_stance_acks() -> void:
+	_pending_stance_acks = 0
 
 
 func _is_my_locked() -> bool:
@@ -634,6 +656,9 @@ func open_battle(tile_info: Dictionary, is_sea: bool, units: Array, my_country_i
 	_current_units = units.duplicate(true)
 	_my_country_id = my_country_id
 	_repair_mode = false
+	_pending_stance_acks = 0
+	_comp_cache.clear()
+	_dice_bar_sig = ""
 
 	_slot_stats.clear()
 	for sd in (OCEAN_SLOTS if is_sea else LAND_SLOTS):
@@ -674,6 +699,7 @@ func open_battle(tile_info: Dictionary, is_sea: bool, units: Array, my_country_i
 
 
 func close_board() -> void:
+	_pending_stance_acks = 0
 	visible = false
 	closed.emit()
 
@@ -885,6 +911,10 @@ func _tokens_by_side() -> Dictionary:
 func _rebuild_composition(box: HBoxContainer, side: String, air: int, bomb: int, srf: int, port_bonus: int) -> void:
 	if box == null:
 		return
+	var cache_key := "%s:%d:%d:%d:%d:%s" % [side, air, bomb, srf, port_bonus, str(_current_is_sea)]
+	if str(_comp_cache.get(side, "")) == cache_key:
+		return
+	_comp_cache[side] = cache_key
 	for ch in box.get_children():
 		box.remove_child(ch)
 		ch.queue_free()
@@ -1085,13 +1115,17 @@ func _refresh_all() -> void:
 	_rebuild_composition(_comp_axis_box, "axis", ax_air, ax_bmb, ax_srf, ax_port)
 	_rebuild_composition(_comp_allies_box, "allies", al_air, al_bmb, al_srf, al_port)
 	if _adv_label != null:
-		_adv_label.text = _advantage_bbcode(adv, by_side, stage)
+		var next_adv := _advantage_bbcode(adv, by_side, stage)
+		if _adv_label.text != next_adv:
+			_adv_label.text = next_adv
 
 	if _total_power_label != null:
 		var ax_total := ax_air + ax_bmb + ax_srf
 		var al_total := al_air + al_bmb + al_srf
 		var head := "总战斗力"
-		_total_power_label.text = "[center][font_size=16][color=#9fb3c2]%s[/color][/font_size]   [font_size=30][color=#ff7b6b][b]轴心 %d[/b][/color]  [color=#8aa0ad]VS[/color]  [color=#6bb8ff][b]同盟 %d[/b][/color][/font_size][/center]" % [head, ax_total, al_total]
+		var next_total := "[center][font_size=14][color=#9fb3c2]%s[/color][/font_size]   [font_size=24][color=#ff7b6b][b]轴心 %d[/b][/color]  [color=#8aa0ad]VS[/color]  [color=#6bb8ff][b]同盟 %d[/b][/color][/font_size][/center]" % [head, ax_total, al_total]
+		if _total_power_label.text != next_total:
+			_total_power_label.text = next_total
 
 	var my_side := "axis" if AXIS_COUNTRIES.has(_my_country_id) else "allies"
 	var enemy_side := "allies" if my_side == "axis" else "axis"
@@ -1405,14 +1439,12 @@ func _refresh_all() -> void:
 			hit_target_color = active_color if int(my_hits.get(active_color, 0)) > 0 else _first_hit_color(my_hits)
 
 	for slot in _slot_controls:
-		slot.my_country_id = _my_country_id
-		slot.locked = locked or not is_participant
+		var next_locked := locked or not is_participant
 		var typed: Array[Dictionary] = []
 		for tok in all_toks:
 			if str(tok["side"]) == slot.side and str(tok["troop"]) == slot.troop and str(tok["stance"]) == slot.stance:
 				typed.append(tok)
-		slot.tokens = typed
-		slot.repair_target_valid = (
+		var next_repair_valid := (
 			_repair_mode
 			and slot.side == my_side
 			and COMBAT.pick_repairable_token_index(typed, _my_country_id) >= 0
@@ -1427,8 +1459,21 @@ func _refresh_all() -> void:
 				)
 			else:
 				slot_can_hit = COMBAT.pick_lowest_hp_token_index(typed, hit_target_color, stage, false) >= 0
+		var sig_parts := PackedStringArray()
+		for tok in typed:
+			sig_parts.append("%s:%d:%d" % [str(tok["country_id"]), int(tok.get("hp", 0)), 1 if bool(tok.get("escaped", false)) else 0])
+		var next_sig := "%s|%d|%d|%d|%s" % [
+			_my_country_id, int(next_locked), int(next_repair_valid), int(slot_can_hit), ",".join(sig_parts)
+		]
+		var changed := slot._render_sig != next_sig
+		slot._render_sig = next_sig
+		slot.my_country_id = _my_country_id
+		slot.locked = next_locked
+		slot.tokens = typed
+		slot.repair_target_valid = next_repair_valid
 		slot.hit_target_valid = slot_can_hit
-		slot.queue_redraw()
+		if changed:
+			slot.queue_redraw()
 
 	var should_highlight := false
 	if stage == "setup":
@@ -1436,7 +1481,10 @@ func _refresh_all() -> void:
 	elif stage in ["air", "bombing", "surface"]:
 		should_highlight = not hit_target_side.is_empty() or not pending_bomb.is_empty()
 	if not _current_tile_id.is_empty():
-		conflict_confirmation_changed.emit(_current_tile_id, not should_highlight)
+		var next_confirmed_flag := not should_highlight
+		if not _last_emitted_confirmation.has(_current_tile_id) or bool(_last_emitted_confirmation[_current_tile_id]) != next_confirmed_flag:
+			_last_emitted_confirmation[_current_tile_id] = next_confirmed_flag
+			conflict_confirmation_changed.emit(_current_tile_id, next_confirmed_flag)
 
 
 func _total_hits(d: Dictionary) -> int:
@@ -1464,6 +1512,7 @@ func _update_owner_hint() -> void:
 func _toggle_confirm() -> void:
 	if _current_tile_id.is_empty() or _my_country_id.is_empty():
 		return
+	_pending_stance_acks = 0
 	if multiplayer_mode:
 		server_combat_action.emit("confirm", {
 			"tile_id": _current_tile_id,
@@ -1833,6 +1882,15 @@ func _reset_my_placements() -> void:
 		for v in by_tr.values():
 			updates.append(v)
 		if not updates.is_empty():
+			# Apply locally for instant feedback; reconcile when server replies.
+			for tok in _placements_by_tile.get(_current_tile_id, []):
+				if str(tok["country_id"]) == _my_country_id:
+					var sd_r: Dictionary = first_by_troop[str(tok["troop"])]
+					tok["stance"] = str(sd_r["stance"])
+					tok["max_hp"] = int(sd_r["hp"])
+					tok["hp"] = int(sd_r["hp"])
+			_pending_stance_acks += 1
+			_refresh_all()
 			server_combat_action.emit("set_stance", {
 				"tile_id": _current_tile_id,
 				"country_id": _my_country_id,
@@ -1851,10 +1909,26 @@ func _reset_my_placements() -> void:
 func _on_move_token(side: String, troop: String, from_stance: String, to_stance: String) -> void:
 	if _is_my_locked():
 		return
+	var my_side := "axis" if AXIS_COUNTRIES.has(_my_country_id) else "allies"
+	if side != my_side:
+		return
+	var move_all := Input.is_key_pressed(KEY_SHIFT)
+	var dest_sd: Dictionary = _slot_stats.get("%s:%s" % [troop, to_stance], {})
+	var new_hp := int(dest_sd.get("hp", 2))
+	var moved_count := 0
+	for tok in _placements_by_tile.get(_current_tile_id, []):
+		if str(tok["country_id"]) == _my_country_id and str(tok["troop"]) == troop and str(tok["stance"]) == from_stance:
+			tok["stance"] = to_stance
+			tok["max_hp"] = new_hp
+			tok["hp"] = new_hp
+			moved_count += 1
+			if not move_all:
+				break
+	if moved_count <= 0:
+		return
+	_refresh_all()
 	if multiplayer_mode:
-		var my_side := "axis" if AXIS_COUNTRIES.has(_my_country_id) else "allies"
-		if side != my_side:
-			return
+		_pending_stance_acks += 1
 		server_combat_action.emit("set_stance", {
 			"tile_id": _current_tile_id,
 			"country_id": _my_country_id,
@@ -1862,26 +1936,9 @@ func _on_move_token(side: String, troop: String, from_stance: String, to_stance:
 				"troop": troop,
 				"from_stance": from_stance,
 				"to_stance": to_stance,
-				"count": 99 if Input.is_key_pressed(KEY_SHIFT) else 1,
+				"count": 99 if move_all else 1,
 			}],
 		})
-		return
-	var my_side := "axis" if AXIS_COUNTRIES.has(_my_country_id) else "allies"
-	if side != my_side:
-		return
-	var dest_sd: Dictionary = _slot_stats.get("%s:%s" % [troop, to_stance], {})
-	var new_hp := int(dest_sd.get("hp", 2))
-	var moved_one := false
-	for tok in _placements_by_tile.get(_current_tile_id, []):
-		if str(tok["country_id"]) == _my_country_id and str(tok["troop"]) == troop and str(tok["stance"]) == from_stance:
-			tok["stance"] = to_stance
-			tok["max_hp"] = new_hp
-			tok["hp"] = new_hp
-			moved_one = true
-			if not Input.is_key_pressed(KEY_SHIFT):
-				break
-	if moved_one:
-		_refresh_all()
 
 
 func _on_click_slot(side: String, troop: String, stance: String) -> void:
@@ -2250,15 +2307,25 @@ func _refresh_repair_bar(stage: String, _my_side: String) -> void:
 	_repair_box.add_child(mode_btn)
 
 
-func _apply_single_server_session(tid: String, s: Dictionary) -> void:
+func _apply_single_server_session(tid: String, s: Dictionary, is_incremental: bool = false) -> void:
 	var was_full := is_tile_fully_confirmed(tid) if _confirmed_by_tile.has(tid) else false
-	var toks_out: Array = []
-	for raw_t in s.get("tokens", []):
-		if raw_t is Dictionary:
-			var td := (raw_t as Dictionary).duplicate(true)
-			td["side"] = "axis" if AXIS_COUNTRIES.has(str(td.get("country_id", ""))) else "allies"
-			toks_out.append(td)
-	_placements_by_tile[tid] = toks_out
+	var next_stage := str(s.get("stage", "setup"))
+	var keep_optimistic_tokens := false
+	if tid == _current_tile_id and _pending_stance_acks > 0:
+		if next_stage == "setup" and not bool((s.get("confirmed_countries", []) as Array).has(_my_country_id)):
+			if is_incremental:
+				_pending_stance_acks -= 1
+			keep_optimistic_tokens = _pending_stance_acks > 0
+		else:
+			_pending_stance_acks = 0
+	if not keep_optimistic_tokens:
+		var toks_out: Array = []
+		for raw_t in s.get("tokens", []):
+			if raw_t is Dictionary:
+				var td := (raw_t as Dictionary).duplicate(true)
+				td["side"] = "axis" if AXIS_COUNTRIES.has(str(td.get("country_id", ""))) else "allies"
+				toks_out.append(td)
+		_placements_by_tile[tid] = toks_out
 	var parts: Array = []
 	for p in s.get("participants", []):
 		parts.append(str(p))
@@ -2297,13 +2364,13 @@ func _apply_single_server_session(tid: String, s: Dictionary) -> void:
 
 
 func sync_single_server_session(tid: String, s: Dictionary) -> void:
-	_apply_single_server_session(tid, s)
+	_apply_single_server_session(tid, s, true)
 	if visible and tid == _current_tile_id:
 		_refresh_all()
 
 
 func sync_server_sessions(sessions: Dictionary) -> void:
-	for stale_dict in [_placements_by_tile, _combat_by_tile, _confirmed_by_tile, _participants_by_tile]:
+	for stale_dict in [_placements_by_tile, _combat_by_tile, _confirmed_by_tile, _participants_by_tile, _last_emitted_confirmation]:
 		for old_k in stale_dict.keys():
 			if not sessions.has(old_k):
 				stale_dict.erase(old_k)
@@ -2313,7 +2380,6 @@ func sync_server_sessions(sessions: Dictionary) -> void:
 		if not (s is Dictionary):
 			continue
 		_apply_single_server_session(tid, s)
-		conflict_confirmation_changed.emit(tid, is_tile_fully_confirmed(tid))
 	if visible and not _current_tile_id.is_empty():
 		if not sessions.has(_current_tile_id):
 			close_board()
@@ -2427,11 +2493,16 @@ func _build_batch_done_row(st_dict: Dictionary) -> Control:
 func _refresh_dice_bar(st_dict: Dictionary) -> void:
 	if _dice_bar == null:
 		return
-	for ch in _dice_bar.get_children():
-		_dice_bar.remove_child(ch)
-		ch.queue_free()
 	if not bool(st_dict.get("rolled", false)):
-		_dice_bar.visible = false
+		if _dice_bar_sig == "hidden":
+			return
+		_dice_bar_sig = "hidden"
+		for ch in _dice_bar.get_children():
+			_dice_bar.remove_child(ch)
+			ch.queue_free()
+		if _dice_scroll != null:
+			_dice_scroll.visible = false
+			_dice_scroll.custom_minimum_size.y = 0.0
 		return
 	var raw_rolls: Variant = st_dict.get("raw_rolls", {})
 	var roll_batches: Variant = st_dict.get("roll_batches", [])
@@ -2441,21 +2512,44 @@ func _refresh_dice_bar(st_dict: Dictionary) -> void:
 	elif raw_rolls is Dictionary and not raw_rolls.is_empty():
 		batch_list = [{"batch": int(st_dict.get("batch_index", 1)), "axis": raw_rolls.get("axis", {}), "allies": raw_rolls.get("allies", {})}]
 	if batch_list.is_empty():
-		_dice_bar.visible = false
+		if _dice_bar_sig == "hidden":
+			return
+		_dice_bar_sig = "hidden"
+		for ch in _dice_bar.get_children():
+			_dice_bar.remove_child(ch)
+			ch.queue_free()
+		if _dice_scroll != null:
+			_dice_scroll.visible = false
+			_dice_scroll.custom_minimum_size.y = 0.0
 		return
-	_dice_bar.visible = true
 	var rem_dice: Dictionary = st_dict.get("remaining_dice", {"axis": 0, "allies": 0})
 	var rem_ax := int(rem_dice.get("axis", 0))
 	var rem_al := int(rem_dice.get("allies", 0))
+	var next_sig := JSON.stringify([batch_list, rem_ax, rem_al])
+	if next_sig == _dice_bar_sig:
+		if _dice_scroll != null:
+			_dice_scroll.visible = true
+		return
+	_dice_bar_sig = next_sig
+	for ch in _dice_bar.get_children():
+		_dice_bar.remove_child(ch)
+		ch.queue_free()
+	if _dice_scroll != null:
+		_dice_scroll.visible = true
+		_dice_scroll.custom_minimum_size.y = 48.0 if batch_list.size() == 1 else 84.0
+		_dice_scroll.scroll_vertical = 0
 	var show_batch_tag: bool = batch_list.size() > 1 or rem_ax > 0 or rem_al > 0
-	for b_idx_i in range(batch_list.size()):
+	# Render newest batch on top so current dice stay visible while older batches scroll neatly inside the capped box.
+	for b_idx_i in range(batch_list.size() - 1, -1, -1):
 		var b_entry: Dictionary = batch_list[b_idx_i] if batch_list[b_idx_i] is Dictionary else {}
-		var row := HBoxContainer.new()
-		row.add_theme_constant_override("separation", 6)
+		var row := HFlowContainer.new()
+		row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_theme_constant_override("h_separation", 5)
+		row.add_theme_constant_override("v_separation", 3)
 		var is_latest := b_idx_i == batch_list.size() - 1
 		if is_latest:
-			# Highlight the current round of dice
 			var hl := PanelContainer.new()
+			hl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			var hl_style := StyleBoxFlat.new()
 			hl_style.bg_color = Color(0.36, 0.26, 0.06, 0.55)
 			hl_style.border_color = Color("ffd166")
@@ -2463,18 +2557,18 @@ func _refresh_dice_bar(st_dict: Dictionary) -> void:
 			hl_style.set_corner_radius_all(6)
 			hl_style.content_margin_left = 8
 			hl_style.content_margin_right = 8
-			hl_style.content_margin_top = 4
-			hl_style.content_margin_bottom = 4
+			hl_style.content_margin_top = 3
+			hl_style.content_margin_bottom = 3
 			hl.add_theme_stylebox_override("panel", hl_style)
 			hl.add_child(row)
 			_dice_bar.add_child(hl)
 			var now_lbl := Label.new()
 			now_lbl.text = "▶ 本轮掷骰"
-			now_lbl.add_theme_font_size_override("font_size", 13)
+			now_lbl.add_theme_font_size_override("font_size", 12)
 			now_lbl.add_theme_color_override("font_color", Color("ffd166"))
 			row.add_child(now_lbl)
 		else:
-			row.modulate = Color(1.0, 1.0, 1.0, 0.5)
+			row.modulate = Color(1.0, 1.0, 1.0, 0.55)
 			_dice_bar.add_child(row)
 		if show_batch_tag:
 			var tag_panel := PanelContainer.new()
@@ -2483,8 +2577,8 @@ func _refresh_dice_bar(st_dict: Dictionary) -> void:
 			t_style.border_color = Color("4b6f86")
 			t_style.set_border_width_all(1)
 			t_style.set_corner_radius_all(4)
-			t_style.content_margin_left = 6
-			t_style.content_margin_right = 6
+			t_style.content_margin_left = 5
+			t_style.content_margin_right = 5
 			t_style.content_margin_top = 1
 			t_style.content_margin_bottom = 1
 			tag_panel.add_theme_stylebox_override("panel", t_style)
@@ -2494,7 +2588,9 @@ func _refresh_dice_bar(st_dict: Dictionary) -> void:
 			tlbl.add_theme_color_override("font_color", TITLE_COLOR)
 			tag_panel.add_child(tlbl)
 			row.add_child(tag_panel)
-		for side_pair in [["axis", "轴心掷骰:"], ["allies", "同盟掷骰:"]]:
+		var gem_diam: float = 34.0 if is_latest else 24.0
+		var gem_font: int = 16 if is_latest else 12
+		for side_pair in [["axis", "轴心:"], ["allies", "同盟:"]]:
 			var skey: String = str(side_pair[0])
 			var slbl := Label.new()
 			slbl.text = str(side_pair[1])
@@ -2510,7 +2606,7 @@ func _refresh_dice_bar(st_dict: Dictionary) -> void:
 				any_dice = true
 				var col: Color = COMBAT.COLOR_HEX[c]
 				var lum := 0.299 * col.r + 0.587 * col.g + 0.114 * col.b
-				var badge := _make_gem(str(cnt), col, Color("1b1e22") if lum > 0.55 else Color("ffffff"), 46.0, 22)
+				var badge := _make_gem(str(cnt), col, Color("1b1e22") if lum > 0.55 else Color("ffffff"), gem_diam, gem_font)
 				badge.tooltip_text = "%s骰 ×%d" % [str(COMBAT.COLOR_LABELS[c]), cnt]
 				row.add_child(badge)
 			if not any_dice:

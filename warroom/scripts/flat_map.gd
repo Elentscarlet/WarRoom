@@ -7,7 +7,8 @@ signal tile_hovered(info: Dictionary)
 signal country_selected(country_id: String)
 signal match_state_updated(state: Dictionary)
 signal combat_session_updated(tile_id: String, session: Dictionary)
-signal production_assignment_updated()
+signal production_assignment_updated
+signal units_updated()
 signal match_error(message: String)
 signal unit_selected(unit: Dictionary)
 signal planning_orders_changed(orders: Array)
@@ -432,6 +433,8 @@ func _ready() -> void:
 		_game_client.combat_session_updated.connect(_on_combat_session_updated)
 	if _game_client.has_signal("production_assignment_updated"):
 		_game_client.production_assignment_updated.connect(_on_production_assignment_updated)
+	if _game_client.has_signal("units_updated"):
+		_game_client.units_updated.connect(_on_units_updated)
 	_game_client.movement_pin_choice.connect(_on_movement_pin_choice)
 	_game_client.request_failed.connect(_on_match_request_failed)
 	if _game_client.has_signal("save_exported"):
@@ -484,16 +487,16 @@ func _ready() -> void:
 					if not entered.is_empty():
 						_session_ai_key = entered
 					USER_PREFS.set_ai_key(entered, remember_check.button_pressed)
-					_game_client.start_solo_from_save(save_payload, true, entered)
+					_game_client.start_solo_from_save(save_payload, true, entered, get_solo_player_name())
 				)
-				dialog.canceled.connect(func(): _game_client.start_solo_from_save(save_payload))
+				dialog.canceled.connect(func(): _game_client.start_solo_from_save(save_payload, false, "", get_solo_player_name()))
 				dialog.visibility_changed.connect(func():
 					if not dialog.visible:
 						dialog.queue_free()
 				)
 				dialog.popup_centered()
 			else:
-				_game_client.start_solo_from_save(save_payload)
+				_game_client.start_solo_from_save(save_payload, false, "", get_solo_player_name())
 	if tree != null and tree.has_meta("multiplayer_initial_state"):
 		var init_st: Variant = tree.get_meta("multiplayer_initial_state")
 		tree.remove_meta("multiplayer_initial_state")
@@ -548,7 +551,20 @@ func get_basemap_name() -> String:
 	return str(BASEMAP_VARIANTS[_basemap_index]["name"])
 
 
+var _battle_overlay_active: bool = false
+
+
+func set_battle_overlay_active(active: bool) -> void:
+	if _battle_overlay_active == active:
+		return
+	_battle_overlay_active = active
+	if not active and _screen_labels != null:
+		_screen_labels.queue_redraw()
+
+
 func _process(delta: float) -> void:
+	if _battle_overlay_active:
+		return
 	if not _flash_times.is_empty():
 		for id in _flash_times.keys():
 			var elapsed: float = float(_flash_times[id]) + delta
@@ -747,6 +763,15 @@ func _on_save_exported(save_data: Dictionary) -> void:
 	save_exported.emit(save_data)
 
 
+func get_solo_player_name() -> String:
+	var tree := get_tree()
+	if tree != null and tree.has_meta("solo_player_name"):
+		var s := str(tree.get_meta("solo_player_name", "")).strip_edges()
+		if not s.is_empty():
+			return s
+	return USER_PREFS.get_player_name()
+
+
 func select_country(country_id: String, focus_tile_id: String, use_ai: bool = false, deepseek: bool = false, ai_key: String = "") -> bool:
 	if not _focus_camera_on_tile(focus_tile_id):
 		return false
@@ -755,7 +780,7 @@ func select_country(country_id: String, focus_tile_id: String, use_ai: bool = fa
 	solo_ai = use_ai
 	selected_country_id = country_id
 	country_selected.emit(country_id)
-	_game_client.start_solo_match(country_id, get_selected_scenario_id(), solo_ai, deepseek, ai_key)
+	_game_client.start_solo_match(country_id, get_selected_scenario_id(), solo_ai, deepseek, ai_key, get_solo_player_name())
 	return true
 
 
@@ -854,6 +879,25 @@ func _on_production_assignment_updated(payload: Dictionary) -> void:
 	phase_confirmations = raw_conf if raw_conf is Array else []
 	_refresh_pending_production_markers()
 	production_assignment_updated.emit()
+
+
+func _on_units_updated(payload: Dictionary) -> void:
+	var ver := int(payload.get("version", 0))
+	if ver > match_version:
+		match_version = ver
+	var raw_deps: Variant = payload.get("pending_deployments", {})
+	if raw_deps is Dictionary:
+		pending_deployments = raw_deps
+	var raw_excess: Variant = payload.get("deployment_excess", {})
+	if raw_excess is Dictionary:
+		deployment_excess = raw_excess
+	if payload.has("refit_pending_air"):
+		var raw_refit: Variant = payload.get("refit_pending_air", [])
+		refit_pending_air = raw_refit if raw_refit is Array else []
+	var raw_units: Variant = payload.get("units")
+	if raw_units is Dictionary:
+		_sync_units_from_server(raw_units)
+	units_updated.emit()
 
 
 func _refresh_pending_production_markers() -> void:

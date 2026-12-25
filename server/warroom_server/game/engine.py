@@ -137,13 +137,16 @@ class GameEngine:
     def state(self) -> MatchState:
         return self._state
 
-    def surrender(self, side: str) -> MatchState:
+    def surrender(self, side: str, *, reason: str | None = None) -> MatchState:
         if self._state.game_winner or side not in ("axis", "allies"):
             raise ValueError("当前无法投降。")
+        text = reason.strip() if isinstance(reason, str) and reason.strip() else (
+            ("轴心国" if side == "axis" else "同盟国") + "全体玩家同意投降。"
+        )
         self._state = replace(
             self._state, version=self._state.version + 1,
             game_winner="allies" if side == "axis" else "axis",
-            game_over_reason=("轴心国" if side == "axis" else "同盟国") + "全体玩家同意投降。",
+            game_over_reason=text,
         )
         return self._state
 
