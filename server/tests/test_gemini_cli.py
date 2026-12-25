@@ -102,12 +102,17 @@ auto_experience_summary = false
         self.assertEqual(plan_cfg.model, "gemini-4-neon")
         self.assertEqual(plan_cfg.reasoning_effort, "high")
 
-        big_battle_cfg = cfg.for_phase("COMBAT", battle_units=10)
+        big_battle_cfg = cfg.for_phase("COMBAT", battle_units=10, my_units=5)
         self.assertEqual(big_battle_cfg.model, "gemini-4-neon")
         self.assertEqual(big_battle_cfg.reasoning_effort, "high")
 
+        # Small own force (< 4 units) even against huge enemy stack routes to fast Helium.
+        token_force_cfg = cfg.for_phase("COMBAT", battle_units=15, my_units=1)
+        self.assertEqual(token_force_cfg.model, "gemini-helium")
+        self.assertEqual(token_force_cfg.reasoning_effort, "low")
+
         # Fast Helium for small skirmishes (< 8 units), production, and post-match review
-        small_battle_cfg = cfg.for_phase("COMBAT", battle_units=4)
+        small_battle_cfg = cfg.for_phase("COMBAT", battle_units=4, my_units=2)
         self.assertEqual(small_battle_cfg.model, "gemini-helium")
         self.assertEqual(small_battle_cfg.reasoning_effort, "low")
 

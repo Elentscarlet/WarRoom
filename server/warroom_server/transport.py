@@ -738,11 +738,13 @@ class ClientSession:
                 opponent_tendencies=tendencies or None,
             )
             battle_units = 0
+            my_battle_units = None
             if tid is not None:
                 summary = decision.payload().get("battle", {}).get("summary", {})
-                battle_units = int(summary.get("my_units", 0)) + int(summary.get("enemy_units", 0))
+                my_battle_units = int(summary.get("my_units", 0))
+                battle_units = my_battle_units + int(summary.get("enemy_units", 0))
             cfg = llm_client.load_settings(self._ai_provider or "deepseek").for_phase(
-                state.round_state.phase.name, battle_units=battle_units
+                state.round_state.phase.name, battle_units=battle_units, my_units=my_battle_units
             )
             messages = decision.messages()
         except llm_client.ModelError as exc:

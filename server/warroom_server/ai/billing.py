@@ -213,14 +213,14 @@ class Settings:
             self._phase_thinking[phase] = t_val
             self._phase_effort[phase] = None if t_val == "disabled" else e_val
 
-    def for_phase(self, phase_name: str, *, battle_units: int = 0):
+    def for_phase(self, phase_name: str, *, battle_units: int = 0, my_units: int | None = None):
         key = phase_name.lower()
         if key not in self._phase_thinking:
             return self
         cloned = copy(self)
         mode = self._phase_thinking[key]
         if mode == "auto":
-            if self.thinking == "enabled" and battle_units >= 8:
+            if self.thinking == "enabled" and battle_units >= 8 and (my_units is None or my_units >= 4):
                 cloned.thinking = "enabled"
                 cloned.reasoning_effort = self._phase_effort[key] or "low"
             else:
@@ -292,14 +292,14 @@ class GeminiCliSettings:
                     raise ValueError(f"Invalid {phase}_reasoning_effort")
                 self._phase_efforts[phase] = pe
 
-    def for_phase(self, phase_name: str, *, battle_units: int = 0):
+    def for_phase(self, phase_name: str, *, battle_units: int = 0, my_units: int | None = None):
         key = phase_name.lower()
         cloned = copy(self)
         if key == "planning":
             cloned.model = self._phase_models.get("planning", self.model)
             cloned.reasoning_effort = self._phase_efforts.get("planning", self.reasoning_effort)
         elif key == "combat":
-            if battle_units >= self.combat_large_units:
+            if battle_units >= self.combat_large_units and (my_units is None or my_units >= 4):
                 cloned.model = self._phase_models.get("combat_large", self.model)
                 cloned.reasoning_effort = self._phase_efforts.get("combat_large", self.reasoning_effort or "medium")
             else:

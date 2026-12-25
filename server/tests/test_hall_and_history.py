@@ -180,6 +180,44 @@ class HallAndHistoryTests(unittest.TestCase):
         self.assertEqual(len(summaries), 1)
         self.assertEqual(summaries[0]["mode"], "multiplayer")
 
+    def test_battle_highlights_preserve_structured_icon_fields(self) -> None:
+        solo = self._make_session("p_hl")
+        solo.handle_message({
+            "type": "start_solo",
+            "scenario_id": "eastern_front",
+            "country_id": "GER",
+            "solo_ai": True,
+            "deepseek": False,
+            "player_name": "测试员",
+        })
+        solo.engine.append_battle_report({
+            "round": 2,
+            "tile_id": "R4",
+            "stage": "结算",
+            "participants": ["GER", "SOV"],
+            "participating_units": {"GER": {"arm": 3, "inf": 2}, "SOV": {"inf": 4, "art": 1}},
+            "combat_casualties": {"GER": {"inf": 1}, "SOV": {"inf": 3, "art": 1}},
+            "remaining_units": {"GER": {"arm": 3, "inf": 1}, "SOV": {"inf": 1}},
+            "bomb_resource_losses": {"SOV": {"iron": 1}},
+            "captured_by": "GER",
+            "medals_awarded": {"GER": 1},
+        })
+        end_snap = solo.handle_message({
+            "type": "vote_surrender",
+            "country_id": "GER",
+            "vote_id": "",
+            "approve": True,
+        })
+        highlights = end_snap["state"]["final_report"]["battle_highlights"]
+        self.assertEqual(len(highlights), 1)
+        hl = highlights[0]
+        self.assertEqual(hl["participating_units"], {"GER": {"arm": 3, "inf": 2}, "SOV": {"inf": 4, "art": 1}})
+        self.assertEqual(hl["combat_casualties"], {"GER": {"inf": 1}, "SOV": {"inf": 3, "art": 1}})
+        self.assertEqual(hl["remaining_units"], {"GER": {"arm": 3, "inf": 1}, "SOV": {"inf": 1}})
+        self.assertEqual(hl["bomb_resource_losses"], {"SOV": {"iron": 1}})
+        self.assertEqual(hl["captured_by"], "GER")
+        self.assertEqual(hl["medals_awarded"], {"GER": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

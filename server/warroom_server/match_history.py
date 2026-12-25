@@ -162,17 +162,55 @@ def build_match_report(
         "allies": sum(v["allies"] for v in casualty_by_round.values()),
     }
 
+    def _copy_nested_counts(raw_map) -> dict[str, dict[str, int]]:
+        if not isinstance(raw_map, dict):
+            return {}
+        out: dict[str, dict[str, int]] = {}
+        for c_k, t_map in raw_map.items():
+            if not isinstance(t_map, dict):
+                continue
+            cleaned = {str(tk): int(tv) for tk, tv in t_map.items() if int(tv) > 0}
+            if cleaned:
+                out[str(c_k)] = cleaned
+        return out
+
     highlights: list[dict] = []
     for entry in state.battle_reports[-MAX_BATTLE_HIGHLIGHTS:]:
         if not isinstance(entry, dict):
             continue
-        highlights.append({
+        hl: dict = {
             "round": int(entry.get("round", 0)),
             "tile_id": str(entry.get("tile_id", "")),
             "stage": str(entry.get("stage", "")),
             "participants": [str(c) for c in (entry.get("participants") or [])],
             "summary": str(entry.get("summary", ""))[:240],
-        })
+        }
+        part_u = _copy_nested_counts(entry.get("participating_units"))
+        if part_u:
+            hl["participating_units"] = part_u
+        if isinstance(entry.get("combat_casualties"), dict):
+            hl["combat_casualties"] = _copy_nested_counts(entry.get("combat_casualties"))
+        elif isinstance(entry.get("casualties"), dict):
+            hl["casualties"] = _copy_nested_counts(entry.get("casualties"))
+        if isinstance(entry.get("remaining_units"), dict):
+            hl["remaining_units"] = _copy_nested_counts(entry.get("remaining_units"))
+        bomb_cas = _copy_nested_counts(entry.get("bomb_casualties"))
+        if bomb_cas:
+            hl["bomb_casualties"] = bomb_cas
+        bomb_res = _copy_nested_counts(entry.get("bomb_resource_losses"))
+        if bomb_res:
+            hl["bomb_resource_losses"] = bomb_res
+        bomb_exc = _copy_nested_counts(entry.get("bomb_excess_casualties"))
+        if bomb_exc:
+            hl["bomb_excess_casualties"] = bomb_exc
+        if entry.get("captured_by"):
+            hl["captured_by"] = str(entry["captured_by"])
+        raw_medals = entry.get("medals_awarded")
+        if isinstance(raw_medals, dict):
+            medals = {str(mk): int(mv) for mk, mv in raw_medals.items() if int(mv) > 0}
+            if medals:
+                hl["medals_awarded"] = medals
+        highlights.append(hl)
 
     safe_usage = None
     if isinstance(usage, dict):
