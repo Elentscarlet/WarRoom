@@ -554,8 +554,14 @@ class Decision:
         applied_reorg: list[dict] = []
         replay_ops: list[tuple] = []
 
+        prefix = f"{self._cid}:"
+
         def resolve(uid):
-            return aliases.get(uid, uid)
+            if uid in aliases:
+                return aliases[uid]
+            if uid.startswith(prefix):
+                return uid[len(prefix):]
+            return uid
 
         for step in reorg:
             if not isinstance(step, dict):

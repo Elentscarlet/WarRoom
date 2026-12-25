@@ -489,3 +489,15 @@ class DecisionTests(unittest.TestCase):
         }})["stances"]
         self.assertEqual(validated_air["ftr"], {"制空": 2})
         self.assertEqual(validated_air["art"], {"防空": 1})
+
+    def test_planning_accepts_country_prefixed_unit_ids(self):
+        state = self.states["planning"]
+        eng = GameEngine(state)
+        decision = Decision(state, "SOV")
+        res = decision.submit(eng, {
+            "oil_bid": 0,
+            "reorg": [{"op": "split", "unit_id": "SOV:26", "strength": {"inf": 1}, "as": "s1"}],
+            "orders": [{"unit_id": "SOV:26", "to_tile_id": "R4"}, {"unit_id": "s1", "to_tile_id": "R5"}],
+        })
+        self.assertEqual(res["orders"][0]["unit_id"], "26")
+        self.assertEqual(len(res["reorg"]), 1)
