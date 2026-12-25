@@ -1964,14 +1964,14 @@ func _unhandled_input(event: InputEvent) -> void:
 						and button.position.distance_to(_press_position) < DRAG_THRESHOLD
 					):
 						if button.button_index == MOUSE_BUTTON_LEFT:
-							_select_at(button.position)
+							_select_at(button.position, button.ctrl_pressed or Input.is_key_pressed(KEY_CTRL))
 						elif _edit_mode:
 							_try_delete_edit_vertex(button.position)
 						elif _can_reorganize_units():
 							if not _try_right_click_split_unit(button.position) and current_phase == "PLANNING":
-								_select_at(button.position)
+								_select_at(button.position, false)
 						elif current_phase == "PLANNING":
-							_select_at(button.position)
+							_select_at(button.position, false)
 					_pressing = false
 					_dragging = false
 					_press_button = MOUSE_BUTTON_NONE
@@ -2111,6 +2111,9 @@ func is_country_planning_confirmed(country_id: String) -> bool:
 func confirm_planning(oil_bid: int) -> void:
 	_planning_confirmed_by_country[selected_country_id] = true
 	_selected_unit = {}
+	if not _refit_selected_units.is_empty():
+		_refit_selected_units.clear()
+		refit_selection_changed.emit(_refit_selected_units)
 	_screen_labels.queue_redraw()
 	unit_selected.emit(_selected_unit)
 	var orders := get_planning_orders().duplicate(true)
@@ -2510,7 +2513,8 @@ func get_producible_tiles_for(country_id: String) -> Array[Dictionary]:
 	return out
 
 
-func _select_at(screen_position: Vector2) -> void:
+func _select_at(screen_position: Vector2, ctrl_pressed: bool = false) -> void:
+	var is_ctrl := ctrl_pressed
 	if not _edit_mode:
 		var conflict_tid := _get_conflict_token_at_screen(screen_position)
 		if not conflict_tid.is_empty():
@@ -2521,7 +2525,9 @@ func _select_at(screen_position: Vector2) -> void:
 		var clicked_air := _get_friendly_unit_at_screen(screen_position)
 		if not clicked_air.is_empty():
 			var pending_entry := get_refit_pending_air_entry(selected_country_id, str(clicked_air.get("id", "")))
-			if not pending_entry.is_empty() and not Input.is_key_pressed(KEY_CTRL):
+			if not pending_entry.is_empty() and not is_ctrl:
+				if not _refit_selected_units.is_empty():
+					clear_refit_selection()
 				if _is_same_unit(clicked_air, _selected_unit):
 					_selected_unit = {}
 				else:
@@ -2529,7 +2535,10 @@ func _select_at(screen_position: Vector2) -> void:
 				_screen_labels.queue_redraw()
 				unit_selected.emit(_selected_unit)
 				return
-			if Input.is_key_pressed(KEY_CTRL):
+			if not _selected_unit.is_empty():
+				_selected_unit = {}
+				unit_selected.emit(_selected_unit)
+			if is_ctrl:
 				_toggle_refit_selected_unit(clicked_air)
 			else:
 				_select_single_refit_unit(clicked_air)
@@ -2546,6 +2555,8 @@ func _select_at(screen_position: Vector2) -> void:
 					_screen_labels.queue_redraw()
 					unit_selected.emit(_selected_unit)
 					return
+		if not is_ctrl and not _refit_selected_units.is_empty():
+			clear_refit_selection()
 
 	if not _edit_mode and current_phase == "CARRIER_AIRCRAFT" and not selected_country_id.is_empty():
 		var clicked_unit := _get_friendly_unit_at_screen(screen_position)
@@ -2573,9 +2584,21 @@ func _select_at(screen_position: Vector2) -> void:
 	if not _edit_mode and current_phase == "PLANNING" and not selected_country_id.is_empty() and not is_planning_confirmed():
 		var clicked_unit := _get_friendly_unit_at_screen(screen_position)
 		if not clicked_unit.is_empty():
-			if Input.is_key_pressed(KEY_CTRL) and pending_turn_order_country.is_empty():
+			if is_ctrl and pending_turn_order_country.is_empty():
+				if not _selected_unit.is_empty():
+					var already_in_multi := false
+					for sel in _refit_selected_units:
+						if _is_same_unit(sel, _selected_unit):
+							already_in_multi = true
+							break
+					if not already_in_multi:
+						_refit_selected_units.append(_selected_unit.duplicate(true))
+					_selected_unit = {}
+					unit_selected.emit(_selected_unit)
 				_toggle_refit_selected_unit(clicked_unit)
 				return
+			if not _refit_selected_units.is_empty():
+				clear_refit_selection()
 			if _is_same_unit(clicked_unit, _selected_unit):
 				_selected_unit = {}
 			else:
@@ -2583,6 +2606,8 @@ func _select_at(screen_position: Vector2) -> void:
 			_screen_labels.queue_redraw()
 			unit_selected.emit(_selected_unit)
 			return
+		if not is_ctrl and not _refit_selected_units.is_empty():
+			clear_refit_selection()
 
 	var point := to_local(_screen_to_world(screen_position))
 	var tile := get_tile_at_map_point(point)
@@ -3324,6 +3349,9 @@ func _finish_refit_box_select() -> void:
 					break
 			if not already:
 				picked.append(unit.duplicate(true))
+	if not _selected_unit.is_empty():
+		_selected_unit = {}
+		unit_selected.emit(_selected_unit)
 	_refit_selected_units = picked
 	_screen_labels.queue_redraw()
 	refit_selection_changed.emit(_refit_selected_units)
