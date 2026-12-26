@@ -316,6 +316,84 @@ auto_experience_summary = false
             self.assertEqual(end_snap["final_report"]["mode"], "solo_gemini")
             self.assertEqual(end_snap["final_report"]["nations"]["SOV"]["player_name"], "Gemini AI")
 
+    async def test_effort_optional_retry_usage_and_runtime_bin_fallback(self) -> None:
+        # 1. Blank/none reasoning_effort must omit --effort for all phases (including combat_large).
+        llm_client.CONFIG_PATH.write_text(
+            """[gemini_cli]
+enabled = true
+command = agy
+model = gemini-4-neon
+light_model = gemini-helium
+reasoning_effort =
+light_reasoning_effort = none
+combat_large_units = 8
+timeout_seconds = 30
+max_requests_per_minute = 10
+daily_max_requests = 100
+min_interval_seconds = 0
+""",
+            encoding="utf-8",
+        )
+        cfg = llm_client.load_settings("gemini_cli")
+        for phase, units in (("PLANNING", 0), ("COMBAT", 12), ("COMBAT", 4), ("PRODUCTION", 0), ("REVIEW", 0)):
+            self.assertIsNone(cfg.for_phase(phase, battle_units=units).reasoning_effort)
+
+        # 2. runtime/bin/agy fallback when shutil.which returns None.
+        runtime_agy = llm_client.CONFIG_PATH.parent / "bin" / "agy"
+        runtime_agy.parent.mkdir(parents=True, exist_ok=True)
+        runtime_agy.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        # 3. When --effort is configured and agy rejects it, auto-retry once without --effort
+        #    and parse agy's real usage keys (input_tokens, output_tokens, thinking_tokens, cache_read_tokens).
+        self._write_ini(enabled=True, command="agy", rpm=10, daily=20, interval=0.0)
+        plan_cfg = llm_client.load_settings("gemini_cli").for_phase("PLANNING")
+        calls = []
+
+        err_json = {
+            "status": "ERROR",
+            "response": "",
+            "error": 'invalid model selection (--model "gemini-4-neon" --effort "high"): --effort is not supported for model "gemini-4-neon"',
+        }
+        ok_json = {
+            "status": "SUCCESS",
+            "response": '{"oil_bid": 2, "orders": [], "plan_note": "稳住防线"}',
+            "usage": {
+                "input_tokens": 1500,
+                "output_tokens": 300,
+                "thinking_tokens": 120,
+                "cache_read_tokens": 900,
+                "total_tokens": 1800,
+            },
+        }
+
+        async def fake_exec(*args, **kwargs):
+            calls.append(args)
+            if "--effort" in args:
+                return _FakeProcess(
+                    1,
+                    json.dumps(err_json).encode("utf-8"),
+                    b'error: invalid model selection (--model "gemini-4-neon" --effort "high"): --effort is not supported for model "gemini-4-neon"',
+                )
+            return _FakeProcess(0, json.dumps(ok_json).encode("utf-8"))
+
+        with patch("shutil.which", return_value=None), \
+             patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+            answer, usage = await llm_client.choose(
+                [{"role": "system", "content": "SYS"}, {"role": "user", "content": "{}"}],
+                plan_cfg,
+            )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], str(runtime_agy))
+        self.assertIn("--effort", calls[0])
+        self.assertNotIn("--effort", calls[1])
+        self.assertEqual(answer, {"oil_bid": 2, "orders": [], "plan_note": "稳住防线"})
+        self.assertEqual(usage["prompt_tokens"], 1500)
+        self.assertEqual(usage["prompt_cache_hit_tokens"], 900)
+        self.assertEqual(usage["prompt_cache_miss_tokens"], 600)
+        self.assertEqual(usage["completion_tokens"], 300)
+        self.assertEqual(usage["completion_tokens_details"]["reasoning_tokens"], 120)
+
 
 if __name__ == "__main__":
     unittest.main()

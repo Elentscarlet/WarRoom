@@ -5,6 +5,7 @@ import configparser
 import hashlib
 import http.client
 import json
+import logging
 import os
 import re
 import shutil
@@ -234,9 +235,20 @@ def _extract_gemini_usage(envelope: dict) -> dict | None:
     direct = envelope.get("usage") or envelope.get("usage_metadata")
     if isinstance(direct, dict):
         prompt_total = int(direct.get("prompt_token_count") or direct.get("prompt_tokens") or direct.get("input_tokens") or 0)
-        cached_total = int(direct.get("cached_content_token_count") or direct.get("prompt_cache_hit_tokens") or direct.get("cached_tokens") or 0)
+        cached_total = int(
+            direct.get("cached_content_token_count")
+            or direct.get("prompt_cache_hit_tokens")
+            or direct.get("cache_read_tokens")
+            or direct.get("cached_tokens")
+            or 0
+        )
         cand_total = int(direct.get("candidates_token_count") or direct.get("completion_tokens") or direct.get("output_tokens") or 0)
-        thought_total = int(direct.get("thoughts_token_count") or direct.get("reasoning_tokens") or 0)
+        thought_total = int(
+            direct.get("thoughts_token_count")
+            or direct.get("thinking_tokens")
+            or direct.get("reasoning_tokens")
+            or 0
+        )
         if prompt_total or cand_total or thought_total:
             cached_total = min(max(0, cached_total), max(0, prompt_total))
             prompt_total = max(0, prompt_total)
@@ -282,50 +294,32 @@ def _extract_gemini_usage(envelope: dict) -> dict | None:
     }
 
 
-async def _choose_gemini_cli(messages, cfg, *, details=None):
-    exe = shutil.which(cfg.command) or (cfg.command if Path(cfg.command).exists() else None)
-    if not exe:
-        raise ModelError("unavailable")
-    cli_type = getattr(cfg, "cli_type", "agy")
-    system_text, user_text = _split_messages_for_cli(messages)
-    sandbox_dir, system_file = await asyncio.to_thread(_ensure_cli_sandbox, system_text, cli_type)
+_LOG = logging.getLogger(__name__)
 
-    env = os.environ.copy()
-    if cfg.key:
-        env["GEMINI_API_KEY"] = cfg.key
-    if cfg.proxy:
-        env["HTTPS_PROXY"] = cfg.proxy
-        env["HTTP_PROXY"] = cfg.proxy
-        env["ALL_PROXY"] = cfg.proxy
-    env.setdefault("NO_COLOR", "1")
 
-    if cli_type == "agy":
-        # agy loads project GEMINI.md from sandbox_dir automatically; pass dynamic user payload via -p.
-        prompt_arg = (
-            "严格遵循当前目录 GEMINI.md 中的《War Room》系统规则，禁止调用任何工具，"
-            "仅返回一个合法 JSON 对象，不要附带说明或代码块。\n\n" + user_text
-        )
-        args = [exe, "--output-format", "json", "--print-timeout", f"{cfg.timeout}s"]
-        if cfg.model:
-            args.extend(["--model", cfg.model])
-        if getattr(cfg, "reasoning_effort", None):
-            args.extend(["--effort", cfg.reasoning_effort])
-        args.extend(["-p", prompt_arg])
-        stdin_bytes = b""
-    else:
-        # Open-source gemini CLI overrides default coding system prompt via GEMINI_SYSTEM_MD and reads stdin.
-        if system_file is not None:
-            env["GEMINI_SYSTEM_MD"] = str(system_file)
-        args = [
-            exe,
-            "--output-format",
-            "json",
-            "--prompt",
-            "严格遵循系统规则与标准输入中的战况数据，禁止调用任何工具，仅返回一个合法 JSON 对象，不要附带说明或代码块。",
-        ]
-        if cfg.model:
-            args.extend(["--model", cfg.model])
-        stdin_bytes = user_text.encode("utf-8")
+def _resolve_cli_executable(command: str) -> str | None:
+    found = shutil.which(command)
+    if found:
+        return found
+    direct = Path(command)
+    if direct.exists():
+        return str(direct)
+    runtime_bin = CONFIG_PATH.parent / "bin" / command
+    if runtime_bin.exists():
+        return str(runtime_bin)
+    return None
+
+
+def _sanitize_cli_log(text: str, secret: str = "") -> str:
+    snippet = " ".join(text.strip().split())
+    if secret:
+        snippet = snippet.replace(secret, "[REDACTED]")
+    if len(snippet) > 300:
+        snippet = snippet[:300] + "..."
+    return snippet
+
+
+async def _run_cli_subprocess(args: list[str], stdin_bytes: bytes, sandbox_dir: Path, env: dict, timeout: int):
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
@@ -335,13 +329,14 @@ async def _choose_gemini_cli(messages, cfg, *, details=None):
             cwd=str(sandbox_dir),
             env=env,
         )
-    except OSError:
+    except OSError as exc:
+        _LOG.warning("Failed to launch CLI %s: %s", args[0] if args else "?", type(exc).__name__)
         raise ModelError("unavailable") from None
 
     try:
         stdout_b, stderr_b = await asyncio.wait_for(
             proc.communicate(stdin_bytes),
-            timeout=cfg.timeout,
+            timeout=timeout,
         )
     except asyncio.TimeoutError:
         try:
@@ -357,18 +352,95 @@ async def _choose_gemini_cli(messages, cfg, *, details=None):
         except OSError:
             pass
         raise
+    return proc.returncode, stdout_b, stderr_b
+
+
+def _build_agy_args(exe: str, cfg, prompt_arg: str, *, include_effort: bool) -> list[str]:
+    args = [exe, "--output-format", "json", "--print-timeout", f"{cfg.timeout}s"]
+    if cfg.model:
+        args.extend(["--model", cfg.model])
+    if include_effort and getattr(cfg, "reasoning_effort", None):
+        args.extend(["--effort", cfg.reasoning_effort])
+    args.extend(["-p", prompt_arg])
+    return args
+
+
+async def _choose_gemini_cli(messages, cfg, *, details=None):
+    exe = _resolve_cli_executable(cfg.command)
+    if not exe:
+        _LOG.warning("CLI executable not found: %s (checked PATH and %s)", cfg.command, CONFIG_PATH.parent / "bin")
+        raise ModelError("unavailable")
+    cli_type = getattr(cfg, "cli_type", "agy")
+    system_text, user_text = _split_messages_for_cli(messages)
+    sandbox_dir, system_file = await asyncio.to_thread(_ensure_cli_sandbox, system_text, cli_type)
+
+    env = os.environ.copy()
+    if cfg.key:
+        env["GEMINI_API_KEY"] = cfg.key
+    if cfg.proxy:
+        env["HTTPS_PROXY"] = cfg.proxy
+        env["HTTP_PROXY"] = cfg.proxy
+        env["ALL_PROXY"] = cfg.proxy
+    env.setdefault("NO_COLOR", "1")
+
+    used_effort = bool(cli_type == "agy" and getattr(cfg, "reasoning_effort", None))
+    prompt_arg = ""
+    if cli_type == "agy":
+        # agy loads project GEMINI.md from sandbox_dir automatically; pass dynamic user payload via -p.
+        prompt_arg = (
+            "严格遵循当前目录 GEMINI.md 中的《War Room》系统规则，禁止调用任何工具，"
+            "仅返回一个合法 JSON 对象，不要附带说明或代码块。\n\n" + user_text
+        )
+        args = _build_agy_args(exe, cfg, prompt_arg, include_effort=used_effort)
+        stdin_bytes = b""
+    else:
+        # Open-source gemini CLI overrides default coding system prompt via GEMINI_SYSTEM_MD and reads stdin.
+        if system_file is not None:
+            env["GEMINI_SYSTEM_MD"] = str(system_file)
+        args = [
+            exe,
+            "--output-format",
+            "json",
+            "--prompt",
+            "严格遵循系统规则与标准输入中的战况数据，禁止调用任何工具，仅返回一个合法 JSON 对象，不要附带说明或代码块。",
+        ]
+        if cfg.model:
+            args.extend(["--model", cfg.model])
+        stdin_bytes = user_text.encode("utf-8")
+
+    returncode, stdout_b, stderr_b = await _run_cli_subprocess(args, stdin_bytes, sandbox_dir, env, cfg.timeout)
+
+    # Compatibility fallback: some agy models reject --effort; retry once without --effort.
+    if returncode != 0 and used_effort:
+        err_probe = (stderr_b + b"\n" + stdout_b).decode("utf-8", errors="replace").lower()
+        if "--effort" in err_probe and ("not supported" in err_probe or "unsupported" in err_probe or "invalid model selection" in err_probe):
+            _LOG.warning(
+                "CLI model %s rejected --effort %s; retrying once without --effort",
+                cfg.model,
+                cfg.reasoning_effort,
+            )
+            args = _build_agy_args(exe, cfg, prompt_arg, include_effort=False)
+            returncode, stdout_b, stderr_b = await _run_cli_subprocess(args, stdin_bytes, sandbox_dir, env, cfg.timeout)
 
     if len(stdout_b) > cfg.max_response_bytes:
         raise ModelError("invalid_reply")
 
     stdout_text = stdout_b.decode("utf-8", errors="replace")
-    stderr_text = stderr_b.decode("utf-8", errors="replace").lower()
-    if proc.returncode != 0:
-        if any(tok in stderr_text for tok in ("429", "resource_exhausted", "quota", "rate limit", "too many requests")):
+    stderr_text = stderr_b.decode("utf-8", errors="replace")
+    combined_err = (stderr_text + "\n" + stdout_text).lower()
+    if returncode != 0:
+        _LOG.warning(
+            "CLI %s failed (rc=%s, model=%s): %s",
+            cli_type,
+            returncode,
+            cfg.model,
+            _sanitize_cli_log(stderr_text or stdout_text, cfg.key),
+        )
+        if any(tok in combined_err for tok in ("429", "resource_exhausted", "quota", "rate limit", "too many requests")):
             raise ModelError("rate_limit")
-        if any(tok in stderr_text for tok in ("unauthenticated", "401", "login", "api key", "invalid_grant", "auth")):
+        if any(tok in combined_err for tok in ("unauthenticated", "401", "login", "api key", "invalid_grant", "auth")):
             raise ModelError("authentication")
-        if any(tok in stderr_text for tok in ("econnrefused", "etimedout", "enotfound", "network", "fetch failed")):
+        if any(tok in combined_err for tok in ("econnrefused", "etimedout", "enotfound", "network", "fetch failed")):
             raise ModelError("network")
         raise ModelError("provider")
 

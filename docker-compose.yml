@@ -18,7 +18,8 @@ services:
       WARROOM_AI_DIR: "/app/runtime"
       HTTP_PROXY: "${HTTP_PROXY:-}"
       HTTPS_PROXY: "${HTTPS_PROXY:-}"
-      NO_PROXY: "${NO_PROXY:-127.0.0.1,localhost}"
+      NO_PROXY: "${NO_PROXY:-127.0.0.1,localhost,api.deepseek.com}"
+      no_proxy: "${NO_PROXY:-127.0.0.1,localhost,api.deepseek.com}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
     volumes:
       # 宿主机持久化目录：存放 deepseek.ini、ai_keys.json、match_history.json 和 logs/ai/
