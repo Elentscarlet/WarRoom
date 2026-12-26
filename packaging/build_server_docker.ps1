@@ -58,6 +58,13 @@ try {
         Copy-Item -LiteralPath $_.FullName -Destination $target -Force
     }
 
+    # Ship only the offline model and inference code, without training dependencies.
+    $DstRL = Join-Path $BundleDir "rl/east_v3"
+    New-Item -ItemType Directory -Force -Path $DstRL | Out-Null
+    foreach ($name in @("__init__.py", "env.py", "inference.py", "v31_best.npz", "v32_pilot.npz")) {
+        Copy-Item -LiteralPath (Join-Path $Root "rl/east_v3/$name") -Destination $DstRL -Force
+    }
+
     # Copy warroom/data/*.json
     $SrcData = Join-Path $Root "warroom\data"
     $DstData = Join-Path $BundleDir "warroom\data"

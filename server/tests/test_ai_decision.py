@@ -181,13 +181,13 @@ class DecisionTests(unittest.TestCase):
         self.assertNotIn("candidates", data(d))
         self.assertEqual(data(d)["sites"]["R1"], 5)
         selection = d.submit(engine, d.offline())
-        self.assertEqual(selection["units"], {"art": 3, "inf": 4})
-        self.assertEqual(selection["remaining"], {"oil": 3, "iron": 0, "osr": 0})
+        self.assertEqual(selection["units"], {"arm": 3, "inf": 4})
+        self.assertEqual(selection["remaining"], {"oil": 0, "iron": 0, "osr": 0})
         engine.submit_production(actor, "GER", {"inf": 1})
         self.assertEqual(engine.state.pending_deployments["SOV"], selection["allocations"])
         self.assertEqual(engine.state.production_pool["GER"], {"inf": 1})
         self.assertFalse(engine.state.production_pool["SOV"])
-        self.assertEqual(engine.state.countries["SOV"].stockpile, Resources(3, 0, 0))
+        self.assertEqual(engine.state.countries["SOV"].stockpile, Resources(0, 0, 0))
 
     def test_mixed_branches_and_relief(self):
         s = self.states["production"]

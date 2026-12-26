@@ -1,5 +1,6 @@
 """Eastern Front offline player. Only the scheduler may see the full match."""
 
+from .resource_policy import flexible_payment
 from ..game import combat_session as combat
 from ..game.engine import GameEngine
 from ..game.models import available_command_tokens
@@ -63,7 +64,7 @@ def _move(engine, actor, cid, index):
     engine.skip_movement_order(actor, cid, index)
 
 
-def _pick_repair_action(session, state, cid):
+def _pick_repair_action(session, state, cid, *, adaptive=False):
     """Pick the highest-value worthwhile damaged unit (hp == 1 < max_hp) and cheapest resource."""
     country = state.countries.get(cid)
     if country is None:
@@ -89,6 +90,16 @@ def _pick_repair_action(session, state, cid):
         if has_port and troop in ("BB", "CV", "CR"):
             return troop, tok["stance"], "osr"
         val = _TROOP_VALUE.get(troop, 0)
+        if adaptive:
+            allowed = ["osr"]
+            if val >= 26 or sp.iron > 2 * sp.oil + 4:
+                allowed.append("iron")
+            if val >= 41:
+                allowed.append("oil")
+            payment = flexible_payment(state, cid, 1, allowed)
+            if payment:
+                return troop, tok["stance"], next(iter(payment))
+            continue
         if sp.osr > 0:
             return troop, tok["stance"], "osr"
         if val >= 26 and sp.iron > 0:
@@ -108,6 +119,14 @@ def _pick_hit_target(tokens, color, stage, hits):
     ]
     if not valid:
         return None
+    # Engine requires hitting a lowest-HP eligible token within each (troop, stance) slot.
+    slot_min_hp: dict[tuple[str, str], int] = {}
+    for tok in valid:
+        key = (tok["troop"], tok["stance"])
+        hp = int(tok["hp"])
+        if key not in slot_min_hp or hp < slot_min_hp[key]:
+            slot_min_hp[key] = hp
+    valid = [tok for tok in valid if int(tok["hp"]) == slot_min_hp[(tok["troop"], tok["stance"])]]
     if color == "white":
         # White only hits eligible hp==1 targets; kill the highest-value unit to deny repair.
         return max(
@@ -290,13 +309,13 @@ def _pick_sub_retreat_tile(session, state, cid):
     return max(valid, key=_score)
 
 
-def _fight(engine, cid, tid, session):
+def _fight(engine, cid, tid, session, *, adaptive=False):
     side = combat._side_of(cid)
     enemy = "axis" if side == "allies" else "allies"
     stage = session["stage"]
     if stage == "done":
         if not session.get("controller_candidates") and cid not in session.get("repair_confirmations", []):
-            repair = _pick_repair_action(session, engine.state, cid)
+            repair = _pick_repair_action(session, engine.state, cid, adaptive=adaptive)
             if repair is not None:
                 troop, stance, res = repair
                 engine.combat_repair_unit(cid, tid, troop, stance, res)
@@ -388,16 +407,24 @@ def _assign_production(engine, actor, cid):
     engine.finish_production_assignment(actor, cid)
 
 
-def _offline(engine, cid, on_offline, tid=None):
+def _offline(engine, cid, on_offline, tid=None, apply_policy=None):
     state = engine.state
     decision = Decision(state, cid, tid)
-    answer = decision.offline()
-    selected = decision.submit(engine, answer)
+    applied = apply_policy(engine, decision) if apply_policy else None
+    if applied is not None:
+        answer, selected = applied
+    else:
+        answer = decision.offline()
+        try:
+            selected = decision.submit(engine, answer)
+        except ValueError:
+            answer = decision._safe_fallback()
+            selected = decision.submit(engine, answer)
     if on_offline:
         on_offline(state, cid, decision, answer, selected)
 
 
-def _step(engine, cid, on_offline=None, defer=None):
+def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adaptive=False):
     state = engine.state
     actor = state.round_state.officers.scheduler
     phase = state.round_state.phase
@@ -407,7 +434,7 @@ def _step(engine, cid, on_offline=None, defer=None):
         if queue and queue[0] == cid:
             engine.pick_turn_order_slot(actor, cid, state.turn_order.index(None))
         elif cid not in state.planning_bids:
-            _offline(engine, cid, on_offline)
+            _offline(engine, cid, on_offline, apply_policy=apply_policy)
         return
     if phase == Phase.MOVEMENT:
         if (0 <= state.movement_turn_index < len(state.turn_order)
@@ -433,9 +460,9 @@ def _step(engine, cid, on_offline=None, defer=None):
                         if any(p != cid and p not in session["confirmed_countries"] for p in session["participants"]):
                             continue
                         return
-                    _offline(engine, cid, on_offline, tid)
+                    _offline(engine, cid, on_offline, tid, apply_policy)
                     return
-                _fight(engine, cid, tid, session)
+                _fight(engine, cid, tid, session, adaptive=adaptive)
                 if state is not engine.state:
                     return
         conflicts = [tid for tid, t in state.tiles.items() if t.in_conflict and not t.conflict_flipped]
@@ -528,7 +555,9 @@ def _step(engine, cid, on_offline=None, defer=None):
             engine.resolve_morale(actor, cid)
         elif state.pending_resource_discard.get(cid):
             stock = {k: getattr(country.stockpile, k) for k in ("osr", "iron", "oil")}
-            engine.discard_morale_resources(cid, _take(stock, state.pending_resource_discard[cid]))
+            count = state.pending_resource_discard[cid]
+            payment = flexible_payment(state, cid, count) if adaptive else _take(stock, count)
+            engine.discard_morale_resources(cid, payment)
         elif state.pending_desertions.get(cid):
             choices = [
                 (_TROOP_VALUE.get(troop, 0), uid, troop)
@@ -547,10 +576,10 @@ def _step(engine, cid, on_offline=None, defer=None):
         if state.production_assigning:
             _assign_production(engine, actor, cid)
         else:
-            _offline(engine, cid, on_offline)
+            _offline(engine, cid, on_offline, apply_policy=apply_policy)
 
 
-def advance(engine: GameEngine, cid: str, *, defer=None, on_offline=None) -> None:
+def advance(engine: GameEngine, cid: str, *, defer=None, on_offline=None, apply_policy=None, adaptive=False) -> None:
     """Process one decision at a time until the next human input."""
     for _ in range(512):
         before = engine.state
@@ -563,7 +592,7 @@ def advance(engine: GameEngine, cid: str, *, defer=None, on_offline=None) -> Non
         )
         if needs_choice and defer is not None and defer(engine, cid):
             return
-        _step(engine, cid, on_offline, defer)
+        _step(engine, cid, on_offline, defer, apply_policy, adaptive=adaptive)
         if engine.state is before:
             return
     raise RuntimeError("AI decision limit exceeded")

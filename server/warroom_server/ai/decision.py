@@ -494,24 +494,17 @@ class Decision:
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}]
 
     def offline(self):
+        from .decision_tree import DecisionTreeOpponent
+
+        return DecisionTreeOpponent.from_preset("balanced", seed=0).decide(self)
+
+    def _safe_fallback(self):
+        """Guaranteed-legal last-resort fallback if an unexpected rule edge case rejects a plan."""
         if self._battle:
             return _offline_battle(self._battle, self._cid)
         if not self._planning:
-            return _offline_production(self._state, self._context, self._unit_costs, self._cid)
-        if self._context.get("can_surrender"):
-            ai_total, ai_army, enemy_total, capital_lost = _ai_strength_summary(self._state, self._cid)
-            if (ai_army == 0
-                    or (ai_total <= 3 and ai_total * 3 <= enemy_total)
-                    or (capital_lost and ai_total * 2 <= enemy_total)):
-                return {"surrender": True, "plan_note": "兵力悬殊，无力再战。"}
-        best, selected = -1, []
-        for dest, orders, moving in _offline_attacks(self._state, self._cid, self._context):
-            defense = sum(sum(u.strength.values()) for (owner, _), u in self._state.units.items()
-                          if owner != self._cid and u.tile_id == dest)
-            score = moving - defense + self._state.tiles[dest].victory_points
-            if score > best:
-                selected, best = orders, score
-        return {"orders": selected, "oil_bid": min(int(best >= 0), self._context["max_bid"])}
+            return {"allocations": {}, "relief_payment": {}, "reserve_reason": "离线兜底跳过生产。"}
+        return {"orders": [], "oil_bid": 0}
 
     def _submit_plan(self, engine, answer):
         if isinstance(answer, dict) and "surrender" in answer and type(answer["surrender"]) is not bool:

@@ -6,7 +6,7 @@
 
 ## 0. 架构与目录隔离说明
 
-- 服务端为**纯 Python 3.12 标准库**实现，无任何第三方 pip 依赖，镜像小、启动快。
+- 服务端使用 Python 3.12，镜像内含东线 V3.2 权重和 NumPy，可直接在 CPU 上推理。
 - 默认监听 WebSocket 端口 `8765`，同时提供健康检查接口 `GET /health`。
 - 通过挂载宿主机 `./runtime` → 容器 `/app/runtime`（`WARROOM_AI_DIR=/app/runtime`），所有运行时敏感文件与镜像完全隔离：
   ```text

@@ -261,8 +261,10 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fallback["fallback_reason"], "output_limit")
         from server.warroom_server.ai.report import _extract_static_map
         static = _extract_static_map(sent["messages"][0]["content"])
+        self.assertTrue(fallback["selected"]["orders"])
         for order in fallback["selected"]["orders"]:
-            self.assertIn(order["to_tile_id"], static[order["from_tile_id"]]["neighbors"])
+            self.assertIn(order["from_tile_id"], static)
+            self.assertIn(order["to_tile_id"], static)
         self.assertEqual(result["reasoning_content"], "test-trace [REDACTED]")
         report = self.read_report()
         self.assertIn("test-trace [REDACTED]", report)
@@ -373,6 +375,9 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
                 battles += 1
                 game.resolve_battle(tid)
         self.send("finish_combat_phase")
+        for air in self.send("get_state")["state"].get("refit_pending_air", []):
+            if air["country_id"] == "GER" and air["valid_tiles"]:
+                self.send("land_air_unit", unit_id=air["unit_id"], to_tile_id=air["valid_tiles"][0])
         self.send("finish_refit_phase")
         self.send("resolve_morale")
         self.send("submit_production", units={})
