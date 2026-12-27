@@ -28,7 +28,7 @@ from .game.save_load import deserialize_match_state, remap_state_players, serial
 from .game.state import MatchState
 from .scenarios import DEFAULT_SCENARIO, _read_config, get_data_dir
 
-_RL_LABELS = {"rl_v31": "V3.1 AI", "rl_v32": "V3.2 AI"}
+_RL_LABELS = {"rl_v31": "V3.1 AI", "rl_v32": "强化学习 AI"}
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024
@@ -667,6 +667,8 @@ class ClientSession:
             norm = raw.strip().lower()
             if norm in ("gemini_cli", "gemini"):
                 return "gemini_cli"
+            if norm == "rl":
+                return "rl_v32"
             if norm == "deepseek" or norm in _RL_LABELS:
                 return norm
             if norm == "offline":

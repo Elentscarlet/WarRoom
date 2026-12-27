@@ -485,7 +485,7 @@ func _ready() -> void:
 				var dialog := ConfirmationDialog.new()
 				dialog.title = "恢复%s AI" % ai_name
 				dialog.ok_button_text = "继续使用 %s" % prov_label
-				dialog.cancel_button_text = "改用离线 AI"
+				dialog.cancel_button_text = "改用强化学习 AI"
 				var box := VBoxContainer.new()
 				box.add_theme_constant_override("separation", 8)
 				var info_lbl := Label.new()
@@ -510,7 +510,7 @@ func _ready() -> void:
 					USER_PREFS.set_ai_key(entered, remember_check.button_pressed)
 					_game_client.start_solo_from_save(save_payload, true, entered, get_solo_player_name(), saved_prov)
 				)
-				dialog.canceled.connect(func(): _game_client.start_solo_from_save(save_payload, false, "", get_solo_player_name(), "offline"))
+				dialog.canceled.connect(func(): _game_client.start_solo_from_save(save_payload, false, "", get_solo_player_name(), "rl_v32"))
 				dialog.visibility_changed.connect(func():
 					if not dialog.visible:
 						dialog.queue_free()

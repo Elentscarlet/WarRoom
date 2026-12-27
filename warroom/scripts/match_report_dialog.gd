@@ -81,7 +81,7 @@ const SCENARIO_LABELS := {
 const MODE_LABELS := {
 	"solo_deepseek": "单人 · DeepSeek AI",
 	"solo_gemini": "单人 · Gemini AI",
-	"solo_offline": "单人 · 离线 AI",
+	"solo_offline": "单人 · 强化学习 AI",
 	"solo_sandbox": "单人沙盒",
 	"multiplayer": "多人联机",
 }

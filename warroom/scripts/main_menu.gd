@@ -1186,7 +1186,7 @@ func _populate_hall_matches(matches: Array) -> void:
 		top.add_theme_constant_override("separation", 6)
 		info.add_child(top)
 
-		var badge_text: String = "联机 · 等待中" if status == "waiting" else ("联机 · 对局中" if mode == "multiplayer" else ("DeepSeek AI" if mode == "solo_deepseek" else ("Gemini AI" if mode == "solo_gemini" else ("离线 AI" if mode == "solo_offline" else "沙盒"))))
+		var badge_text: String = "联机 · 等待中" if status == "waiting" else ("联机 · 对局中" if mode == "multiplayer" else ("DeepSeek AI" if mode == "solo_deepseek" else ("Gemini AI" if mode == "solo_gemini" else ("强化学习 AI" if mode == "solo_offline" else "沙盒"))))
 		var badge_bg: Color = Color("1f472d") if status == "waiting" else (Color("3a2b52") if mode == "solo_deepseek" else (Color("183754") if mode == "solo_gemini" else Color("1c3448")))
 		var badge_bdr: Color = Color("69db7c") if status == "waiting" else (Color("b197fc") if mode == "solo_deepseek" else (Color("74c0fc") if mode == "solo_gemini" else Color("5aa0c8")))
 		top.add_child(_hall_chip(badge_text, badge_bg, badge_bdr))
@@ -1260,7 +1260,7 @@ func _populate_hall_players(players: Array) -> void:
 		"multiplayer": ["多人联机中", Color("1f3a52"), Color("74c0fc")],
 		"solo_deepseek": ["DeepSeek 对局", Color("3a2b52"), Color("b197fc")],
 		"solo_gemini": ["Gemini 对局", Color("183754"), Color("74c0fc")],
-		"solo_offline": ["离线 AI 对局", Color("1b3d38"), Color("63e6be")],
+		"solo_offline": ["强化学习 AI 对局", Color("1b3d38"), Color("63e6be")],
 		"solo_sandbox": ["单人沙盒中", Color("2c333a"), Color("868e96")],
 	}
 	for pv in players:
