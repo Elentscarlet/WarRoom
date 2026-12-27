@@ -13,6 +13,7 @@ from server.warroom_server.game.models import (
     available_command_tokens,
 )
 from server.warroom_server.game.phases import OfficerAssignments, Phase
+from server.warroom_server.transport import ClientSession
 
 
 GLOBAL_SCENARIO = Path(__file__).resolve().parents[2] / "warroom" / "data" / "global_war.json"
@@ -132,6 +133,47 @@ class CommandTokenLimitsTests(unittest.TestCase):
         eng.destroy_pending_deployment("ITA", "I1", "inf")
         self.assertEqual(eng.state.pending_deployments.get("ITA", {}), {})
         self.assertEqual(eng.state.round_casualties, {})
+
+    def test_refit_last_token_merge_reinforce_discard_and_confirm(self):
+        eng = self._new_engine()
+        session = ClientSession("p_GER")
+        session.engine = eng
+        units = {
+            ("ITA", f"{i:02d}"): Unit(f"{i:02d}", "I1", UnitType.ARMY, {"inf": 2 if i <= 2 else 8}, False)
+            for i in range(1, 8)
+        }
+        countries = {cid: replace(c, unit_ids=[]) for cid, c in eng.state.countries.items()}
+        countries["ITA"] = replace(countries["ITA"], unit_ids=[uid for _, uid in units])
+        eng._state = replace(
+            eng.state, countries=countries, units=units,
+            round_state=replace(eng.state.round_state, phase=Phase.REFIT_DEPLOY),
+            round_neutral_defense_units=(("ITA", "07"),),
+            phase_confirmations=tuple(cid for cid in countries if cid != "ITA"),
+            pending_deployments={"ITA": {"I2": {"inf": 1}, "I3": {"art": 1}, "I1": {"inf": 5}}},
+        )
+
+        def update(action, available, **fields):
+            reply = session.handle_message(dict(type=action, country_id="ITA", **fields))
+            self.assertEqual(reply["type"], "units_update")
+            tokens = reply["command_tokens"]["ITA"]
+            self.assertEqual(tokens, eng.state.to_snapshot()["countries"]["ITA"]["command_tokens"])
+            self.assertEqual(tokens["army"]["available"], available)
+            self.assertEqual(available_command_tokens("ITA", UnitType.ARMY, eng.state.units), available)
+
+        update("deploy_create_unit", 0, tile_id="I2", deploy_strength={"inf": 1})
+        update("merge_units", 1, source_unit_id="02", target_unit_id="01")
+        update("deploy_create_unit", 0, tile_id="I3", deploy_strength={"art": 1})
+        scrap = dict(type="destroy_pending_deployment", country_id="ITA", tile_id="I1", troop="inf")
+        with self.assertRaises(ValueError):
+            session.handle_message(scrap)
+        update("deploy_add_to_unit", 0, tile_id="I1", target_unit_id="01", deploy_strength={"inf": 4})
+        with self.assertRaises(ValueError):
+            eng.finish_refit_phase("p_GER", "ITA")
+        session.handle_message(scrap)
+        self.assertFalse(eng.state.pending_deployments.get("ITA"))
+        self.assertFalse(eng.state.round_casualties)
+        session.handle_message(dict(type="finish_refit_phase", country_id="ITA"))
+        self.assertEqual(eng.state.round_state.phase, Phase.MORALE)
 
     def test_ai_refit_merges_to_free_token_or_destroys_without_deadlock(self):
         eng = self._new_engine()

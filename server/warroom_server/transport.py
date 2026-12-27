@@ -431,6 +431,17 @@ class ClientSession:
     def solo_ai(self) -> bool:
         return self.room is None and self._solo_ai
 
+    def _rl_fallback(self) -> bool:
+        return self._ai_provider in _RL_LABELS and self._ai_status == "fallback"
+
+    def _effective_ai_mode(self) -> str:
+        return "offline" if self._rl_fallback() else (self._ai_provider or "offline")
+
+    def _offline_ai_label(self) -> str:
+        if self._rl_fallback():
+            return f"离线 AI（{_RL_LABELS[self._ai_provider]} 已降级）"
+        return _RL_LABELS.get(self._ai_provider, "离线 AI")
+
     def finalize_match(self, *, reason: str = "") -> bool:
         if not self.solo_ai or self.engine is None:
             return False
@@ -448,7 +459,7 @@ class ClientSession:
             state,
             human_country=self._human_cid,
             ai_country=self._ai_cid,
-            ai_mode=self._ai_provider or "offline",
+            ai_mode=self._effective_ai_mode(),
             end_reason=end_reason,
             ai_memory=self._ai_memory,
             usage=self.meter.summary() if (self._deepseek or self.meter.rows) else None,
@@ -1134,6 +1145,7 @@ class ClientSession:
         reply: dict = {
             "type": "units_update",
             "version": st.version,
+            "command_tokens": {cid: st.command_tokens_for(cid) for cid in st.countries},
             "units": {
                 f"{country_id}:{unit_id}": {
                     "country_id": country_id,
@@ -1218,9 +1230,9 @@ class ClientSession:
                 mode = "solo_deepseek"
                 ai_label = "DeepSeek AI"
             else:
-                ai_mode = self._ai_provider or "offline"
+                ai_mode = self._effective_ai_mode()
                 mode = "solo_offline"
-                ai_label = _RL_LABELS.get(ai_mode, "离线 AI")
+                ai_label = self._offline_ai_label()
             human_label = self._human_player_name or self.display_name or "玩家"
             players_by_country = {}
             for cid in state.countries:
@@ -1605,7 +1617,7 @@ class ClientSession:
                     ai_label = "DeepSeek AI"
                 else:
                     mode = "solo_offline"
-                    ai_label = _RL_LABELS.get(s._ai_provider, "离线 AI")
+                    ai_label = s._offline_ai_label()
                 players_info = [
                     {"player_name": pname, "countries": [s._human_cid], "is_host": True, "offline": False},
                     {"player_name": ai_label, "countries": [s._ai_cid], "is_host": False, "offline": False, "is_ai": True},
@@ -1961,6 +1973,9 @@ class ClientSession:
             meter, human_cid=primary_cid, ai_cid=ai_cid, memory=save_data.get("ai_memory"),
             provider=requested_provider,
         )
+        if (self._ai_provider in _RL_LABELS and self._ai_provider == saved_provider
+                and save_data.get("rl_status") == "fallback"):
+            self._ai_status = "fallback"
         attempted = save_data.get("deepseek_combat_attempted", [])
         if self._deepseek and isinstance(attempted, list):
             self._battle_attempts = {(remapped.round_state.round_number, t) for t in attempted
@@ -1989,6 +2004,8 @@ class ClientSession:
                 }
             if self._ai_provider in _RL_LABELS:
                 save_data["ai_provider"] = self._ai_provider
+                if self._rl_fallback():
+                    save_data["rl_status"] = "fallback"
             if self._deepseek:
                 save_data.update(
                     deepseek=True,

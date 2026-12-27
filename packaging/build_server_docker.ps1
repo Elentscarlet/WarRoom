@@ -61,7 +61,7 @@ try {
     # Ship only the offline model and inference code, without training dependencies.
     $DstRL = Join-Path $BundleDir "rl/east_v3"
     New-Item -ItemType Directory -Force -Path $DstRL | Out-Null
-    foreach ($name in @("__init__.py", "env.py", "inference.py", "v31_best.npz", "v32_pilot.npz")) {
+    foreach ($name in @("__init__.py", "env.py", "inference.py", "v31_best.npz", "v32_best.npz")) {
         Copy-Item -LiteralPath (Join-Path $Root "rl/east_v3/$name") -Destination $DstRL -Force
     }
 
@@ -77,7 +77,7 @@ try {
     $DeployDoc = @"
 # Warroom Server v$AppVersion Docker 部署说明
 
-纯 Python 标准库实现，无第三方 pip 依赖，默认监听 WebSocket 端口 ``8765``，提供 HTTP 健康检查 ``GET /health``。
+镜像构建时自动安装 NumPy，内置东线 V3.2 正式权重，CPU 即可运行。默认监听 WebSocket 端口 ``8765``，提供 HTTP 健康检查 ``GET /health``。
 
 ## 1. 上传并解压到云服务器
 
@@ -101,7 +101,7 @@ sudo chown -R 10001:10001 runtime
 ## 3. 一键启动（Docker Compose）
 
 ``````bash
-# 默认仅启用纯 Python + DeepSeek：
+# 默认包含离线 AI、强化学习模型和可选的 DeepSeek 接口：
 docker compose up -d --build
 
 # 如需同时内置 Antigravity CLI（agy，支持 Gemini 4 Neon + Gemini Helium）：
@@ -110,12 +110,12 @@ sudo chown -R 10001:10001 runtime
 INSTALL_GEMINI_CLI=true docker compose up -d --build
 ``````
 
-若启用了 Antigravity CLI (`agy`) / Gemini CLI：
-1. 在 `runtime/deepseek.ini` 的 `[gemini_cli]` 段取消注释并设 `enabled = true`（默认主力 `gemini-4-neon` 负责规划与大会战，轻量 `gemini-helium` 负责小遭遇战/生产/复盘），按需填写 `proxy`（国内服务器访问 Google 必填）与限流参数（`max_concurrent_ai` / `max_requests_per_minute` / `daily_max_requests` / `max_requests_per_match`）。
-2. 首次登录 Google 账号（凭据会自动持久化到 `runtime/gemini_home/antigravity-cli/`）：
+若启用了 Antigravity CLI (``agy``) / Gemini CLI：
+1. 在 ``runtime/deepseek.ini`` 的 ``[gemini_cli]`` 段取消注释并设 ``enabled = true``（默认主力 ``gemini-4-neon`` 负责规划与大会战，轻量 ``gemini-helium`` 负责小遭遇战/生产/复盘），按需填写 ``proxy``（国内服务器访问 Google 必填）与限流参数（``max_concurrent_ai`` / ``max_requests_per_minute`` / ``daily_max_requests`` / ``max_requests_per_match``）。
+2. 首次登录 Google 账号（凭据会自动持久化到 ``runtime/gemini_home/antigravity-cli/``）：
    ``````bash
    docker compose exec -it warroom-server agy
-   # 可执行 `docker compose exec warroom-server agy models` 核对当前账号可用模型 slug
+   # 可执行 ``docker compose exec warroom-server agy models`` 核对当前账号可用模型 slug
    # 或直接从本机复制已登录好的 ~/.gemini/* 到 runtime/gemini_home/ 并执行 chown -R 10001:10001 runtime/gemini_home
    ``````
 
@@ -152,7 +152,7 @@ curl http://127.0.0.1:8765/health
 ## 6. 防火墙与客户端连接
 
 - 在云服务器安全组 / 防火墙放行 TCP ``8765``（或 Nginx 443 端口）。
-- **单人 AI**：在客户端「单人模式」剧本页下方填写 VPS IP（或 `wss://你的域名`），点击 DeepSeek 模式并输入服务端生成的 `WR-XXXX-XXXX-XXXX` 密钥。
+- **单人 AI**：在客户端「单人模式」剧本页下方填写 VPS IP（或 ``wss://你的域名``），点击 DeepSeek 模式并输入服务端生成的 ``WR-XXXX-XXXX-XXXX`` 密钥。
 - **多人联机**：进入「多人模式」，服务器地址填 VPS IP/域名与端口即可。
 
 ## 7. 可选：Nginx 反向代理（WSS/HTTPS）

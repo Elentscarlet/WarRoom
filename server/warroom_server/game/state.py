@@ -109,6 +109,13 @@ class MatchState:
                 view["escaped_sub_options"] = sub_opts
         return view
 
+    def command_tokens_for(self, country_id: str) -> dict[str, dict[str, int]]:
+        # Refit creation, splitting and disposal all check the surviving stacks
+        # in self.units. Use the same count even when a neutral garrison survived.
+        if self.round_state.phase == Phase.REFIT_DEPLOY:
+            return command_token_status(country_id, self.units)
+        return command_token_status(country_id, self.units, exclude_keys=set(self.round_neutral_defense_units))
+
     def to_snapshot(self, viewer_player_id: str | None = None) -> dict:
         owned_cids = (
             {cid for cid, c in self.countries.items() if c.player_id == viewer_player_id}
@@ -287,11 +294,7 @@ class MatchState:
                     "max_planning_orders": country.max_planning_orders,
                     "can_gain_oil": country.can_gain_oil,
                     "is_collapsed": country.is_collapsed,
-                    "command_tokens": command_token_status(
-                        country_id,
-                        self.units,
-                        exclude_keys=set(self.round_neutral_defense_units),
-                    ),
+                    "command_tokens": self.command_tokens_for(country_id),
                 }
                 for country_id, country in self.countries.items()
             },

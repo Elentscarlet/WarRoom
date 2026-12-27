@@ -101,7 +101,7 @@
 
 单人东线战场选国时，选择「强化学习 V3.2」即可对战德国或苏联模型。模型在服务端离线运行，负责战略指令、石油竞价、战斗姿态与生产，无需 API 密钥。原「离线 AI」保留决策树。模型加载或推理失败时，本局会提示并切换到决策树。
 
-从源码运行 V3.2 或打包前，使用服务端的 Python 执行 `python -m pip install "numpy>=1.26,<3"`。V3.2 使用 `rl/east_v3/v32_pilot.npz`，旧版存档仍可加载 V3.1。游戏推理无需 PyTorch。
+从源码运行 V3.2 或打包前，使用服务端的 Python 执行 `python -m pip install "numpy>=1.26,<3"`。从 v1.0.7 起，V3.2 使用 `rl/east_v3/v32_best.npz`（德国第 20 步、苏联第 16 步），旧版存档仍可加载 V3.1。游戏推理无需 PyTorch。
 
 1. 将 Python 加入 `PATH`，确认终端可以执行 `python --version`。
 2. 在 Godot 中导入 [warroom/project.godot](warroom/project.godot)，等待资源导入完成后按 `F5` 运行项目。

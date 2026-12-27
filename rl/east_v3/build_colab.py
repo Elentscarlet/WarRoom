@@ -39,6 +39,7 @@ def build_colab_v3(starter_dir: Path | None = None) -> tuple[Path, Path, str]:
         _add_tree(z, REPO_ROOT / "rl" / "east_v3", "rl/east_v3", (".py",))
         z.write(REPO_ROOT / "rl/east_v3/v31_best.npz", "rl/east_v3/v31_best.npz")
         z.write(REPO_ROOT / "rl/east_v3/v32_pilot.npz", "rl/east_v3/v32_pilot.npz")
+        z.write(REPO_ROOT / "rl/east_v3/v32_best.npz", "rl/east_v3/v32_best.npz")
         if starter_dir and starter_dir.is_dir():
             for pt in sorted(starter_dir.glob("east_v32_*.pt")):
                 z.write(pt, f"rl/east_v3/starters/{pt.name}")

@@ -502,7 +502,7 @@ def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adapti
                         (sum(u.strength.values()), uid)
                         for (owner, uid), u in state.units.items()
                         if owner == cid and u.unit_type == branch and u.tile_id in valid_tiles
-                        and 0 < sum(u.strength.values()) < MAX_UNIT_SIZE
+                        and not u.is_carrier_air and 0 < sum(u.strength.values()) < MAX_UNIT_SIZE
                     ]
                     if candidates:
                         size, target_uid = max(candidates)

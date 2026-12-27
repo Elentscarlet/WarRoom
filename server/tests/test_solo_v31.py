@@ -52,6 +52,26 @@ class SoloV31Tests(unittest.TestCase):
             self.assertTrue(session.engine.state.planning_orders["SOV"])
             self.assertIsNone(session._ai_task)
 
+    @patch("server.warroom_server.match_history.record_finished_match")
+    def test_fallback_survives_reload_and_is_reported(self, history):
+        with patch.object(inference, "decide", side_effect=FileNotFoundError()), self.assertLogs(
+                "server.warroom_server.transport"):
+            session, _ = self.start()
+        orders = session.engine.state.planning_orders["SOV"]
+        saved = session.handle_message({"type": "export_save"})["save_data"]
+        restored = ClientSession("restored")
+        with patch.object(inference, "decide") as infer:
+            state = restored.handle_message(dict(type="start_solo_from_save", save_data=saved))["state"]
+            infer.assert_not_called()
+        self.assertEqual(state["rl_status"], "fallback")
+        self.assertEqual(state["ai_provider"], self.provider)
+        self.assertEqual(restored.engine.state.planning_orders["SOV"], orders)
+        result = restored.handle_message(dict(type="vote_surrender", country_id="GER", vote_id="", approve=True))
+        report = result["state"]["final_report"]
+        self.assertEqual(report["ai_mode"], "offline")
+        self.assertIn("降级", report["nations"]["SOV"]["player_name"])
+        history.assert_called_once()
+
     def test_only_previous_revealed_bid_is_used(self):
         session, _ = self.start()
         session._ai_memory["bids"] = [{"r": 1, "GER": 7}]

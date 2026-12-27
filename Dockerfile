@@ -37,7 +37,7 @@ RUN if [ "$INSTALL_NODE_GEMINI_CLI" = "true" ]; then \
 
 # V3.2 uses CPU inference only.
 RUN python -m pip install --no-cache-dir "numpy>=1.26,<3"
-COPY rl/east_v3/__init__.py rl/east_v3/env.py rl/east_v3/inference.py rl/east_v3/v31_best.npz rl/east_v3/v32_pilot.npz /app/rl/east_v3/
+COPY rl/east_v3/__init__.py rl/east_v3/env.py rl/east_v3/inference.py rl/east_v3/v31_best.npz rl/east_v3/v32_best.npz /app/rl/east_v3/
 COPY VERSION /app/VERSION
 COPY server/warroom_server /app/server/warroom_server
 COPY warroom/data /app/warroom/data

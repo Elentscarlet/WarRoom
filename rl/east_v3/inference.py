@@ -41,7 +41,7 @@ def numpy_predict(w: dict[str, np.ndarray], f) -> int:
 def _team(cid, v32=False):
     if cid not in ("GER", "SOV"):
         raise ValueError("Unsupported country")
-    filename = "v32_pilot.npz" if v32 else "v31_best.npz"
+    filename = "v32_best.npz" if v32 else "v31_best.npz"
     return load_team(Path(__file__).with_name(filename), cid)
 
 

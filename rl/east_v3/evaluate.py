@@ -14,7 +14,8 @@ def compare(weights, *, baseline="pilot", pairs=100, seed=97000000):
         raise ValueError("Expected baseline pilot or v31 and at least one seed")
     models = {
         "candidate": {c: load_team(Path(weights), c) for c in SIDE},
-        baseline: {c: _team(c, v32=baseline == "pilot") for c in SIDE},
+        baseline: {c: load_team(Path(__file__).with_name("v32_pilot.npz"), c)
+                   if baseline == "pilot" else _team(c) for c in SIDE},
     }
     totals = {name: {c: Counter() for c in SIDE} for name in models}
 

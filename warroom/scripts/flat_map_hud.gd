@@ -246,6 +246,7 @@ func _ready() -> void:
 			_map.production_assignment_updated.connect(_refresh_orders_list)
 		if _map.has_signal("units_updated"):
 			_map.units_updated.connect(func() -> void:
+				_refresh_stockpile(_map.selected_country_id)
 				_refresh_orders_list()
 				_refresh_tile_info()
 			)
@@ -5139,6 +5140,7 @@ func _render_refit_deployments(my_cid: String, deps_c: Dictionary) -> void:
 		return
 
 	_orders_list.add_child(_label("2. 部署单位（新建番号或加入已有部队，上限8）：", 11, Color("ffd43b")))
+	var show_token_hint := false
 	var cmd_tokens_map: Dictionary = _map.get_command_tokens(my_cid) if _map.has_method("get_command_tokens") else {}
 	var troop_names := {"inf": "步兵", "art": "炮兵", "arm": "坦克", "ftr": "战斗机", "bmr": "轰炸机", "SS": "潜艇", "CR": "巡洋", "CV": "航母", "BB": "战列"}
 	for tid_key in deps_c:
@@ -5155,7 +5157,9 @@ func _render_refit_deployments(my_cid: String, deps_c: Dictionary) -> void:
 			if u is Dictionary and str(u.get("country_id", "")) == my_cid:
 				existing_units.append(u)
 		var port_seas: Array[String] = []
-		if _map.has_method("get_port_sea_tiles"):
+		if tile.get("kind") == "sea":
+			port_seas.append(tid)
+		elif _map.has_method("get_port_sea_tiles"):
 			port_seas.assign(_map.get_port_sea_tiles(tid))
 		var existing_sea_units: Array[Dictionary] = []
 		for sid in port_seas:
@@ -5211,12 +5215,14 @@ func _render_refit_deployments(my_cid: String, deps_c: Dictionary) -> void:
 			for eu in candidate_units:
 				if str(eu.get("unit_type", "")) != req_utype:
 					continue
+				var euid := str(eu.get("id", ""))
+				if euid.is_empty() or eu.get("is_pending_production", false) or eu.get("is_carrier_air", false):
+					continue
 				var eu_total := 0
 				for v in eu.get("strength", {}).values():
 					eu_total += int(v)
-				if eu_total < 8:
+				if eu_total > 0 and eu_total < 8:
 					has_add_target = true
-					var euid := str(eu.get("id", ""))
 					var add_btn := Button.new()
 					add_btn.text = "入#%s" % euid
 					add_btn.custom_minimum_size = Vector2(48.0, 20.0)
@@ -5229,6 +5235,7 @@ func _render_refit_deployments(my_cid: String, deps_c: Dictionary) -> void:
 					row.add_child(add_btn)
 					break
 			if ct_avail <= 0 and not has_add_target:
+				show_token_hint = true
 				var scrap_ct := Button.new()
 				scrap_ct.text = "销毁1(无牌)"
 				scrap_ct.custom_minimum_size = Vector2(68.0, 20.0)
@@ -5239,6 +5246,10 @@ func _render_refit_deployments(my_cid: String, deps_c: Dictionary) -> void:
 					_map.destroy_pending_deployment(my_cid, tid, tk)
 				)
 				row.add_child(scrap_ct)
+	if show_token_hint:
+		var hint := _label("无兵牌且没有空位时，可先合并同一地块的同军种部队腾出兵牌。仍无法部署时，自选销毁多余单位，不计伤亡。", 11, Color("ffd43b"))
+		hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		_orders_list.add_child(hint)
 
 
 func _render_production_panel() -> void:

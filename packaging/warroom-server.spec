@@ -13,7 +13,7 @@ datas += [
     (str(p), "server/warroom_server/ai/rules")
     for p in sorted((ROOT / "server/warroom_server/ai/rules").glob("*.md"))
 ]
-for weights in ("v31_best.npz", "v32_pilot.npz"):
+for weights in ("v31_best.npz", "v32_best.npz"):
     datas.append((str(ROOT / "rl/east_v3" / weights), "rl/east_v3"))
 
 a = Analysis(

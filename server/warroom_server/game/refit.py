@@ -455,7 +455,7 @@ def deploy_add_to_unit(
     if round_state.phase != Phase.REFIT_DEPLOY:
         raise ValueError("Deployment is only allowed during REFIT_DEPLOY phase.")
     dst = units.get((country_id, target_unit_id))
-    if dst is None:
+    if dst is None or dst.is_carrier_air or _unit_total_strength(dst) <= 0:
         raise ValueError("Target unit not found on deployment tile.")
     if dst.unit_type == UnitType.NAVY and tiles is not None:
         allowed_tiles = set(naval_deploy_sea_tiles(tile_id, tiles))

@@ -912,6 +912,11 @@ func _on_units_updated(payload: Dictionary) -> void:
 	var ver := int(payload.get("version", 0))
 	if ver > match_version:
 		match_version = ver
+	if payload.get("command_tokens") is Dictionary:
+		_country_command_tokens = payload["command_tokens"]
+	elif current_phase == "REFIT_DEPLOY":
+		# Older servers include token counts only in full snapshots.
+		request_state_sync()
 	var raw_deps: Variant = payload.get("pending_deployments", {})
 	if raw_deps is Dictionary:
 		pending_deployments = raw_deps
@@ -1298,6 +1303,15 @@ func _sync_units_from_server(raw_units: Dictionary) -> void:
 				restored_sel = (candidate as Dictionary).duplicate(true)
 				break
 	_selected_unit = restored_sel
+	if not _refit_selected_units.is_empty():
+		var refreshed: Array[Dictionary] = []
+		for selected in _refit_selected_units:
+			var current := find_unit(str(selected["country_id"]), str(selected["id"]))
+			if not current.is_empty():
+				refreshed.append(current)
+		if refreshed != _refit_selected_units:
+			_refit_selected_units = refreshed
+			refit_selection_changed.emit(_refit_selected_units)
 	_hovered_stacked_unit = {}
 	_hovered_compact_key = ""
 	_screen_labels.queue_redraw()
