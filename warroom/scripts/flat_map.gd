@@ -24,7 +24,19 @@ signal route_choice_requested(order_index: int, route_info: Dictionary)
 const MAX_PLANNING_ORDERS := 9
 const USER_PREFS := preload("res://scripts/user_prefs.gd")
 
-var selected_country_id := ""
+var selected_country_id := "":
+	set(value):
+		if selected_country_id == value:
+			return
+		selected_country_id = value
+		var had_single := not _selected_unit.is_empty()
+		_selected_unit = {}
+		if not _refit_selected_units.is_empty():
+			clear_refit_selection()
+		if had_single:
+			_screen_labels.queue_redraw()
+			unit_selected.emit(_selected_unit)
+
 var is_solo_mode := true
 var solo_ai := false
 var _session_ai_key: String = ""
@@ -873,10 +885,6 @@ func _focus_country(country_id: String, focus_tile_id: String) -> bool:
 	_camera.zoom = Vector2.ONE * clampf(maxf(zoom, centered_zoom), _fit_zoom(), MAX_ZOOM)
 	_clamp_camera()
 	_refresh_camera_view()
-
-	_selected_unit = {}
-	_screen_labels.queue_redraw()
-	unit_selected.emit(_selected_unit)
 
 	selected_country_id = country_id
 	country_selected.emit(country_id)
@@ -2535,12 +2543,12 @@ func _select_at(screen_position: Vector2, ctrl_pressed: bool = false) -> void:
 				_screen_labels.queue_redraw()
 				unit_selected.emit(_selected_unit)
 				return
-			if not _selected_unit.is_empty():
-				_selected_unit = {}
-				unit_selected.emit(_selected_unit)
 			if is_ctrl:
-				_toggle_refit_selected_unit(clicked_air)
+				_ctrl_select_unit(clicked_air)
 			else:
+				if not _selected_unit.is_empty():
+					_selected_unit = {}
+					unit_selected.emit(_selected_unit)
 				_select_single_refit_unit(clicked_air)
 			return
 		if not _selected_unit.is_empty():
@@ -2585,17 +2593,7 @@ func _select_at(screen_position: Vector2, ctrl_pressed: bool = false) -> void:
 		var clicked_unit := _get_friendly_unit_at_screen(screen_position)
 		if not clicked_unit.is_empty():
 			if is_ctrl and pending_turn_order_country.is_empty():
-				if not _selected_unit.is_empty():
-					var already_in_multi := false
-					for sel in _refit_selected_units:
-						if _is_same_unit(sel, _selected_unit):
-							already_in_multi = true
-							break
-					if not already_in_multi:
-						_refit_selected_units.append(_selected_unit.duplicate(true))
-					_selected_unit = {}
-					unit_selected.emit(_selected_unit)
-				_toggle_refit_selected_unit(clicked_unit)
+				_ctrl_select_unit(clicked_unit)
 				return
 			if not _refit_selected_units.is_empty():
 				clear_refit_selection()
@@ -3316,6 +3314,16 @@ func _select_single_refit_unit(unit: Dictionary) -> void:
 		_refit_selected_units = [unit.duplicate(true)]
 	_screen_labels.queue_redraw()
 	refit_selection_changed.emit(_refit_selected_units)
+
+
+func _ctrl_select_unit(unit: Dictionary) -> void:
+	var had_single := not _selected_unit.is_empty()
+	if had_single:
+		_refit_selected_units = [_selected_unit.duplicate(true)]
+		_selected_unit = {}
+	_toggle_refit_selected_unit(unit)
+	if had_single:
+		unit_selected.emit(_selected_unit)
 
 
 func _toggle_refit_selected_unit(unit: Dictionary) -> void:
