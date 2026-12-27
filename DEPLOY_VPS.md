@@ -58,31 +58,34 @@ docker compose version
 
 提供两种方式，任选其一。建议在 VPS 上固定一个持久化目录（如 `/opt/warroom`），避免升级时丢失 `runtime/`。
 
-### 方式一：本地打包上传（推荐，仅含服务端最小文件）
+### 方式一：上传内含 NumPy 的服务端包（推荐）
+
+v1.0.7 请使用 [内含 NumPy 的 Docker 修复包](https://github.com/Elentscarlet/WarRoom/releases/download/v1.0.7/warroom-server-v1.0.7-offline-numpy-docker.tar.gz)。包内提供 Linux x86-64 和 ARM64 的 Python 3.12 wheel，构建时校验 SHA-256 并从本地安装。首次拉取基础镜像和安装可选的 Gemini CLI 仍需要联网。使用下载好的包可跳过本地打包步骤。
 
 在 Windows 开发机执行 Docker 打包脚本（自动跳过本地 `deepseek.ini`、`ai_keys.json`、日志和 Godot 客户端资源）：
 
 ```powershell
-# 默认自动递增版本号并跑完单元测试
+# 默认读取 VERSION 并运行测试。首次打包时由开发机下载两个架构的 wheel。
 powershell -ExecutionPolicy Bypass -File packaging\build_server_docker.ps1
 
-# 如不希望改动版本号或跳过测试：
-# powershell -ExecutionPolicy Bypass -File packaging\build_server_docker.ps1 -Version 1.0.5 -SkipTests
+# 已验证的 wheel 缓存在 build/numpy-cp312，后续打包可复用。
 ```
 
-上传生成的 `dist/warroom-server-v*-docker.tar.gz` 到 VPS 并解压到 `/opt/warroom`：
+上传修复包到 VPS 并解压到 `/opt/warroom`。升级时使用原部署目录，保留 `runtime/` 和 `.env`，无需重新初始化配置。
 
 ```bash
 # 本地终端上传
-scp dist/warroom-server-v*-docker.tar.gz root@你的VPS_IP:/tmp/
+scp dist/warroom-server-v1.0.7-offline-numpy-docker.tar.gz root@你的VPS_IP:/tmp/
 
 # 登录 VPS 解压
 sudo mkdir -p /opt/warroom
-tar -xzf /tmp/warroom-server-v*-docker.tar.gz -C /opt/warroom --strip-components=1
+tar -xzf /tmp/warroom-server-v1.0.7-offline-numpy-docker.tar.gz -C /opt/warroom --strip-components=1
 cd /opt/warroom
 ```
 
 ### 方式二：VPS 直接 `git clone`
+
+源码不包含 wheel，构建时默认访问 PyPI。可在 `.env` 里将 `NUMPY_INDEX_URL` 指向可访问的可信 Python 包索引。不要在构建参数中填写密钥。VPS 无法访问包索引时请使用方式一。
 
 ```bash
 sudo mkdir -p /opt/warroom
@@ -296,7 +299,7 @@ find /opt/warroom/runtime/logs/ai -type f -mtime +30 -delete
 
 ```bash
 # 若使用打包上传方式
-tar -xzf /tmp/warroom-server-v新版本-docker.tar.gz -C /opt/warroom --strip-components=1
+tar -xzf /tmp/warroom-server-v新版本-offline-numpy-docker.tar.gz -C /opt/warroom --strip-components=1
 
 # 若使用 git 方式
 cd /opt/warroom && git pull
@@ -312,6 +315,7 @@ docker compose up -d --build
 
 | 现象 | 排查与解决 |
 | --- | --- |
+| 构建时报 `No matching distribution found for numpy` | 检查前面的网络、代理或索引报错。使用方式一的修复包，确认部署目录的 `docker/numpy/` 中有两个 `.whl` 文件，再执行 `docker compose up -d --build`。 |
 | 启动后无法写日志或生成密钥报 `PermissionError` | 宿主机 `runtime/` 属主不对，执行 `sudo chown -R 10001:10001 /opt/warroom/runtime` 后重试 |
 | 客户端提示连接超时 | 检查 `docker compose ps`、VPS 防火墙 `ufw status` 与云厂商安全组是否放行 `8765`（或 `443`） |
 | 玩家输入密钥提示无效 | 执行 `access_keys list` 确认未吊销且未超 `max_uses`；检查是否多复制了空格 |

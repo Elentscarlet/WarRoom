@@ -8,6 +8,8 @@ services:
         INSTALL_GEMINI_CLI: "${INSTALL_GEMINI_CLI:-false}"
         # 如需改用开源 @google/gemini-cli，可额外设为 true
         INSTALL_NODE_GEMINI_CLI: "${INSTALL_NODE_GEMINI_CLI:-false}"
+        # 仅从源码构建且没有本地 wheel 时访问该源。
+        NUMPY_INDEX_URL: "${NUMPY_INDEX_URL:-https://pypi.org/simple}"
         HTTP_PROXY: "${HTTP_PROXY:-}"
         HTTPS_PROXY: "${HTTPS_PROXY:-}"
     image: warroom-server:latest

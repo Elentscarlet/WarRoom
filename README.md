@@ -113,6 +113,8 @@ python -m server.warroom_server --host 127.0.0.1 --port 8765
 
 ### Docker 部署
 
+如果服务器无法访问 PyPI，请使用 [v1.0.7 内含 NumPy 的 Docker 包](https://github.com/Elentscarlet/WarRoom/releases/download/v1.0.7/warroom-server-v1.0.7-offline-numpy-docker.tar.gz)，支持 Linux x86-64 和 ARM64。首次拉取基础镜像仍需联网。已有部署的升级方法见 [VPS 部署说明](DEPLOY_VPS.md)。
+
 在仓库根目录或解压后的 Docker 服务端部署包目录中执行以下命令。
 
 ```sh

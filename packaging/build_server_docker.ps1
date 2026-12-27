@@ -35,6 +35,7 @@ Write-Host "==> [2/3] Staging minimal Docker build context..."
 $DistRoot = Join-Path $Root "dist"
 $StageRoot = Join-Path $Root ("build\docker-stage-" + [guid]::NewGuid().ToString("N"))
 $BundleName = "warroom-server-v$AppVersion-docker"
+$ArchiveName = "warroom-server-v$AppVersion-offline-numpy-docker.tar.gz"
 $BundleDir = Join-Path $StageRoot $BundleName
 New-Item -ItemType Directory -Force -Path $DistRoot, $BundleDir | Out-Null
 
@@ -65,6 +66,26 @@ try {
         Copy-Item -LiteralPath (Join-Path $Root "rl/east_v3/$name") -Destination $DstRL -Force
     }
 
+    # Resolve both target architectures at packaging time, never on the VPS.
+    $WheelDir = Join-Path $BundleDir "docker/numpy"
+    $WheelCache = Join-Path $Root "build/numpy-cp312"
+    New-Item -ItemType Directory -Force -Path $WheelDir, $WheelCache | Out-Null
+    $Requirements = Join-Path $Root "docker/numpy/requirements.txt"
+    Copy-Item -LiteralPath $Requirements -Destination $WheelDir
+    foreach ($arch in @("x86_64", "aarch64")) {
+        $downloadArgs = @("-m", "pip", "download", "--disable-pip-version-check", "--no-deps",
+            "--only-binary=:all:", "--require-hashes", "-r", $Requirements,
+            "--platform", "manylinux2014_$arch", "--python-version", "312", "--implementation", "cp", "--abi", "cp312")
+        $cached = Get-ChildItem -LiteralPath $WheelCache -Filter "numpy-*-cp312-cp312-*manylinux2014_$arch.whl" |
+            Where-Object { (Get-Content -LiteralPath $Requirements -Raw).Contains((Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()) }
+        if (-not $cached) {
+            & $PythonExe @downloadArgs --dest $WheelCache
+            if ($LASTEXITCODE -ne 0) { throw "Could not download verified NumPy wheel for $arch." }
+        }
+        & $PythonExe @downloadArgs --no-index --find-links $WheelCache --dest $WheelDir
+        if ($LASTEXITCODE -ne 0) { throw "Could not verify NumPy wheel for $arch." }
+    }
+
     # Copy warroom/data/*.json
     $SrcData = Join-Path $Root "warroom\data"
     $DstData = Join-Path $BundleDir "warroom\data"
@@ -77,12 +98,12 @@ try {
     $DeployDoc = @"
 # Warroom Server v$AppVersion Docker 部署说明
 
-镜像构建时自动安装 NumPy，内置东线 V3.2 正式权重，CPU 即可运行。默认监听 WebSocket 端口 ``8765``，提供 HTTP 健康检查 ``GET /health``。
+内含 Linux x86-64 和 ARM64 的 NumPy 安装包，构建时从本地校验并安装，无需访问 PyPI。首次拉取 Python 基础镜像或安装可选的 Gemini CLI 仍需联网。内置东线 V3.2 权重，CPU 即可运行。默认端口 ``8765``，健康检查 ``GET /health``。
 
 ## 1. 上传并解压到云服务器
 
 ``````bash
-tar -xzf $BundleName.tar.gz
+tar -xzf $ArchiveName
 cd $BundleName
 ``````
 
@@ -172,7 +193,7 @@ location / {
     [System.IO.File]::WriteAllText((Join-Path $BundleDir "DEPLOY.md"), $DeployDoc, $utf8NoBom)
 
     Write-Host "==> [3/3] Creating tar.gz archive..."
-    $ArchivePath = Join-Path $DistRoot "$BundleName.tar.gz"
+    $ArchivePath = Join-Path $DistRoot $ArchiveName
     if (Test-Path -LiteralPath $ArchivePath) {
         Remove-Item -LiteralPath $ArchivePath -Force
     }

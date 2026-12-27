@@ -35,8 +35,17 @@ RUN if [ "$INSTALL_NODE_GEMINI_CLI" = "true" ]; then \
         && rm -rf /var/lib/apt/lists/*; \
     fi
 
-# V3.2 uses CPU inference only.
-RUN python -m pip install --no-cache-dir "numpy>=1.26,<3"
+# Release bundles include both Linux wheels. Keep the wheel files out of the image.
+ARG NUMPY_INDEX_URL=https://pypi.org/simple
+RUN --mount=type=bind,source=docker/numpy,target=/wheels \
+    set -eu; \
+    set -- /wheels/numpy-*.whl; \
+    if [ -f "$1" ]; then \
+        python -m pip install --no-cache-dir --no-index --find-links=/wheels --require-hashes -r /wheels/requirements.txt; \
+    else \
+        python -m pip install --no-cache-dir --index-url "$NUMPY_INDEX_URL" --only-binary=:all: "numpy>=1.26,<3"; \
+    fi; \
+    python -c "import numpy; print('NumPy', numpy.__version__)"
 COPY rl/east_v3/__init__.py rl/east_v3/env.py rl/east_v3/inference.py rl/east_v3/v31_best.npz rl/east_v3/v32_best.npz /app/rl/east_v3/
 COPY VERSION /app/VERSION
 COPY server/warroom_server /app/server/warroom_server
