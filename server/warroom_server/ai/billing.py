@@ -250,8 +250,8 @@ class GeminiCliSettings:
             self.cli_type = "gemini" if base == "gemini" else "agy"
         self.model = (sec.get("model") or "gemini-4-neon").strip()
         self.light_model = (sec.get("light_model") or "gemini-helium").strip()
-        self.reasoning_effort = (sec.get("reasoning_effort") or "high").strip() or None
-        self.light_reasoning_effort = (sec.get("light_reasoning_effort") or "low").strip() or None
+        self.reasoning_effort = self._parse_effort(sec.get("reasoning_effort"), "reasoning_effort")
+        self.light_reasoning_effort = self._parse_effort(sec.get("light_reasoning_effort"), "light_reasoning_effort")
         self.combat_large_units = sec.getint("combat_large_units", fallback=8)
         self.key = (sec.get("api_key") or "").strip()
         if self.key and (not self.key.isascii() or not self.key.isprintable() or " " in self.key):
@@ -268,13 +268,10 @@ class GeminiCliSettings:
         self.max_response_bytes = sec.getint("max_response_bytes", fallback=32 * 1024 * 1024)
         self.log_ai_io = sec.getboolean("log_ai_io", fallback=True)
         self.auto_experience_summary = sec.getboolean("auto_experience_summary", fallback=True)
-        valid_efforts = (None, "low", "medium", "high", "xhigh", "extra", "max")
         if (self.timeout <= 0 or not 1 <= self.max_concurrent_ai <= 16
                 or not 0 <= self.invalid_reply_retries <= 3
                 or self.min_interval_seconds < 0 or self.max_response_bytes <= 0
-                or self.combat_large_units < 0
-                or self.reasoning_effort not in valid_efforts
-                or self.light_reasoning_effort not in valid_efforts):
+                or self.combat_large_units < 0):
             raise ValueError("Invalid gemini_cli parameters")
         self.thinking = "enabled"
         self.output_limit = None
@@ -286,28 +283,35 @@ class GeminiCliSettings:
             pm = (sec.get(f"{phase}_model") or "").strip()
             if pm:
                 self._phase_models[phase] = pm
-            pe = (sec.get(f"{phase}_reasoning_effort") or "").strip()
-            if pe:
-                if pe not in valid_efforts:
-                    raise ValueError(f"Invalid {phase}_reasoning_effort")
-                self._phase_efforts[phase] = pe
+            raw_pe = (sec.get(f"{phase}_reasoning_effort") or "").strip()
+            if raw_pe:
+                self._phase_efforts[phase] = self._parse_effort(raw_pe, f"{phase}_reasoning_effort")
+
+    @staticmethod
+    def _parse_effort(raw: str | None, field_name: str) -> str | None:
+        val = (raw or "").strip().lower()
+        if val in ("", "none", "off", "disabled", "default"):
+            return None
+        if val in ("low", "medium", "high", "xhigh", "extra", "max"):
+            return val
+        raise ValueError(f"Invalid {field_name}")
 
     def for_phase(self, phase_name: str, *, battle_units: int = 0, my_units: int | None = None):
         key = phase_name.lower()
         cloned = copy(self)
         if key == "planning":
             cloned.model = self._phase_models.get("planning", self.model)
-            cloned.reasoning_effort = self._phase_efforts.get("planning", self.reasoning_effort)
+            cloned.reasoning_effort = self._phase_efforts["planning"] if "planning" in self._phase_efforts else self.reasoning_effort
         elif key == "combat":
             if battle_units >= self.combat_large_units and (my_units is None or my_units >= 4):
                 cloned.model = self._phase_models.get("combat_large", self.model)
-                cloned.reasoning_effort = self._phase_efforts.get("combat_large", self.reasoning_effort or "medium")
+                cloned.reasoning_effort = self._phase_efforts["combat_large"] if "combat_large" in self._phase_efforts else self.reasoning_effort
             else:
                 cloned.model = self._phase_models.get("combat", self.light_model)
-                cloned.reasoning_effort = self._phase_efforts.get("combat", self.light_reasoning_effort)
+                cloned.reasoning_effort = self._phase_efforts["combat"] if "combat" in self._phase_efforts else self.light_reasoning_effort
         elif key in ("production", "review"):
             cloned.model = self._phase_models.get(key, self.light_model)
-            cloned.reasoning_effort = self._phase_efforts.get(key, self.light_reasoning_effort)
+            cloned.reasoning_effort = self._phase_efforts[key] if key in self._phase_efforts else self.light_reasoning_effort
         return cloned
 
 

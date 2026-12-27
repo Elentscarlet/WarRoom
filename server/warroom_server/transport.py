@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import json
+import logging
 import secrets
 import socket
 import struct
@@ -26,6 +27,8 @@ from .game.refit import deployment_excess, valid_air_landing_tiles
 from .game.save_load import deserialize_match_state, remap_state_players, serialize_match_state
 from .game.state import MatchState
 from .scenarios import DEFAULT_SCENARIO, _read_config, get_data_dir
+
+_RL_LABELS = {"rl_v31": "V3.1 AI", "rl_v32": "V3.2 AI"}
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024
@@ -445,7 +448,7 @@ class ClientSession:
             state,
             human_country=self._human_cid,
             ai_country=self._ai_cid,
-            ai_mode=(self._ai_provider or "deepseek") if self._deepseek else "offline",
+            ai_mode=self._ai_provider or "offline",
             end_reason=end_reason,
             ai_memory=self._ai_memory,
             usage=self.meter.summary() if (self._deepseek or self.meter.rows) else None,
@@ -653,8 +656,8 @@ class ClientSession:
             norm = raw.strip().lower()
             if norm in ("gemini_cli", "gemini"):
                 return "gemini_cli"
-            if norm == "deepseek":
-                return "deepseek"
+            if norm == "deepseek" or norm in _RL_LABELS:
+                return norm
             if norm == "offline":
                 return ""
         if payload.get("deepseek") is True:
@@ -670,12 +673,12 @@ class ClientSession:
         self._ai_cid = ai_cid
         resolved = ""
         if enabled:
-            if provider in ("deepseek", "gemini_cli"):
+            if provider in ("deepseek", "gemini_cli") or provider in _RL_LABELS:
                 resolved = provider
             elif deepseek:
                 resolved = "deepseek"
         self._ai_provider = resolved
-        self._deepseek = bool(resolved)
+        self._deepseek = resolved in ("deepseek", "gemini_cli")
         self._ai_status = ""
         self._battle_attempts = set()
         self._prepared_stances = {}
@@ -697,12 +700,42 @@ class ClientSession:
                 except llm_client.ModelError as exc:
                     self._ai_status = str(exc)
 
+    def _advance_solo_ai(self, engine):
+        advance_ai(engine, self._ai_cid, defer=self._defer_ai, on_offline=self._log_offline,
+                   apply_policy=self._apply_rl if self._ai_provider in _RL_LABELS else None,
+                   adaptive=self._ai_provider == "rl_v32" and self._ai_status != "fallback")
+
+    def _apply_rl(self, engine, decision):
+        if self._ai_status == "fallback":
+            return None
+        # Only bids from completed, revealed rounds may enter the model.
+        rd = engine.state.round_state.round_number
+        last_bid = next((entry[self._human_cid] for entry in reversed(self._ai_memory.get("bids", []))
+                         if entry["r"] < rd and self._human_cid in entry), -1)
+        try:
+            from rl.east_v3.inference import decide
+            answer = decide(decision, last_bid, v32=True) if self._ai_provider == "rl_v32" else decide(decision, last_bid)
+        except Exception:
+            # Missing model/runtime or an invalid prediction must not strand a solo game.
+            logging.getLogger(__name__).exception("RL inference failed, using the offline decision tree")
+            self._ai_status = "fallback"
+            return None
+        try:
+            selected = decision.submit(engine, answer)
+        except ValueError:
+            logging.getLogger(__name__).exception("RL action rejected, using the offline decision tree")
+            self._ai_status = "fallback"
+            return None
+        self._ai_status = "applied"
+        return answer, selected
+
     def _log_offline(self, state, cid, decision, answer, selected):
         self._record_ai_decision_memory(state, selected)
         if self.allow_deepseek and llm_client.offline_logging_enabled():
-            log = DecisionLog(state, cid, "offline")
+            source = self._ai_provider if self._ai_provider in _RL_LABELS and self._ai_status == "applied" else "offline"
+            log = DecisionLog(state, cid, source)
             fields = dict(
-                status="applied", fallback_reason=self._ai_status or None,
+                status="applied", fallback_reason=None if source in _RL_LABELS else self._ai_status or None,
                 input=decision.payload(), answer=answer, selected=selected,
             )
             if self._pending_offline_logs is not None:
@@ -1061,7 +1094,7 @@ class ClientSession:
         eng = self._require_engine()
         if self.solo_ai and self._deepseek:
             if allow_incremental:
-                advance_ai(eng, self._ai_cid, defer=self._defer_ai, on_offline=self._log_offline)
+                self._advance_solo_ai(eng)
                 sess = eng.state.combat_sessions.get(tile_id)
                 if (isinstance(sess, dict)
                         and sess.get("stage") in ("air", "surface")
@@ -1070,7 +1103,7 @@ class ClientSession:
                     return self._combat_session_update_reply(tile_id)
             return self._snapshot_reply()
         if self.solo_ai:
-            advance_ai(eng, self._ai_cid, on_offline=self._log_offline)
+            self._advance_solo_ai(eng)
             if tile_id not in eng.state.combat_sessions:
                 return self._snapshot_reply()
         return self._combat_session_update_reply(tile_id)
@@ -1185,9 +1218,9 @@ class ClientSession:
                 mode = "solo_deepseek"
                 ai_label = "DeepSeek AI"
             else:
-                ai_mode = "offline"
+                ai_mode = self._ai_provider or "offline"
                 mode = "solo_offline"
-                ai_label = "离线 AI"
+                ai_label = _RL_LABELS.get(ai_mode, "离线 AI")
             human_label = self._human_player_name or self.display_name or "玩家"
             players_by_country = {}
             for cid in state.countries:
@@ -1226,7 +1259,7 @@ class ClientSession:
             if eng.state.game_winner:
                 self.cancel_ai()
                 self.finalize_match()
-            advance_ai(eng, self._ai_cid, defer=self._defer_ai, on_offline=self._log_offline)
+            self._advance_solo_ai(eng)
             self._update_ai_memory(eng.state)
             if eng.state.game_winner:
                 self.finalize_match()
@@ -1238,6 +1271,9 @@ class ClientSession:
                 state["deepseek_status"] = self._ai_status
                 state["deepseek_usage"] = self.meter.summary()
                 state["ai_provider"] = self._ai_provider or "deepseek"
+            elif self._ai_provider in _RL_LABELS:
+                state["ai_provider"] = self._ai_provider
+                state["rl_status"] = self._ai_status or "ready"
             else:
                 state["ai_provider"] = "offline"
             if final_report is not None:
@@ -1569,7 +1605,7 @@ class ClientSession:
                     ai_label = "DeepSeek AI"
                 else:
                     mode = "solo_offline"
-                    ai_label = "离线 AI"
+                    ai_label = _RL_LABELS.get(s._ai_provider, "离线 AI")
                 players_info = [
                     {"player_name": pname, "countries": [s._human_cid], "is_host": True, "offline": False},
                     {"player_name": ai_label, "countries": [s._ai_cid], "is_host": False, "offline": False, "is_ai": True},
@@ -1825,7 +1861,7 @@ class ClientSession:
         scenario_id = payload.get("scenario_id", "eastern_front")
         ai = payload.get("solo_ai") is True
         requested_provider = self._resolve_requested_provider(payload) if ai else ""
-        use_online_ai = bool(requested_provider)
+        use_online_ai = requested_provider in ("deepseek", "gemini_cli")
         if "player_name" in payload and payload["player_name"] is not None:
             player_name = str(payload["player_name"]).strip()[:40]
             if not player_name:
@@ -1905,7 +1941,9 @@ class ClientSession:
             raise ValueError("存档中的 AI 用量记录无效。") from None
         saved_provider = str(save_data.get("ai_provider") or ("deepseek" if save_data.get("deepseek") is True else ""))
         requested_provider = self._resolve_requested_provider(payload, fallback=saved_provider) if ai else ""
-        use_online_ai = bool(requested_provider)
+        if ai and saved_provider in _RL_LABELS and not payload.get("ai_provider") and not requested_provider:
+            requested_provider = saved_provider
+        use_online_ai = requested_provider in ("deepseek", "gemini_cli")
         if use_online_ai:
             self._authorize_deepseek(payload, consume=False)
         self.finalize_match(reason="player_left")
@@ -1949,6 +1987,8 @@ class ClientSession:
                 save_data["ai_memory"] = {
                     k: (list(v) if isinstance(v, list) else v) for k, v in self._ai_memory.items()
                 }
+            if self._ai_provider in _RL_LABELS:
+                save_data["ai_provider"] = self._ai_provider
             if self._deepseek:
                 save_data.update(
                     deepseek=True,

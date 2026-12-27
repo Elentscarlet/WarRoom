@@ -6,7 +6,7 @@ ARG INSTALL_NODE_GEMINI_CLI=false
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     HOME=/home/warroom \
-    PATH="/home/warroom/.local/bin:${PATH}" \
+    PATH="/app/runtime/bin:/home/warroom/.local/bin:${PATH}" \
     WARROOM_HOST=0.0.0.0 \
     WARROOM_PORT=8765 \
     WARROOM_DATA_DIR=/app/warroom/data \
@@ -35,7 +35,9 @@ RUN if [ "$INSTALL_NODE_GEMINI_CLI" = "true" ]; then \
         && rm -rf /var/lib/apt/lists/*; \
     fi
 
-# Pure Python stdlib server — no third-party pip packages required.
+# V3.2 uses CPU inference only.
+RUN python -m pip install --no-cache-dir "numpy>=1.26,<3"
+COPY rl/east_v3/__init__.py rl/east_v3/env.py rl/east_v3/inference.py rl/east_v3/v31_best.npz rl/east_v3/v32_pilot.npz /app/rl/east_v3/
 COPY VERSION /app/VERSION
 COPY server/warroom_server /app/server/warroom_server
 COPY warroom/data /app/warroom/data

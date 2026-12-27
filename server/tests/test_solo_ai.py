@@ -159,6 +159,9 @@ class SoloAITests(unittest.TestCase):
         for tid in conflicts:
             self.battle(tid)
         self.send("finish_combat_phase")
+        for air in self.send("get_state")["state"].get("refit_pending_air", []):
+            if air["country_id"] == "GER" and air["valid_tiles"]:
+                self.send("land_air_unit", unit_id=air["unit_id"], to_tile_id=air["valid_tiles"][0])
         self.send("finish_refit_phase")
         self.send("resolve_morale")
         if self.state.morale_resolving_penalties:

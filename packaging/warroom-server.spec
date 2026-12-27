@@ -13,6 +13,8 @@ datas += [
     (str(p), "server/warroom_server/ai/rules")
     for p in sorted((ROOT / "server/warroom_server/ai/rules").glob("*.md"))
 ]
+for weights in ("v31_best.npz", "v32_pilot.npz"):
+    datas.append((str(ROOT / "rl/east_v3" / weights), "rl/east_v3"))
 
 a = Analysis(
     [str(ROOT / "packaging" / "server_entry.py")],
@@ -45,7 +47,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["numpy", "PIL", "shapely", "tkinter", "unittest", "pydoc", "test"],
+    excludes=["torch", "PIL", "shapely", "tkinter", "unittest", "pydoc", "test"],
     noarchive=False,
 )
 
