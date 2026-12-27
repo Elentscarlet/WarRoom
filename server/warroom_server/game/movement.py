@@ -718,6 +718,18 @@ def find_movement_route(
     return path, mode
 
 
+def duplicate_order_indices(orders: list[dict]) -> set[int]:
+    """Reserve each unit for its first written order, regardless of execution order."""
+    seen = set()
+    duplicates = set()
+    for index, order in enumerate(orders):
+        uid = str(order.get("unit_id", ""))
+        if uid in seen:
+            duplicates.add(index)
+        seen.add(uid)
+    return duplicates
+
+
 def _execute_single_order(
     country_id: str,
     order: Mapping,
@@ -726,6 +738,7 @@ def _execute_single_order(
     updated_units: dict[tuple[str, str], Unit],
     railways: Mapping[str, tuple[str, ...]],
     *,
+    duplicate: bool,
     pact_active: bool = False,
     scenario_id: str = "",
     leave_strength_override: Mapping[str, int] | None = None,
@@ -735,6 +748,10 @@ def _execute_single_order(
 ) -> dict:
     unit_id = str(order.get("unit_id", ""))
     to_tile_id = str(order.get("to_tile_id", ""))
+    # Older saves can still contain duplicates. Keep their original log indices.
+    if duplicate:
+        return {"country_id": country_id, "unit_id": unit_id, "to_tile_id": to_tile_id,
+                "status": "invalid", "reason": "同一支部队仅第一条指令有效。"}
     from_tile_id = order.get("from_tile_id")
     explicit_path = path_override if path_override is not None else order.get("path")
     leave_req = leave_strength_override if leave_strength_override is not None else order.get("leave_strength")
@@ -861,7 +878,9 @@ def resolve_movement(
     for country_id in turn_order:
         if country_id is None or country_id not in updated_countries:
             continue
-        for order in planning_orders.get(country_id, []):
+        orders = planning_orders.get(country_id, [])
+        duplicates = duplicate_order_indices(orders)
+        for order_index, order in enumerate(orders):
             log.append(
                 _execute_single_order(
                     country_id,
@@ -870,10 +889,12 @@ def resolve_movement(
                     tiles,
                     updated_units,
                     railways,
+                    duplicate=order_index in duplicates,
                     pact_active=pact_active,
                     scenario_id=scenario_id,
                 )
             )
+            log[-1]["order_index"] = order_index
 
             defense.extend(apply_neutral_entry(
                 log[-1], updated_countries, tiles, updated_units, turn_order, pact_active=pact_active
@@ -1032,6 +1053,7 @@ def execute_movement_order(
         tiles,
         updated_units,
         railways,
+        duplicate=order_index in duplicate_order_indices(orders),
         pact_active=pact_active,
         scenario_id=scenario_id,
         leave_strength_override=leave_strength,

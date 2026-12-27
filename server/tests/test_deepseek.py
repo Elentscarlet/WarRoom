@@ -362,7 +362,8 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["deepseek_status"], "budget")
         self.assertEqual(state["deepseek_usage"]["blocked"], 1)
         self.assertEqual(state["deepseek_usage"]["requests"], 0)
-        self.assertTrue(state["planning_orders"]["SOV"])
+        self.assertTrue(self.session.engine.state.planning_orders["SOV"])
+        self.assertEqual(state["planning_orders"]["SOV"], [])
         self.send("pick_turn_order_slot", slot_index=1)
         from server.tests.test_solo_ai import SoloAITests
         game = SoloAITests()
@@ -588,7 +589,8 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
             await self.session._ai_task
             state = self.send("get_state")["state"]
             self.assertEqual(state["deepseek_status"], expected)
-            self.assertTrue(state["planning_orders"]["SOV"])
+            self.assertTrue(self.session.engine.state.planning_orders["SOV"])
+            self.assertEqual(state["planning_orders"]["SOV"], [])
             conn.request.assert_called_once()
 
     async def test_timeout_and_invalid_model_action(self):
@@ -626,7 +628,8 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         state = self.send("get_state")["state"]
         self.assertEqual(state["deepseek_status"], "applied")
         self.assertEqual(state["planning_bids"]["SOV"], 1)
-        self.assertEqual(state["planning_orders"]["SOV"][0]["to_tile_id"], "G7")
+        self.assertEqual(self.session.engine.state.planning_orders["SOV"][0]["to_tile_id"], "G7")
+        self.assertEqual(state["planning_orders"]["SOV"], [])
         self.assertEqual(len(seen_messages), 2)
         self.assertEqual(len(seen_messages[1]), 4)
         self.assertIn("Illegal route", seen_messages[1][-1]["content"])

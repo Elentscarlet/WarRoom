@@ -2227,7 +2227,10 @@ class ClientSession:
                 if cid in eng.state.countries
             ):
                 raise PermissionError("Only the raiding fleet/air owner can execute this raid.")
-        eng.execute_sea_raid(sea_tid)
+        assignments = payload.get("assignments")
+        if "assignments" in payload and not isinstance(assignments, dict):
+            raise ValueError("Invalid sea raid assignments.")
+        eng.execute_sea_raid(sea_tid, assignments=assignments)
         return self._snapshot_reply()
 
     def _handle_land_air_unit(self, payload: dict) -> dict:

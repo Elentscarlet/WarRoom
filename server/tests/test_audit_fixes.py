@@ -518,7 +518,8 @@ class AuditFixesTests(unittest.TestCase):
             planning_orders={"GER": [{"unit_id": "910", "to_tile_id": "G1"}], "SOV": []},
             movement_order_states={"GER": ("pending",), "SOV": ()},
         )
-        snap = engine.state.to_snapshot()
+        self.assertEqual(engine.state.to_snapshot("p2")["movement_pin_info"], {})
+        snap = engine.state.to_snapshot("p1")
         self.assertIn("0", snap["movement_pin_info"])
         self.assertEqual(snap["movement_pin_info"]["0"]["must_leave"], 1)
         self.assertEqual(snap["movement_pin_info"]["0"]["strength"], {"inf": 2, "arm": 1})
@@ -585,6 +586,8 @@ class AuditFixesTests(unittest.TestCase):
         )
         self.assertTrue(after_r1_tie.tiles["R1"].in_conflict)
         self.assertIsNone(after_r1_tie.game_winner)
+        # After G1 falls the German Baltic fleet can raid its coastal convoy.
+        engine.execute_sea_raid("A-5")
         after_combat_contested = engine.finish_combat_phase("p1")
         self.assertIsNone(after_combat_contested.game_winner)
 
@@ -607,6 +610,8 @@ class AuditFixesTests(unittest.TestCase):
         )
         engine2.resolve_tile_battle("G1", [{"country_id": "SOV", "unit_id": "930", "strength": {"arm": 2}}])
         self.assertIsNone(engine2.state.game_winner)
+        # After G1 falls the German Baltic fleet can raid its coastal convoy.
+        engine2.execute_sea_raid("A-5")
         ended = engine2.finish_combat_phase("p1")
         self.assertEqual(ended.game_winner, "allies")
 

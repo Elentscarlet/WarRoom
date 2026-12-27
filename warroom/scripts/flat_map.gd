@@ -68,6 +68,7 @@ var active_movement_country := ""
 var planning_bids: Dictionary = {}
 var server_planning_orders: Dictionary = {}
 var movement_order_states: Dictionary = {}
+var completed_movement_countries: Array = []
 var movement_log: Array = []
 var movement_pin_info: Dictionary = {}
 var carrier_pending_fleets: Array = []
@@ -88,6 +89,7 @@ var pending_desertions: Dictionary = {}
 var pending_sea_raids: Array = []
 var completed_sea_raids: Array = []
 var available_trades: Dictionary = {}
+var neutral_trade_enabled := false
 var round_traded_countries: Array = []
 
 const DATA_PATH := "res://data/board_tiles.json"
@@ -1041,12 +1043,15 @@ func _on_match_state_received(state: Dictionary) -> void:
 			if not restored_orders[cid] is Array:
 				continue
 			var orders: Array[Dictionary] = []
+			var seen_units := {}
 			for order in restored_orders[cid]:
-				if order is Dictionary:
+				if order is Dictionary and not seen_units.has(str(order.get("unit_id", ""))):
+					seen_units[str(order.get("unit_id", ""))] = true
 					orders.append(order.duplicate(true))
 			_planning_orders_by_country[cid] = orders
 	var raw_order_states: Variant = state.get("movement_order_states", {})
 	movement_order_states = raw_order_states if raw_order_states is Dictionary else {}
+	completed_movement_countries = state.get("completed_movement_countries", [])
 	var raw_mv_log: Variant = state.get("movement_log", [])
 	movement_log = raw_mv_log if raw_mv_log is Array else []
 	var raw_pin_info: Variant = state.get("movement_pin_info", {})
@@ -1081,7 +1086,8 @@ func _on_match_state_received(state: Dictionary) -> void:
 	pending_sea_raids = raw_raids if raw_raids is Array else []
 	var raw_craids: Variant = state.get("completed_sea_raids", [])
 	completed_sea_raids = raw_craids if raw_craids is Array else []
-	var raw_trades: Variant = state.get("available_trades", {})
+	neutral_trade_enabled = state.get("scenario_id", "") == "global_war"
+	var raw_trades: Variant = state.get("available_trades", {}) if neutral_trade_enabled else {}
 	available_trades = raw_trades if raw_trades is Dictionary else {}
 	var raw_traded: Variant = state.get("round_traded_countries", [])
 	round_traded_countries = raw_traded if raw_traded is Array else []
@@ -2165,8 +2171,9 @@ func get_active_orders_country() -> String:
 
 func get_orders_for_display() -> Array:
 	if current_phase == "MOVEMENT":
-		var target_cid := active_movement_country if not active_movement_country.is_empty() else selected_country_id
-		var raw: Variant = server_planning_orders.get(target_cid, [])
+		if selected_country_id != active_movement_country:
+			return []
+		var raw: Variant = server_planning_orders.get(active_movement_country, [])
 		return raw if raw is Array else []
 	return get_planning_orders()
 
@@ -2249,6 +2256,37 @@ func get_selected_unit() -> Dictionary:
 	return _selected_unit.duplicate(true)
 
 
+func has_planning_order(unit_id: String) -> bool:
+	for order in get_planning_orders():
+		if str(order.get("unit_id", "")) == unit_id:
+			return true
+	return false
+
+
+func _issue_selected_order(target_id: String) -> bool:
+	var uid := str(_selected_unit.get("id", ""))
+	if uid.is_empty() or str(_selected_unit.get("country_id", "")) != selected_country_id:
+		return false
+	if has_planning_order(uid):
+		match_error.emit("该部队已有指令，请先撤销原指令。")
+		return false
+	var orders := get_planning_orders()
+	if orders.size() >= get_max_planning_orders():
+		return false
+	orders.append({
+		"country_id": selected_country_id,
+		"unit_id": uid,
+		"unit_type": str(_selected_unit.get("unit_type", "")),
+		"from_tile_id": str(_selected_unit.get("tile_id", "")),
+		"to_tile_id": target_id,
+	})
+	planning_orders_changed.emit(orders)
+	_selected_unit = {}
+	_screen_labels.queue_redraw()
+	unit_selected.emit(_selected_unit)
+	return true
+
+
 func issue_stay_in_place_order() -> bool:
 	if _edit_mode or current_phase != "PLANNING" or is_planning_confirmed() or _selected_unit.is_empty():
 		return false
@@ -2261,21 +2299,7 @@ func issue_stay_in_place_order() -> bool:
 		return false
 	if utype == "navy" and str(tile.get("kind", "")) != "sea":
 		return false
-	var orders := get_planning_orders()
-	if orders.size() >= get_max_planning_orders():
-		return false
-	orders.append({
-		"country_id": str(_selected_unit.get("country_id", "")),
-		"unit_id": str(_selected_unit.get("id", "")),
-		"unit_type": utype,
-		"from_tile_id": tid,
-		"to_tile_id": tid,
-	})
-	planning_orders_changed.emit(orders)
-	_selected_unit = {}
-	_screen_labels.queue_redraw()
-	unit_selected.emit(_selected_unit)
-	return true
+	return _issue_selected_order(tid)
 
 
 func skip_movement_order(order_index: int) -> void:
@@ -2306,15 +2330,6 @@ func find_unit(country_id: String, unit_id: String) -> Dictionary:
 				if str(u.get("country_id", "")) == country_id and str(u.get("id", "")) == unit_id:
 					return u.duplicate(true)
 	return {}
-
-
-func get_country_planning_orders(country_id: String) -> Array:
-	if _planning_orders_by_country.has(country_id):
-		var local_orders: Variant = _planning_orders_by_country[country_id]
-		if local_orders is Array:
-			return local_orders
-	var srv_orders: Variant = server_planning_orders.get(country_id, [])
-	return srv_orders if srv_orders is Array else []
 
 
 func focus_tile(tile_id: String) -> bool:
@@ -2370,9 +2385,9 @@ func append_battle_report(report: Dictionary) -> void:
 		_game_client.append_battle_report(report)
 
 
-func execute_sea_raid(sea_tile_id: String) -> void:
+func execute_sea_raid(sea_tile_id: String, assignments: Dictionary = {}) -> void:
 	if current_phase == "COMBAT" and _game_client != null:
-		_game_client.execute_sea_raid(sea_tile_id)
+		_game_client.execute_sea_raid(sea_tile_id, assignments)
 
 
 func get_refit_selected_units() -> Array[Dictionary]:
@@ -2474,7 +2489,7 @@ func cancel_production() -> void:
 
 
 func execute_trade(neutral_tile_id: String, give_resource: String) -> void:
-	if current_phase == "PRODUCTION" and not selected_country_id.is_empty():
+	if neutral_trade_enabled and current_phase == "PRODUCTION" and not selected_country_id.is_empty():
 		_game_client.execute_trade(selected_country_id, neutral_tile_id, give_resource)
 
 
@@ -2636,19 +2651,7 @@ func _select_at(screen_position: Vector2, ctrl_pressed: bool = false) -> void:
 		and (id != str(_selected_unit.get("tile_id", "")) or allow_same_tile)
 		and (sel_type != "navy" or str(tile.get("kind", "")) == "sea")
 	):
-		var orders := get_planning_orders()
-		if orders.size() < get_max_planning_orders():
-			orders.append({
-				"country_id": str(_selected_unit.get("country_id", "")),
-				"unit_id": str(_selected_unit.get("id", "")),
-				"unit_type": str(_selected_unit.get("unit_type", "")),
-				"from_tile_id": str(_selected_unit.get("tile_id", "")),
-				"to_tile_id": id,
-			})
-			planning_orders_changed.emit(orders)
-		_selected_unit = {}
-		_screen_labels.queue_redraw()
-		unit_selected.emit(_selected_unit)
+		_issue_selected_order(id)
 
 	if not _edit_mode and current_phase == "PRODUCTION" and not selected_production_troop.is_empty() and id != "":
 		var pool_c: Variant = production_pool.get(selected_country_id, {})

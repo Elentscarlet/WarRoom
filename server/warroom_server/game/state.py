@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from uuid import uuid4
 
-from .economy import expected_country_income
+from .economy import _production, expected_country_income
 from .models import (
     Country,
     Resources,
@@ -17,6 +17,7 @@ from .movement import (
     _required_pinned_troops,
     allied_restrictions,
     are_enemies,
+    duplicate_order_indices,
 )
 from .phases import Phase, RoundState
 from .refit import deployment_excess, valid_air_landing_tiles
@@ -122,10 +123,24 @@ class MatchState:
             if viewer_player_id is not None
             else set(self.countries.keys())
         )
-        hide_planning = (
+        hide_bids = (
             viewer_player_id is not None
             and self.round_state.phase == Phase.PLANNING
             and not self.turn_order_picker_queue
+        )
+        # Bids become public at slot selection. Orders are revealed by country
+        # only after its whole movement turn, even when it acts out of order.
+        completed = []
+        if self.round_state.phase == Phase.MOVEMENT:
+            completed = [cid for cid in self.turn_order[:self.movement_turn_index] if cid]
+        elif self.round_state.phase > Phase.MOVEMENT:
+            completed = [cid for cid in self.turn_order if cid]
+        visible_orders = owned_cids.union(completed)
+        active = (
+            self.turn_order[self.movement_turn_index]
+            if self.round_state.phase == Phase.MOVEMENT
+            and 0 <= self.movement_turn_index < len(self.turn_order)
+            else None
         )
         hide_production = (
             viewer_player_id is not None
@@ -147,26 +162,23 @@ class MatchState:
             "planning_bids": {
                 cid: bid
                 for cid, bid in self.planning_bids.items()
-                if not hide_planning or cid in owned_cids
+                if not hide_bids or cid in owned_cids
             },
             "turn_order": list(self.turn_order),
             "pending_turn_order_country": (
                 self.turn_order_picker_queue[0] if self.turn_order_picker_queue else None
             ),
             "planning_orders": {
-                cid: (list(orders) if (not hide_planning or cid in owned_cids) else [])
+                cid: (list(orders) if cid in visible_orders else [])
                 for cid, orders in self.planning_orders.items()
             },
             "movement_order_states": {
                 cid: list(states) for cid, states in self.movement_order_states.items()
+                if cid in visible_orders
             },
-            "active_movement_country": (
-                self.turn_order[self.movement_turn_index]
-                if self.round_state.phase.name == "MOVEMENT"
-                and 0 <= self.movement_turn_index < len(self.turn_order)
-                else None
-            ),
-            "movement_pin_info": self._compute_movement_pin_info(),
+            "completed_movement_countries": completed,
+            "active_movement_country": active,
+            "movement_pin_info": self._compute_movement_pin_info() if active in owned_cids else {},
             "air_actions": [
                 {"country_id": cid, "unit_id": uid, "origin": origin}
                 for cid, uid, origin in self.air_actions
@@ -263,7 +275,7 @@ class MatchState:
             "pact_broken_by": self.pact_broken_by,
             "game_winner": self.game_winner,
             "game_over_reason": self.game_over_reason,
-            "movement_log": list(self.movement_log),
+            "movement_log": [entry for entry in self.movement_log if entry.get("country_id") in visible_orders],
             "units": {
                 f"{country_id}:{unit_id}": {
                     "country_id": country_id,
@@ -311,8 +323,9 @@ class MatchState:
         orders = self.planning_orders.get(active_cid, [])
         states = self.movement_order_states.get(active_cid, ())
         info: dict[str, dict] = {}
+        duplicates = duplicate_order_indices(orders)
         for idx, order in enumerate(orders):
-            if idx < len(states) and states[idx] != "pending":
+            if idx in duplicates or (idx < len(states) and states[idx] != "pending"):
                 continue
             uid = str(order.get("unit_id", ""))
             unit = self.units.get((active_cid, uid))
@@ -382,7 +395,7 @@ class MatchState:
         return self._filter_raids_for_viewer(all_raids, viewer_player_id)
 
     def _compute_available_trades(self) -> dict[str, list[dict]]:
-        if self.round_state.phase != Phase.PRODUCTION or self.production_assigning:
+        if self.scenario_id != "global_war" or self.round_state.phase != Phase.PRODUCTION or self.production_assigning:
             return {}
         from .production import TRADE_BLOCK_SIZES, can_trade_with_neutral
 
@@ -403,6 +416,29 @@ class MatchState:
         return out
 
 
+def _sea_forces(tiles, units):
+    forces = {}
+    for (cid, uid), unit in sorted(units.items()):
+        if unit.dived or unit.unit_type not in (UnitType.AIR_FORCE, UnitType.NAVY):
+            continue
+        tile = tiles.get(unit.tile_id)
+        count = sum(unit.strength.values())
+        if tile and tile.is_sea and count > 0:
+            forces.setdefault(tile.id, []).append((cid, uid, unit, count))
+    return forces
+
+
+def _opposed(forces, pact_active):
+    owners = {cid for cid, *_ in forces}
+    return any(are_enemies(a, b, pact_active=pact_active) for a in owners for b in owners)
+
+
+def contested_seas(tiles, units, pact_active):
+    # Only air and naval defenders at combat start block a raid, even if later sunk.
+    return tuple(sorted(tid for tid, forces in _sea_forces(tiles, units).items()
+                        if _opposed(forces, pact_active)))
+
+
 def compute_pending_sea_raids(
     phase: Phase,
     countries: dict[str, Country],
@@ -416,62 +452,69 @@ def compute_pending_sea_raids(
 ) -> list[dict]:
     if phase != Phase.COMBAT:
         return []
-    owner_by_tile: dict[str, str] = {}
-    for cid, c in countries.items():
-        for tid in c.tile_ids:
-            owner_by_tile[tid] = cid
+    blocked = set(raided_sea_tiles) | set(combat_start_contested_sea_tiles)
+    done = set(raided_sea_targets)
+    by_sea = _sea_forces(tiles, units)
+    if not by_sea:
+        return []
 
-    raids: list[dict] = []
-    raided_set = set(raided_sea_tiles)
-    contested_set = set(combat_start_contested_sea_tiles)
-    raided_tgt_set = set(raided_sea_targets)
-    for sea_tid, sea_tile in tiles.items():
-        if not sea_tile.is_sea or sea_tile.in_conflict or sea_tid in raided_set or sea_tid in contested_set:
-            continue
-        present_cids: set[str] = set()
-        dice_count = 0
-        for (uc, _), u in units.items():
-            if u.tile_id != sea_tid or u.dived:
+    coastal = {}
+    for cid, country in countries.items():
+        for tid in country.tile_ids:
+            tile = tiles.get(tid)
+            if not tile or tile.is_sea:
                 continue
-            if u.unit_type not in (UnitType.AIR_FORCE, UnitType.NAVY):
-                continue
-            cnt = sum(u.strength.values())
-            if cnt > 0:
-                present_cids.add(uc)
-                dice_count += cnt
-        if not present_cids or dice_count <= 0:
-            continue
-        c_list = list(present_cids)
-        if any(are_enemies(c_list[i], c_list[j], pact_active=pact_active) for i in range(len(c_list)) for j in range(i + 1, len(c_list))):
-            continue
-
-        raider_cid = c_list[0]
-        raider_side = "axis" if raider_cid in AXIS_COUNTRIES else "allies"
-        raider_alliance = AXIS_COUNTRIES if raider_cid in AXIS_COUNTRIES else ALLIED_COUNTRIES
-        raider_countries = sorted(cid for cid in countries if cid in raider_alliance)
-        targets: list[dict] = []
-
-        # Enemy convoy fleets in this sea tile (independent of port tiles)
-        for conv in sea_tile.convoys:
-            if conv.resources.oil + conv.resources.iron + conv.resources.osr <= 0:
-                continue
-            if f"{sea_tid}:{conv.country_id}" in raided_tgt_set:
-                continue
-            if are_enemies(raider_cid, conv.country_id, pact_active=pact_active):
-                targets.append({
-                    "kind": "convoy",
-                    "owner": conv.country_id,
-                    "label": f"{conv.country_id}护航舰队",
-                    "resources": _resources_to_dict(conv.resources),
+            for port in tile.ports:
+                if port.sea_tile not in by_sea or not any(_resources_to_dict(port.production).values()):
+                    continue
+                # Port damage removes combat support, not the linked convoy (rules p.17).
+                limit = _production(tile, countries, strict=False)
+                resources = {k: min(v, getattr(limit, k)) for k, v in _resources_to_dict(port.production).items()}
+                coastal.setdefault(port.sea_tile, []).append({
+                    "id": f"port:{tid}", "kind": "port", "land_tile_id": tid,
+                    "owner": cid, "label": f"{tid} 港口", "resources": resources,
                 })
 
-        if targets:
-            raids.append({
-                "sea_tile_id": sea_tid,
-                "raiding_side": raider_side,
-                "raider_countries": raider_countries,
-                "target_countries": sorted({str(t["owner"]) for t in targets}),
-                "dice_count": dice_count,
-                "targets": targets,
-            })
+    raids = []
+    for sea_tid, forces in sorted(by_sea.items()):
+        if sea_tid in blocked or _opposed(forces, pact_active):
+            continue
+        targets = sorted(coastal.get(sea_tid, ()), key=lambda t: t["id"])
+        for index, conv in enumerate(tiles[sea_tid].convoys):
+            resources = _resources_to_dict(conv.resources)
+            if conv.country_id in countries and any(resources.values()):
+                targets.append({
+                    "id": f"convoy:{conv.country_id}:{index}", "kind": "convoy",
+                    "owner": conv.country_id, "label": f"{conv.country_id}护航舰队", "resources": resources,
+                })
+
+        # Older saves keyed resolved ocean convoys by owner rather than cluster.
+        targets = [t for t in targets if f"{sea_tid}:{t['id']}" not in done
+                   and not (t["kind"] == "convoy" and f"{sea_tid}:{t['owner']}" in done)]
+        commands = []
+        for cid, uid, unit, count in forces:
+            options = [t["id"] for t in targets if are_enemies(cid, t["owner"], pact_active=pact_active)]
+            if not options:
+                continue
+            # A carrier air token represents one independent command per fighter.
+            for i in range(count if unit.is_carrier_air else 1):
+                key = f"{cid}:{uid}" + (f":{i + 1}" if unit.is_carrier_air else "")
+                commands.append({
+                    "id": key, "country_id": cid, "unit_id": uid, "unit_type": unit.unit_type.value,
+                    "carrier_fighter": i + 1 if unit.is_carrier_air else 0,
+                    "dice_count": 1 if unit.is_carrier_air else count, "target_ids": options,
+                })
+        if not commands:
+            continue
+        eligible = {target for cmd in commands for target in cmd["target_ids"]}
+        targets = [t for t in targets if t["id"] in eligible]
+        raids.append({
+            "sea_tile_id": sea_tid,
+            "raiding_side": "axis" if commands[0]["country_id"] in AXIS_COUNTRIES else "allies",
+            "raider_countries": sorted({cmd["country_id"] for cmd in commands}),
+            "target_countries": sorted({t["owner"] for t in targets}),
+            "dice_count": sum(cmd["dice_count"] for cmd in commands),
+            "commands": commands,
+            "targets": targets,
+        })
     return raids

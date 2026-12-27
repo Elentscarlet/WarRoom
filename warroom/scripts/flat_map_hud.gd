@@ -1101,7 +1101,7 @@ func _on_match_state_updated(state: Dictionary) -> void:
 			_bid_round_label.text = "战略出价：轮次 #%d |" % int(state.get("round_number", 1))
 		_refresh_orders_list()
 	if not _map.game_winner.is_empty():
-		for key in ["SurrenderVote", "NeutralPicker", "TerritoryPicker", "BreakPactConfirm", "RejoinPicker"]:
+		for key in ["SurrenderVote", "NeutralPicker", "TerritoryPicker", "RaidPicker", "BreakPactConfirm", "RejoinPicker"]:
 			_close_choice(key)
 		if _battle_board.visible:
 			_battle_board.close_board()
@@ -1587,9 +1587,75 @@ func _show_break_pact_confirm() -> void:
 	, 100, 13)
 
 
+func _show_raid_picker(raid: Dictionary) -> void:
+	_close_choice("RaidPicker")
+	var sea := str(raid["sea_tile_id"])
+	var box := _choice_panel("RaidPicker", "%s · 分配袭击目标" % sea)
+	get_node("RaidPicker").set_meta("raid", raid)
+	box.add_child(_label("每支指挥部选择一个目标，攻击同一船队的骰子合并投掷。", 13, TEXT_COLOR))
+	var labels := {}
+	for target in raid["targets"]:
+		var owner := str(target["owner"])
+		var res: Dictionary = target["resources"]
+		labels[target["id"]] = "%s · %s  油%d 钢%d 民%d" % [
+			target["label"], UNIT_SYMBOLS.COUNTRY_NAMES.get(owner, owner),
+			res["oil"], res["iron"], res["osr"]]
+	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.custom_minimum_size = Vector2(480, minf(340, 46 * raid["commands"].size()))
+	box.add_child(scroll)
+	var rows := VBoxContainer.new()
+	rows.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(rows)
+	var picks := {}
+	for command in raid["commands"]:
+		var row := HBoxContainer.new()
+		rows.add_child(row)
+		var fighter := int(command["carrier_fighter"])
+		var kind := "舰队" if command["unit_type"] == "navy" else "空军"
+		if fighter > 0:
+			kind = "舰载机 #%d" % fighter
+		var title := _label("%s%s %s · %d骰" % [
+			command["country_id"], command["unit_id"], kind, command["dice_count"]], 13, TEXT_COLOR)
+		title.custom_minimum_size.x = 174
+		row.add_child(title)
+		var pick := OptionButton.new()
+		pick.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		pick.custom_minimum_size.y = 36
+		pick.add_theme_font_size_override("font_size", 13)
+		row.add_child(pick)
+		for key in command["target_ids"]:
+			pick.add_item(labels[key])
+			pick.set_item_metadata(pick.item_count - 1, key)
+		pick.disabled = pick.item_count == 1
+		pick.select(picks.size() % pick.item_count)
+		picks[command["id"]] = pick
+	var actions := HBoxContainer.new()
+	box.add_child(actions)
+	var cancel := Button.new()
+	cancel.text = "取消"
+	cancel.pressed.connect(func() -> void: _close_choice("RaidPicker"))
+	actions.add_child(cancel)
+	var confirm := Button.new()
+	confirm.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	confirm.text = "确认分配并投骰"
+	confirm.pressed.connect(func() -> void:
+		var assignments := {}
+		for key in picks:
+			var option: OptionButton = picks[key]
+			assignments[key] = option.get_item_metadata(option.selected)
+		_close_choice("RaidPicker")
+		_map.execute_sea_raid(sea, assignments)
+	)
+	actions.add_child(confirm)
+
+
 func _refresh_orders_list() -> void:
 	if _orders_list == null or _map == null:
 		return
+	var raid_picker := get_node_or_null("RaidPicker")
+	if raid_picker != null and not _map.pending_sea_raids.has(raid_picker.get_meta("raid")):
+		_close_choice("RaidPicker")
 	_break_pact_button.visible = _map.can_break_pact()
 	var dialog := get_node_or_null("BreakPactConfirm")
 	if dialog != null and (not _break_pact_button.visible or dialog.get_meta("country_id") != _map.selected_country_id):
@@ -1692,14 +1758,18 @@ func _refresh_orders_list() -> void:
 				rrow.add_child(rlbl)
 				if is_attacker:
 					var rbtn := Button.new()
-					rbtn.text = "发起袭击"
+					var choose_targets: bool = tgts.size() > 1 and not r.get("commands", []).is_empty()
+					rbtn.text = "分配目标" if choose_targets else "发起袭击"
 					rbtn.custom_minimum_size = Vector2(68.0, 22.0)
 					rbtn.add_theme_font_size_override("font_size", 11)
 					rbtn.add_theme_color_override("font_color", Color("ffd43b"))
 					rbtn.pressed.connect(func() -> void:
 						if _sfx != null:
 							_sfx.play("sub_attack")
-						_map.execute_sea_raid(s_tid)
+						if choose_targets:
+							_show_raid_picker(r)
+						else:
+							_map.execute_sea_raid(s_tid)
 					)
 					rrow.add_child(rbtn)
 				else:
@@ -1851,7 +1921,7 @@ func _refresh_orders_list() -> void:
 			_orders_title.text = "%s · 移动指令 (%d)" % [my_cname, orders.size()]
 			_orders_title.add_theme_color_override("font_color", TITLE_COLOR)
 		else:
-			_orders_title.text = "%s 移动中 (%d) · 等待" % [active_cname, orders.size()]
+			_orders_title.text = "%s 移动中 · 等待" % active_cname
 			_orders_title.add_theme_color_override("font_color", MUTED_COLOR)
 		_orders_title.modulate = Color.WHITE
 		_orders_list.modulate = Color.WHITE if is_my_turn else Color(0.75, 0.78, 0.82, 0.72)
@@ -1881,6 +1951,7 @@ func _refresh_orders_list() -> void:
 				var sel_uid: String = str(sel_u.get("id", ""))
 				var sel_tid: String = str(sel_u.get("tile_id", ""))
 				var stay_btn := Button.new()
+				stay_btn.disabled = _map.has_planning_order(sel_uid)
 				stay_btn.text = "%s%s 走原地（%s → %s）" % [
 					sel_uid,
 					str(UNIT_TYPE_SUFFIXES.get(sel_type, "")),
@@ -2040,6 +2111,8 @@ func _on_match_error(message: String) -> void:
 			_country_picker_error_label.text = message
 			_country_picker_error_label.visible = true
 		_show_save_toast(message, true)
+	elif _map.current_phase == "PLANNING" and _map.pending_turn_order_country.is_empty():
+		_show_save_toast(message, true)
 	if _turn_order_title != null:
 		_turn_order_title.text = message
 
@@ -2143,15 +2216,8 @@ func _get_country_phase_status(cid: String) -> Dictionary:
 				"tip": "已选定行动顺位" if picked else ("正在选择顺位" if is_picking else "等待选择顺位"),
 			}
 		"MOVEMENT":
-			var states_v: Variant = (_map.movement_order_states as Dictionary).get(cid, [])
-			var states_arr: Array = states_v if states_v is Array else []
-			var has_pending: bool = false
-			for s in states_arr:
-				if str(s) == "pending":
-					has_pending = true
-					break
-			var is_acting: bool = (str(_map.active_movement_country) == cid) and has_pending
-			var done_mv: bool = not has_pending
+			var is_acting: bool = str(_map.active_movement_country) == cid
+			var done_mv: bool = _map.completed_movement_countries.has(cid)
 			return {
 				"show": true,
 				"done": done_mv,
@@ -2888,7 +2954,7 @@ func _add_top_strip(parent: VBoxContainer) -> void:
 
 	_round_orders_btn = Button.new()
 	_round_orders_btn.text = "指令 (0)"
-	_round_orders_btn.tooltip_text = "回看本轮各国战略指令、石油竞价与执行状态"
+	_round_orders_btn.tooltip_text = "回看本轮已完成移动的国家指令与竞价"
 	_round_orders_btn.custom_minimum_size = Vector2(78.0, 24.0)
 	_round_orders_btn.add_theme_font_size_override("font_size", 11)
 	_round_orders_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
@@ -3198,60 +3264,11 @@ func _format_tile_short(tid: String) -> String:
 	return tid
 
 
-func _round_orders_country_sequence() -> Array[String]:
-	var seq: Array[String] = []
-	var seen: Dictionary = {}
-	if _map == null:
-		return seq
-	for slot in _map.turn_order:
-		if slot != null:
-			var cid: String = str(slot)
-			if not cid.is_empty() and not seen.has(cid):
-				seq.append(cid)
-				seen[cid] = true
-	var sel_cid: String = str(_map.selected_country_id)
-	if not sel_cid.is_empty() and not seen.has(sel_cid):
-		seq.append(sel_cid)
-		seen[sel_cid] = true
-	var all_stock: Dictionary = _map.get_all_country_stockpiles()
-	for k in all_stock.keys():
-		var cid: String = str(k)
-		if not seen.has(cid):
-			seq.append(cid)
-			seen[cid] = true
-	for k in _map.server_planning_orders.keys():
-		var cid: String = str(k)
-		if not seen.has(cid):
-			seq.append(cid)
-			seen[cid] = true
-	return seq
-
-
-func _is_country_orders_hidden(cid: String) -> bool:
-	if _map == null:
-		return false
-	if str(_map.current_phase) != "PLANNING":
-		return false
-	if not str(_map.pending_turn_order_country).is_empty():
-		return false
-	if not (_map.is_multiplayer_match or _map.solo_ai):
-		return false
-	if cid == str(_map.selected_country_id):
-		return false
-	return not _map.owned_country_ids.has(cid)
-
-
 func _orders_for_review(cid: String) -> Array:
-	if _map == null or _is_country_orders_hidden(cid):
+	if _map == null or not _map.completed_movement_countries.has(cid):
 		return []
-	if str(_map.current_phase) == "PLANNING" and not _map.is_country_planning_confirmed(cid):
-		return _map.get_country_planning_orders(cid)
-	var srv: Variant = _map.server_planning_orders.get(cid, [])
-	if srv is Array and not (srv as Array).is_empty():
-		return srv as Array
-	if str(_map.current_phase) == "PLANNING":
-		return _map.get_country_planning_orders(cid)
-	return []
+	var orders: Variant = _map.server_planning_orders.get(cid, [])
+	return orders if orders is Array else []
 
 
 func _find_movement_log_entry(cid: String, order_index: int) -> Dictionary:
@@ -3271,14 +3288,14 @@ func _refresh_round_orders() -> void:
 	var cur_round: int = maxi(1, int(_map.current_round))
 	var phase_key: String = str(_map.current_phase)
 	var phase_zh: String = str(PHASE_LABELS.get(phase_key, phase_key))
-	var countries: Array[String] = _round_orders_country_sequence()
+	var countries: Array = _map.completed_movement_countries
 	var total_visible_orders: int = 0
 	for cid in countries:
 		total_visible_orders += _orders_for_review(cid).size()
 
 	if _round_orders_btn != null:
 		_round_orders_btn.text = "指令 (%d)" % total_visible_orders
-		_round_orders_btn.tooltip_text = "第 %d 轮（%s）· 点击回看本轮各国指令与执行状态" % [cur_round, phase_zh]
+		_round_orders_btn.tooltip_text = "第 %d 轮（%s）· 各国完成移动后公开指令" % [cur_round, phase_zh]
 	if _round_orders_title != null:
 		_round_orders_title.text = "第 %d 轮 · 本轮指令（%s）" % [cur_round, phase_zh]
 	if _round_orders_tab_all != null:
@@ -3354,24 +3371,12 @@ func _refresh_round_orders() -> void:
 		if turn_pos >= 0:
 			chdr.add_child(_label("第%d顺位" % (turn_pos + 1), 11, Color("74c0fc")))
 
-		var hidden: bool = _is_country_orders_hidden(cid)
-		var confirmed: bool = _map.is_country_planning_confirmed(cid)
-		if hidden:
-			var sec_text: String = "已确认（待公开）" if confirmed else "规划中…"
-			chdr.add_child(_label(sec_text, 11, MUTED_COLOR))
-		elif _map.planning_bids.has(cid):
+		if _map.planning_bids.has(cid):
 			var bid_val: int = int(_map.planning_bids[cid])
 			chdr.add_child(_label("石油竞价: %d" % bid_val, 11, Color("ffd43b")))
-		elif phase_key == "PLANNING":
-			chdr.add_child(_label("草稿（未确认）", 11, MUTED_COLOR))
 
 		var orders: Array = _orders_for_review(cid)
-		if not hidden:
-			chdr.add_child(_label("共 %d 条" % orders.size(), 11, MUTED_COLOR))
-
-		if hidden:
-			cv.add_child(_label("战略规划阶段，全员确认后自动公开该国指令与竞价。", 12, MUTED_COLOR))
-			continue
+		chdr.add_child(_label("共 %d 条" % orders.size(), 11, MUTED_COLOR))
 		if orders.is_empty():
 			cv.add_child(_label("本轮无移动指令。", 12, MUTED_COLOR))
 			continue
@@ -3453,7 +3458,7 @@ func _refresh_round_orders() -> void:
 			cv.add_child(row_btn)
 
 	if shown_count == 0:
-		_round_orders_list.add_child(_label("暂无可显示的本轮指令。", 12, MUTED_COLOR))
+		_round_orders_list.add_child(_label("各国完成本轮移动后，指令将在这里公开。", 12, MUTED_COLOR))
 
 
 func _format_report_troop_map(troop_map: Dictionary) -> String:
@@ -5451,7 +5456,7 @@ func _render_production_panel() -> void:
 		_apply_phase_confirm_button("确认生产", "所有玩家确认后扣除资源并进入下一轮")
 
 	# Neutral trade section (once per round before confirming production)
-	if not is_locked:
+	if not is_locked and _map.neutral_trade_enabled:
 		var traded: bool = _map.round_traded_countries.has(cid)
 		if cid == "CHN":
 			_orders_list.add_child(_label("中立国贸易：中国不可进行贸易", 11, MUTED_COLOR))

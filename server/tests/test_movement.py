@@ -63,6 +63,75 @@ def _make_engine(
 
 
 class MovementPhaseTests(unittest.TestCase):
+    def test_orders_revealed_only_after_country_finishes(self):
+        engine = GameEngine.from_scenario({"GER": "p1", "SOV": "p2"}, OfficerAssignments("p1"))
+        engine.settle_economy("p1", expected_round=1)
+        first = {"unit_id": "01", "to_tile_id": "G1"}
+        duplicate = {"unit_id": "01", "to_tile_id": "G9", "country_id": "SOV"}
+        other = {"unit_id": "02", "to_tile_id": "G2"}
+        engine.submit_planning("GER", 1, [first, duplicate, other])
+        state = engine.submit_planning("SOV", 0, [duplicate])
+        self.assertEqual(state.planning_orders, {"GER": [first, other], "SOV": [duplicate]})
+        view = state.to_snapshot("p2")
+        self.assertEqual(view["planning_bids"]["GER"], 1)
+        self.assertEqual(view["planning_orders"], {"GER": [], "SOV": [duplicate]})
+        self.assertEqual(view["completed_movement_countries"], [])
+        engine.pick_turn_order_slot("p1", "GER", 0)
+        engine.pick_turn_order_slot("p1", "SOV", 1)
+        state = engine.skip_movement_order("p1", "GER", 1)
+        self.assertEqual(state.to_snapshot("p1")["planning_orders"]["GER"], [first, other])
+        view = state.to_snapshot("p2")
+        self.assertEqual(view["completed_movement_countries"], [])
+        self.assertFalse(view["planning_orders"]["GER"])
+        self.assertNotIn("GER", view["movement_order_states"])
+        self.assertFalse(view["movement_log"])
+        self.assertFalse(view["movement_pin_info"])
+        state = engine.skip_movement_order("p1", "GER", 0)
+        view = state.to_snapshot("observer")
+        self.assertEqual(view["completed_movement_countries"], ["GER"])
+        self.assertEqual(view["planning_orders"], {"GER": [first, other], "SOV": []})
+        self.assertEqual(len(view["movement_log"]), 2)
+        state = engine.skip_movement_order("p1", "SOV", 0)
+        self.assertEqual(state.to_snapshot("p1")["completed_movement_countries"], ["GER", "SOV"])
+        self.assertEqual(state.to_snapshot("p1")["planning_orders"]["SOV"], [duplicate])
+
+    def test_legacy_duplicate_cannot_move_even_if_first_is_skipped_or_invalid(self):
+        tiles = {"A": _make_tile("A", ["B"]), "B": _make_tile("B", ["A"])}
+        units = {("GER", "01"): Unit("01", "A", UnitType.ARMY, {"inf": 1}, False)}
+        orders = {"GER": [{"unit_id": "01", "to_tile_id": tid} for tid in ("A", "B")]}
+        for action in ("second_first", "skipped", "invalid", "batch"):
+            with self.subTest(action=action):
+                engine = _make_engine(tiles, units, {}, ("GER", "SOV"), orders)
+                if action == "batch":
+                    state = engine.resolve_movement("p1", expected_round=1)
+                else:
+                    if action == "skipped":
+                        engine.skip_movement_order("p1", "GER", 0)
+                    elif action == "invalid":
+                        engine.execute_movement_order("p1", "GER", 0)
+                    state = engine.execute_movement_order("p1", "GER", 1)
+                self.assertEqual(state.units["GER", "01"].tile_id, "A")
+                self.assertEqual(state.movement_log[-1]["status"], "invalid")
+                self.assertEqual(state.movement_log[-1]["order_index"], 1)
+
+    def test_neutral_trade_only_in_global_war(self):
+        tiles = {"A": _make_tile("A", ["N"]), "N": replace(_make_tile("N", ["A"]), trade_resource="oil")}
+        state = _make_engine(tiles, {}, {}, ("GER", "SOV"), {}, {"GER": ["A"]}).state
+        state = replace(state, round_state=replace(state.round_state, phase=Phase.PRODUCTION),
+                        countries={**state.countries, "GER": replace(state.countries["GER"], stockpile=Resources(0, 3, 0))})
+        for scenario in ("eastern_front", "war_in_the_pacific", "war_in_europe"):
+            engine = GameEngine(replace(state, scenario_id=scenario))
+            before = engine.state
+            self.assertEqual(before.to_snapshot("p1")["available_trades"], {})
+            with self.assertRaisesRegex(ValueError, "全球"):
+                engine.execute_trade("GER", "N", "iron")
+            self.assertIs(engine.state, before)
+        engine = GameEngine(replace(state, scenario_id="global_war"))
+        self.assertEqual(engine.state.to_snapshot("p1")["available_trades"]["GER"][0]["tile_id"], "N")
+        traded = engine.execute_trade("GER", "N", "iron")
+        self.assertEqual(traded.countries["GER"].stockpile, Resources(2, 0, 0))
+        self.assertFalse(traded.to_snapshot("p1")["available_trades"]["GER"])
+
     def test_turn_order_and_top_to_bottom_execution(self):
         tiles = {
             "L1": _make_tile("L1", ["L2"]),

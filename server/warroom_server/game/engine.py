@@ -31,6 +31,7 @@ from .movement import (
     neutral_candidates,
     are_enemies as _are_enemies,
     dispatch_carrier_aircraft as _dispatch_carrier_aircraft,
+    duplicate_order_indices,
     execute_movement_order as _execute_movement_order,
     finish_carrier_phase as _finish_carrier_phase,
     next_active_movement_index as _next_active_movement_index,
@@ -71,7 +72,22 @@ from .refit import (
     merge_units as _merge_units,
     split_unit as _split_unit,
 )
-from .state import MatchState
+from .state import MatchState, contested_seas
+
+
+def _roll_convoy_raid(dice_count: int, resources: dict[str, int], stock: Resources):
+    """One roll per cluster, with duplicate hits capped even across batches."""
+    faces = ["yellow"] * 4 + ["blue"] * 3 + ["green"] * 2 + ["red", "white", "black"]
+    rolled = Counter()
+    for start in range(0, dice_count, 10):
+        rolled.update(choice(faces) for _ in range(min(10, dice_count - start)))
+    colors = {"oil": "red", "iron": "blue", "osr": "yellow"}
+    caps = {k: min(resources[k], getattr(stock, k)) for k in colors}
+    hits = {k for k, color in colors.items() if rolled[color]}
+    # Each black die can sink one additional color in this cluster only.
+    unhit = sorted((k for k in colors if k not in hits), key=caps.get, reverse=True)
+    hits.update(unhit[:rolled["black"]])
+    return rolled, {k: caps[k] if k in hits else 0 for k in colors}
 
 
 def _with_report_losses(report: dict) -> dict:
@@ -262,6 +278,10 @@ class GameEngine:
             tiles=result.tiles,
             units=result.units,
             movement_log=result.movement_log,
+            combat_start_contested_sea_tiles=(
+                contested_seas(result.tiles, result.units, self._state.pact_active)
+                if result.round_state.phase == Phase.COMBAT else ()
+            ),
             round_neutral_defense_units=(*self._state.round_neutral_defense_units, *result.neutral_defense_units),
             movement_turn_index=len(self._state.turn_order),
             carrier_pending_fleets=pending_carrier,
@@ -357,7 +377,7 @@ class GameEngine:
             next_tiles = _update_conflict_markers(
                 next_tiles, updated_units, updated_countries, pact_active=self._state.pact_active
             )
-            contested_sea = tuple(sorted(tid for tid, t in next_tiles.items() if t.is_sea and t.in_conflict))
+            contested_sea = contested_seas(next_tiles, updated_units, self._state.pact_active)
         else:
             contested_sea = self._state.combat_start_contested_sea_tiles
         self._state = replace(
@@ -837,135 +857,81 @@ class GameEngine:
         )
         return self._state
 
-    def execute_sea_raid(self, sea_tile_id: str, target_owner: str | None = None) -> MatchState:
+    def execute_sea_raid(
+        self, sea_tile_id: str, target_owner: str | None = None, *,
+        assignments: dict[str, str] | None = None,
+    ) -> MatchState:
         if self._state.round_state.phase != Phase.COMBAT:
             raise ValueError("Sea raids can only be executed during COMBAT phase.")
-        pending = self._state._compute_pending_sea_raids()
-        raid = next((r for r in pending if r["sea_tile_id"] == sea_tile_id), None)
+        raid = next((r for r in self._state._compute_pending_sea_raids()
+                     if r["sea_tile_id"] == sea_tile_id), None)
         if raid is None:
             raise ValueError(f"No pending sea raid on {sea_tile_id!r}.")
-        targets = (
-            [t for t in raid["targets"] if str(t["owner"]) == target_owner]
-            if target_owner is not None
-            else list(raid["targets"])
-        )
-        if not targets:
-            raise ValueError(f"No pending convoy target {target_owner!r} on {sea_tile_id!r}.")
 
-        faces = (
-            ["yellow"] * 4
-            + ["blue"] * 3
-            + ["green"] * 2
-            + ["red"]
-            + ["white"]
-            + ["black"]
-        )
-        rolled = {"yellow": 0, "blue": 0, "green": 0, "red": 0, "white": 0, "black": 0}
-        rem_dice = max(0, int(raid["dice_count"]))
-        while rem_dice > 0:
-            batch = min(10, rem_dice)
-            for _ in range(batch):
-                rolled[choice(faces)] += 1
-            rem_dice -= batch
+        # Resolve the entire sea in one transaction. Validate every command before rolling.
+        commands = raid["commands"]
+        targets = {t["id"]: t for t in raid["targets"]}
+        if target_owner is not None:
+            matches = [key for key, t in targets.items() if t["owner"] == target_owner]
+            if assignments is not None or len(matches) != 1:
+                raise ValueError("Choose a specific convoy for each command.")
+            assignments = {cmd["id"]: matches[0] for cmd in commands}
+        if assignments is None:
+            # AI and pre-allocation clients: spread commands across available clusters.
+            assignments = {}
+            load = Counter()
+            for cmd in commands:
+                key = min(cmd["target_ids"], key=lambda k: (load[k], -sum(targets[k]["resources"].values())))
+                assignments[cmd["id"]] = key
+                load[key] += cmd["dice_count"]
+        if not isinstance(assignments, dict) or set(assignments) != {cmd["id"] for cmd in commands}:
+            raise ValueError("Assign exactly one convoy to every raiding command.")
+        groups = {}
+        for cmd in commands:
+            key = assignments[cmd["id"]]
+            if not isinstance(key, str) or key not in cmd["target_ids"]:
+                raise ValueError("Invalid or stale convoy target.")
+            groups.setdefault(key, []).append(cmd)
 
-        next_countries = dict(self._state.countries)
-        losses_by_owner: dict[str, dict[str, int]] = {}
+        countries = dict(self._state.countries)
+        reports = []
+        completed = []
+        for key, group in groups.items():
+            target = targets[key]
+            owner = target["owner"]
+            dice_count = sum(cmd["dice_count"] for cmd in group)
+            rolled, loss = _roll_convoy_raid(dice_count, target["resources"], countries[owner].stockpile)
+            country = countries[owner]
+            if any(loss.values()):
+                countries[owner] = replace(country, stockpile=Resources(
+                    **{k: getattr(country.stockpile, k) - n for k, n in loss.items()}
+                ))
+            raiders = sorted({cmd["country_id"] for cmd in group})
+            roll_str = " ".join(
+                f"{label}{rolled[c]}" for c, label in (
+                    ("yellow", "黄"), ("blue", "蓝"), ("green", "绿"),
+                    ("red", "红"), ("white", "白"), ("black", "黑")
+                ) if rolled[c]
+            )
+            result = (f"{owner}[-{loss['oil']}油 -{loss['iron']}钢 -{loss['osr']}民]"
+                      if any(loss.values()) else "无资源损失")
+            reports.append({
+                "round": self._state.round_state.round_number, "tile_id": sea_tile_id, "stage": "袭击",
+                "participants": [*raiders, owner],
+                "summary": f"{target['label']} 投 {dice_count} 骰 [{roll_str}] → {result}",
+            })
+            completed.append({
+                "sea_tile_id": sea_tile_id, "raider_countries": raiders, "target_countries": [owner],
+                "dice_count": dice_count, "targets": [target], "command_ids": [cmd["id"] for cmd in group],
+                "losses_by_owner": {owner: loss} if any(loss.values()) else {}, "total_losses": loss,
+            })
 
-        for tgt in targets:
-            owner = str(tgt["owner"])
-            res = tgt["resources"]
-            country = next_countries.get(owner)
-            if country is None:
-                continue
-            sp = country.stockpile
-            hit_oil = rolled["red"] > 0
-            hit_iron = rolled["blue"] > 0
-            hit_osr = rolled["yellow"] > 0
-            rem_black = rolled["black"]
-            # Each black die covers one unhit convoy color with positive capacity
-            candidates = []
-            if not hit_oil and int(res["oil"]) > 0 and sp.oil > 0:
-                candidates.append(("oil", min(int(res["oil"]), sp.oil)))
-            if not hit_iron and int(res["iron"]) > 0 and sp.iron > 0:
-                candidates.append(("iron", min(int(res["iron"]), sp.iron)))
-            if not hit_osr and int(res["osr"]) > 0 and sp.osr > 0:
-                candidates.append(("osr", min(int(res["osr"]), sp.osr)))
-            candidates.sort(key=lambda x: x[1], reverse=True)
-            for rk, _ in candidates[:rem_black]:
-                if rk == "oil":
-                    hit_oil = True
-                elif rk == "iron":
-                    hit_iron = True
-                elif rk == "osr":
-                    hit_osr = True
-            loss_oil = min(int(res["oil"]), sp.oil) if hit_oil else 0
-            loss_iron = min(int(res["iron"]), sp.iron) if hit_iron else 0
-            loss_osr = min(int(res["osr"]), sp.osr) if hit_osr else 0
-            if loss_oil + loss_iron + loss_osr > 0:
-                next_countries[owner] = replace(
-                    country,
-                    stockpile=Resources(
-                        oil=sp.oil - loss_oil,
-                        iron=sp.iron - loss_iron,
-                        osr=sp.osr - loss_osr,
-                    ),
-                )
-                lo = losses_by_owner.setdefault(owner, {"oil": 0, "iron": 0, "osr": 0})
-                lo["oil"] += loss_oil
-                lo["iron"] += loss_iron
-                lo["osr"] += loss_osr
-
-        roll_str = " ".join(
-            f"{lbl}{rolled[c]}"
-            for c, lbl in (("yellow", "黄"), ("blue", "蓝"), ("green", "绿"), ("red", "红"), ("white", "白"), ("black", "黑"))
-            if rolled[c] > 0
-        ) or "无"
-        loss_parts = [
-            f"{cid}[-{d['oil']}油 -{d['iron']}钢 -{d['osr']}民]"
-            for cid, d in losses_by_owner.items()
-        ]
-        summary = f"投 {raid['dice_count']} 骰 [{roll_str}] → " + ("，".join(loss_parts) if loss_parts else "无资源损失")
-        raid_participants: list[str] = []
-        for cid in (*raid.get("raider_countries", []), *raid.get("target_countries", [])):
-            if cid not in raid_participants:
-                raid_participants.append(cid)
-        report = {
-            "round": self._state.round_state.round_number,
-            "tile_id": sea_tile_id,
-            "stage": "袭击",
-            "participants": raid_participants,
-            "summary": summary,
-        }
-        total_losses = {
-            "oil": sum(d["oil"] for d in losses_by_owner.values()),
-            "iron": sum(d["iron"] for d in losses_by_owner.values()),
-            "osr": sum(d["osr"] for d in losses_by_owner.values()),
-        }
-        completed_entry = {
-            "sea_tile_id": sea_tile_id,
-            "raider_countries": list(raid.get("raider_countries", [])),
-            "target_countries": list(raid.get("target_countries", [])),
-            "dice_count": int(raid["dice_count"]),
-            "targets": list(raid["targets"]),
-            "losses_by_owner": losses_by_owner,
-            "total_losses": total_losses,
-        }
-
-        new_raided_targets = (*self._state.raided_sea_targets, *(f"{sea_tile_id}:{t['owner']}" for t in targets))
-        remaining_after = [t for t in raid["targets"] if f"{sea_tile_id}:{t['owner']}" not in new_raided_targets]
-        new_raided_tiles = (
-            (*self._state.raided_sea_tiles, sea_tile_id)
-            if not remaining_after
-            else self._state.raided_sea_tiles
-        )
         self._state = replace(
-            self._state,
-            version=self._state.version + 1,
-            countries=next_countries,
-            raided_sea_tiles=new_raided_tiles,
-            raided_sea_targets=new_raided_targets,
-            completed_sea_raids=(*self._state.completed_sea_raids, completed_entry),
-            battle_reports=(*self._state.battle_reports, report),
+            self._state, version=self._state.version + 1, countries=countries,
+            raided_sea_tiles=(*self._state.raided_sea_tiles, sea_tile_id),
+            raided_sea_targets=(*self._state.raided_sea_targets, *(f"{sea_tile_id}:{k}" for k in groups)),
+            completed_sea_raids=(*self._state.completed_sea_raids, *completed),
+            battle_reports=(*self._state.battle_reports, *reports),
         )
         return self._state
 
@@ -1474,6 +1440,8 @@ class GameEngine:
     def execute_trade(
         self, country_id: str, neutral_tile_id: str, give_resource: str
     ) -> MatchState:
+        if self._state.scenario_id != "global_war":
+            raise ValueError("仅全球战争模式允许中立国贸易。")
         if self._state.production_assigning:
             raise ValueError("Trade must be declared before production assignment.")
         next_countries, next_traded = _execute_trade(
@@ -2080,7 +2048,7 @@ class GameEngine:
             else self._state.tiles
         )
         contested_sea = (
-            tuple(sorted(tid for tid, t in next_tiles.items() if t.is_sea and t.in_conflict))
+            contested_seas(next_tiles, self._state.units, self._state.pact_active)
             if next_round_state.phase == Phase.COMBAT
             else self._state.combat_start_contested_sea_tiles
         )
@@ -2157,9 +2125,7 @@ class GameEngine:
             self._state.countries,
             pact_active=self._state.pact_active,
         )
-        contested_sea = tuple(
-            sorted(tid for tid, t in updated_tiles.items() if t.is_sea and t.in_conflict)
-        )
+        contested_sea = contested_seas(updated_tiles, self._state.units, self._state.pact_active)
         self._state = replace(
             self._state,
             air_actions=(),
@@ -2220,6 +2186,10 @@ class GameEngine:
             raise ValueError(f"{country_id} cannot spend Oil to bid.")
         if oil_bid > country.stockpile.oil:
             raise ValueError(f"Insufficient oil to bid {oil_bid} (have {country.stockpile.oil}).")
+        if any(not isinstance(order, dict) for order in orders):
+            raise ValueError("Invalid planning order.")
+        duplicates = duplicate_order_indices(orders)
+        orders = [order for i, order in enumerate(orders) if i not in duplicates]
         max_orders = country.max_planning_orders
         if len(orders) > max_orders:
             raise ValueError(f"Planning orders exceed limit ({max_orders}).")
@@ -2227,7 +2197,7 @@ class GameEngine:
         bids = dict(self._state.planning_bids)
         bids[country_id] = oil_bid
         all_orders = dict(self._state.planning_orders)
-        all_orders[country_id] = list(orders)
+        all_orders[country_id] = orders
 
         picker_queue: tuple[str, ...] = ()
         turn_order = tuple(None for _ in self._state.countries)
@@ -2346,7 +2316,7 @@ class GameEngine:
             else self._state.tiles
         )
         contested_sea = (
-            tuple(sorted(tid for tid, t in next_tiles.items() if t.is_sea and t.in_conflict))
+            contested_seas(next_tiles, next_units, self._state.pact_active)
             if next_round_state.phase == Phase.COMBAT
             else self._state.combat_start_contested_sea_tiles
         )

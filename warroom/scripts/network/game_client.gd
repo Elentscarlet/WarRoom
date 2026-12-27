@@ -445,11 +445,11 @@ func append_battle_report(report: Dictionary) -> void:
 	})
 
 
-func execute_sea_raid(sea_tile_id: String) -> void:
-	_send_or_queue({
-		"type": "execute_sea_raid",
-		"sea_tile_id": sea_tile_id,
-	})
+func execute_sea_raid(sea_tile_id: String, assignments: Dictionary = {}) -> void:
+	var payload := {"type": "execute_sea_raid", "sea_tile_id": sea_tile_id}
+	if not assignments.is_empty():
+		payload["assignments"] = assignments
+	_send_or_queue(payload)
 
 
 func undo_air_action(country_id: String, unit_id: String) -> void:

@@ -427,7 +427,7 @@ class CombatSessionP0Tests(unittest.TestCase):
         ship = next(unit for (cid, _), unit in eng.state.units.items() if cid == "GER")
         self.assertEqual(ship.tile_id, port.sea_tile)
 
-    def test_p1_2_convoy_raid_unique_colors_and_a5_empty(self):
+    def test_convoy_raid_unique_colors_and_a5_coastal_targets(self):
         officers = self.setup.round_state.officers
         eng = GameEngine.from_scenario(
             {cid: "p1" for cid in self.countries},
@@ -438,7 +438,7 @@ class CombatSessionP0Tests(unittest.TestCase):
             eng._state,
             round_state=eng._state.round_state.advance("p1", expected_round=1, expected_phase=Phase.ECONOMY),
         )
-        # Put UK air in A-5 (no convoys) and GER SS in A-8 (UK convoy: oil=1, iron=1, osr=1)
+        # Put UK air in A-5 (German coastal convoys) and GER SS in A-8 (UK convoy: oil=1, iron=1, osr=1)
         eng._state = replace(
             eng._state,
             round_state=replace(eng._state.round_state, phase=Phase.COMBAT),
@@ -453,7 +453,9 @@ class CombatSessionP0Tests(unittest.TestCase):
         )
         raids = eng._state._compute_pending_sea_raids()
         raid_tids = [r["sea_tile_id"] for r in raids]
-        self.assertNotIn("A-5", raid_tids)
+        a5 = next(r for r in raids if r["sea_tile_id"] == "A-5")
+        self.assertEqual({t["id"] for t in a5["targets"]}, {"port:G1", "port:G9"})
+        self.assertEqual(a5["raider_countries"], ["UK"])
         self.assertIn("A-8", raid_tids)
 
         # In A-8 with UK convoy (osr=1), rolling two yellows still deducts at most 1 osr

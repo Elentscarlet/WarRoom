@@ -60,6 +60,8 @@ class GameplayRecoveryTests(unittest.TestCase):
                 tiles["R2"] = replace(tiles["R2"], neighbor_ids=[target])
                 tiles[target] = replace(tiles[target], neighbor_ids=["R2"], in_conflict=True, conflict_flipped=True)
                 engine = GameEngine(replace(state, tiles=tiles, units=units))
+                for raid in engine.state._compute_pending_sea_raids():
+                    engine.execute_sea_raid(raid["sea_tile_id"])
                 refit = engine.finish_combat_phase("p")
                 self.assertIn(key, refit.units)
                 pending = refit.to_snapshot()["refit_pending_air"]
