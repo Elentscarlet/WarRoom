@@ -1,13 +1,18 @@
 import random
+from collections import Counter
 from dataclasses import replace
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from rl.east_v3 import env as v3_env
+from rl.east_v3 import front, inference
+from server.warroom_server.ai import manager
 from server.warroom_server.ai.decision import Decision
 from server.warroom_server.game.engine import GameEngine
-from server.warroom_server.game.phases import OfficerAssignments
+from server.warroom_server.game.models import UnitType
+from server.warroom_server.game.phases import OfficerAssignments, Phase
 from server.warroom_server.scenarios import get_data_dir
 
 try:
@@ -42,6 +47,155 @@ class EastV3EnvAndMaskTests(unittest.TestCase):
                     self.assertEqual(len(res["orders"]), 1)
                     checked += 1
             self.assertGreater(checked, 10, f"{cid} should have rich legal moves on Round 1")
+
+    def test_force_advantage_and_concentrated_three_color_stacks(self):
+        even = Counter(inf=3, art=3, arm=2)
+        for main in front.GROUND:
+            concentrated = Counter(inf=1, art=1, arm=1)
+            concentrated[main] = 6
+            self.assertGreater(front._front_value(concentrated, even), front._front_value(even, even))
+            self.assertGreater(front.production_mix({"G1": concentrated}), front.production_mix({"G1": even}))
+        two = Counter(inf=4, arm=4)
+        self.assertGreater(front._front_value(Counter(inf=1, art=1, arm=6), two), front._front_value(two, two))
+        self.assertEqual(front._front_value(even, two), front._front_value(even + Counter(ftr=4), two))
+        stock = {"art": 4, "arm": 6, "inf": 4}
+        self.assertEqual(manager._army_reinforcement(stock, {}, 8), {"arm": 6, "art": 1, "inf": 1})
+        self.assertEqual(manager._army_reinforcement(stock, {"inf": 6}, 2), {"arm": 1, "art": 1})
+        # Reinforcing an existing 1+1+3 armor stack preserves armor as the main arm instead of diluting with inf.
+        self.assertEqual(
+            manager._army_reinforcement({"inf": 5, "arm": 2}, {"inf": 1, "art": 1, "arm": 3}, 2),
+            {"arm": 2},
+        )
+        # 1+1+N (arm main) > 1+1+N (inf main) > flat 3-color > 2-color > 1-color.
+        self.assertGreater(
+            front.stack_composition_score({"inf": 1, "art": 1, "arm": 5}),
+            front.stack_composition_score({"inf": 5, "art": 1, "arm": 1}),
+        )
+        self.assertGreater(
+            front.stack_composition_score({"inf": 1, "art": 1, "arm": 5}),
+            front.stack_composition_score({"inf": 3, "art": 2, "arm": 2}),
+        )
+        self.assertGreater(
+            front.stack_composition_score({"inf": 3, "art": 2, "arm": 2}),
+            front.stack_composition_score({"inf": 4, "arm": 3}),
+        )
+        # Battle tactics bonus strictly prefers force advantage + three colors + 1+1+N.
+        rep_11n = {"stage": "结算", "participating_units": {
+            "GER": {"inf": 1, "art": 1, "arm": 4},
+            "SOV": {"inf": 4, "art": 2},
+        }}
+        rep_even = {"stage": "结算", "participating_units": {
+            "GER": {"inf": 2, "art": 2, "arm": 2},
+            "SOV": {"inf": 4, "art": 2},
+        }}
+        rep_disadv = {"stage": "结算", "participating_units": {
+            "GER": {"inf": 6},
+            "SOV": {"inf": 1, "art": 1, "arm": 4},
+        }}
+        self.assertGreater(
+            front.battle_tactics_bonus(rep_11n, "GER", "SOV"),
+            front.battle_tactics_bonus(rep_even, "GER", "SOV"),
+        )
+        self.assertGreater(front.battle_tactics_bonus(rep_even, "GER", "SOV"), 0.0)
+        self.assertLess(front.battle_tactics_bonus(rep_disadv, "GER", "SOV"), 0.0)
+
+    def test_draft_accounts_for_pins_and_does_not_count_departing_troops(self):
+        s = self._planning_engine().state
+        plan = front.FrontPlan(s, "GER", "SOV")
+        self.assertEqual(plan.own["G8"], {"inf": 2, "art": 2, "arm": 1})
+        plan.commit("22", "R4", 3)
+        self.assertEqual(+plan.own["G8"], {"inf": 2})
+        self.assertEqual(+plan.own["R4"], {"art": 2, "arm": 1})
+        self.assertEqual(plan.enemy["R4"], {"inf": 4, "art": 2})
+        self.assertEqual(s.units["GER", "22"].tile_id, "G8")
+
+    def test_capture_and_air_raid_opportunities_with_live_weights(self):
+        s = self._planning_engine().state
+        for army in (False, True):
+            units = {k: u for k, u in s.units.items() if u.tile_id != "G6"
+                     and (army or k[0] != "SOV" or u.unit_type != UnitType.ARMY)}
+            st = replace(s, units=units, pending_deployments={"GER": {"G6": {"arm": 1, "bmr": 1}}})
+            dec = Decision(st, "SOV")
+            answer = inference.decide(dec, v32=True)
+            dec.submit(GameEngine(st), answer)
+            attackers = [units["SOV", order["unit_id"]] for order in answer["orders"]
+                         if order["to_tile_id"] == "G6"]
+            if army:
+                self.assertTrue(any(u.unit_type == UnitType.ARMY for u in attackers))
+            else:
+                self.assertTrue(any(u.strength.get("bmr") for u in attackers))
+            plan = front.FrontPlan(st, "SOV", "GER")
+            self.assertGreater(plan.score("11", "G6", 3), 0)
+            free_target = plan.score("11", "G6", 3)
+            plan.enemy["G6"]["ftr"] = 5
+            self.assertLess(plan.score("11", "G6", 3), free_target)
+            plan.enemy["G6"].clear()
+            plan.own["G6"]["bmr"] = 1
+            self.assertLess(plan.score("11", "G6", 3), free_target)
+
+    def test_bomb_if_unreachable_by_ground_and_preserve_builds_for_occupation(self):
+        s = self._planning_engine().state
+        builds = {"arm": 1, "bmr": 1}
+        for ground in (False, True):
+            units = {k: replace(u, tile_id="G6") for k, u in s.units.items()
+                     if k == ("SOV", "11") or (ground and k == ("SOV", "57"))}
+            st = replace(s, round_state=replace(s.round_state, phase=Phase.COMBAT),
+                         units=units, turn_order=("SOV", "GER"), pending_deployments={"GER": {"G6": builds}},
+                         tiles={**s.tiles, "G6": replace(s.tiles["G6"], in_conflict=True)})
+            defended = replace(st, units={**units, ("GER", "61"): replace(s.units["GER", "61"], strength={"inf": 1})})
+            answer = inference.decide(Decision(defended, "SOV", "G6"), v32=True)
+            self.assertEqual(answer["stances"]["bmr"], {"空地支援" if ground else "战略轰炸": 1})
+            eng = GameEngine(st)
+            eng.combat_open_session("G6")
+            with patch("server.warroom_server.game.combat_session.choice", return_value="green"):
+                manager.advance(eng, "SOV", adaptive=True)
+            report = eng.state.battle_reports[-1]
+            if ground:
+                self.assertEqual(report["captured_by"], "SOV")
+                self.assertEqual(eng.state.pending_deployments["SOV"]["G6"], builds)
+                self.assertFalse(report["bomb_casualties"])
+            else:
+                self.assertIsNone(report["captured_by"])
+                self.assertEqual(report["bomb_casualties"], {"GER": {"arm": 1}})
+                self.assertEqual(eng.state.pending_deployments["GER"]["G6"], {"bmr": 1})
+
+    def test_build_value_is_denied_by_bombing_and_transferred_on_capture(self):
+        state = self._planning_engine().state
+        site = {"G6": {"arm": 1}}
+        before = v3_env.board_score(replace(state, pending_deployments={"GER": site}), "SOV")
+        destroyed = v3_env.board_score(state, "SOV")
+        captured = v3_env.board_score(replace(state, pending_deployments={"SOV": site}), "SOV")
+        self.assertGreater(destroyed, before)
+        self.assertAlmostEqual(captured - before, 2 * (destroyed - before))
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch not on PYTHONPATH")
+    def test_tactical_preferences_match_between_live_play_and_ppo(self):
+        from rl.east_v3 import league
+
+        s = self._planning_engine().state
+        s = replace(s, pending_deployments={"GER": {"G6": {"arm": 2}}})
+        team = inference._team("SOV", True)
+        for level in ("strategy", "production"):
+            net = league.make_network(level)
+            net.load_state_dict({k: torch.from_numpy(v) for k, v in team[level].items()}, strict=False)
+            def choose(features):
+                result = inference.numpy_predict(team[level], features)
+                self.assertEqual(result, league.choose(net, [features], True)[0][0])
+                return result
+            if level == "strategy":
+                plan = v3_env.planning_steps(Decision(s, "SOV"))
+                action = None
+                while True:
+                    try:
+                        _, features = plan.send(action)
+                    except StopIteration:
+                        break
+                    action = choose(features)
+            else:
+                prod = replace(s, round_state=replace(s.round_state, phase=Phase.PRODUCTION))
+                features, _ = v3_env.encode_production(prod, "SOV", Decision(prod, "SOV"))
+                self.assertTrue(features[2][:, -1].any())
+                choose(features)
 
     def test_autoregressive_random_rollout_never_produces_illegal_action(self) -> None:
         rng = random.Random(1234)

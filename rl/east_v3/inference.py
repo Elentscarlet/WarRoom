@@ -5,11 +5,12 @@ from pathlib import Path
 import numpy as np
 
 from .env import ADJ, encode_battle, encode_production, planning_steps
+from .front import PRIOR_SCALE
 
 
 def numpy_predict(w: dict[str, np.ndarray], f) -> int:
     """Pure-NumPy deterministic argmax inference (supports both 1-head and 3-head strategy checkpoints)."""
-    _, x, actions, target, _, _ = f
+    level, x, actions, target, _, _ = f
     adj = w["adj"]
 
     def linear(a, k):
@@ -32,6 +33,8 @@ def numpy_predict(w: dict[str, np.ndarray], f) -> int:
     else:
         head_p = "policy."
     scores = linear(silu(linear(z2, head_p + "0")), head_p + "2").reshape(-1)
+    if level in ("strategy", "production"):
+        scores += PRIOR_SCALE * actions[:, -1]
     if not np.isfinite(scores).all():
         raise ValueError("Nonfinite scores in numpy_predict")
     return int(scores.argmax())
@@ -74,7 +77,7 @@ def decide(d, last_opp_bid=-1, *, v32=False):
                 return done.value
             action = numpy_predict(team["strategy"], features)
     if d._battle:
-        features, plans = encode_battle(d._state, cid, d)
+        features, plans = encode_battle(d._state, cid, d, v32=v32)
     else:
         features, plans = encode_production(d._state, cid, d, v32=v32)
     return plans[numpy_predict(team[features[0]], features)]

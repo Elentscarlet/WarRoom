@@ -31,13 +31,23 @@ from server.warroom_server.game.movement import _required_pinned_troops, find_mo
 from server.warroom_server.game.phases import OfficerAssignments, Phase
 from server.warroom_server.game.production import UNIT_PRODUCTION_COSTS
 from server.warroom_server.scenarios import get_data_dir
+from .front import (
+    GROUND,
+    FrontPlan,
+    PRIOR_SCALE,
+    VALUE,
+    battle_tactics_bonus,
+    board_combined_arms_bonus,
+    build_value,
+    prefer_capture,
+    production_mix,
+)
 
 
 SIDE = {"GER": "axis", "SOV": "allies"}
 OTHER = {"GER": "SOV", "SOV": "GER"}
 CAP = {"GER": "G1", "SOV": "R1"}
 TROOPS = ("inf", "art", "arm", "ftr", "bmr", "BB", "CV", "CR", "SS")
-VALUE = dict(zip(TROOPS, (1, 2, 3, 3, 4, 7, 7, 4, 3)))
 MAX_BID_CHOICES = 8
 
 
@@ -311,6 +321,8 @@ def encode_pick_unit(
             u.strength.get("bmr", 0) / 4.0,
         ]
         row.extend([0.0] * (STRAT_ACT_DIM - len(row)))
+        if "tactics" in draft:
+            row[-1] = 0.65 * max(draft["tactics"][uid].values()) / PRIOR_SCALE
         rows.append(row)
         tgt = np.zeros(len(IDS), dtype=np.float32)
         tgt[INDEX[src]] = 1.0
@@ -396,6 +408,8 @@ def encode_pick_dest(
             len(draft["orders"]) / max(1, max_orders),
         ]
         row.extend([0.0] * (STRAT_ACT_DIM - len(row)))
+        if "tactics" in draft:
+            row[-1] = draft["tactics"][uid][dst] / PRIOR_SCALE
         rows.append(row)
         tgt = np.zeros(len(IDS), dtype=np.float32)
         tgt[INDEX[dst]] = 1.0
@@ -553,6 +567,8 @@ def encode_production(state, cid: str, d: Decision, teacher_bot: DecisionTreeOpp
             max(0, stock["oil"] - remaining["oil"]) / 8.0,
         ])
         row.extend([0.0] * (PROD_ACT_DIM - len(row)))
+        if v32:
+            row[-1] = production_mix(items, state=state, cid=cid) / PRIOR_SCALE
         rows.append(row)
         targets.append(dist_vec)
         plans.append(plan)
@@ -613,6 +629,25 @@ def encode_production(state, cid: str, d: Decision, teacher_bot: DecisionTreeOpp
     if steel_surplus:
         # Add an oil-free outlet when civilian supplies are abundant and oil is low.
         build_templates += (("arm", "art", "art", "inf"),)
+    if v32:
+        # Two support types, then concentrate the remaining budget in one arm (1+1+N).
+        for main in ("arm", "art", "inf"):
+            support = tuple(k for k in ("inf", "art", "arm") if k != main)
+            build_templates += (support + (main,) * 6,)
+        # Also add a site-aware completion template that fills missing colors on the top factory first.
+        cap_sites = _site_order("capital_safe")
+        if cap_sites:
+            top_tid = cap_sites[0]
+            present = Counter()
+            for (owner, _), u in state.units.items():
+                if owner == cid and u.tile_id == top_tid and u.unit_type == UnitType.ARMY:
+                    present.update(u.strength)
+            for k in GROUND:
+                present[k] += int(state.pending_deployments.get(cid, {}).get(top_tid, {}).get(k, 0))
+            missing = tuple(k for k in ("arm", "art", "inf") if present.get(k, 0) == 0)
+            if missing and len(missing) < 3:
+                main_arm = max(GROUND, key=lambda k: (present.get(k, 0) > 1, present.get(k, 0), VALUE[k]))
+                build_templates += (missing + (main_arm,) * 6,)
     for pay in payments:
         for tpl in build_templates:
             for pmode in ("capital_safe", "frontline_railed"):
@@ -661,7 +696,7 @@ def encode_production(state, cid: str, d: Decision, teacher_bot: DecisionTreeOpp
     return ("production", graph(state, cid), np.asarray(rows, dtype=np.float32), np.asarray(targets, dtype=np.float32), 0, tag), plans
 
 
-def encode_battle(state, cid: str, d: Decision, teacher_bot: DecisionTreeOpponent | None = None):
+def encode_battle(state, cid: str, d: Decision, teacher_bot: DecisionTreeOpponent | None = None, *, v32=True):
     """V3 battle stance candidates (all binary combos + splits + DecisionTree teacher at index 0)."""
     b = d.payload()["battle"]
     counts = b["forces"][cid]
@@ -679,7 +714,15 @@ def encode_battle(state, cid: str, d: Decision, teacher_bot: DecisionTreeOpponen
             modes.append({**modes[0], k: {a: half, b2: counts[k] - half}})
 
     actions, plans, seen = [], [], set()
+    foe = OTHER[cid]
+    builds = state.pending_deployments.get(foe, {}).get(b["tile_id"], {})
+    mission = None
+    if v32 and not b["is_sea"] and b["owner"] == foe and counts.get("bmr") and build_value(builds):
+        capture = prefer_capture(Counter(counts), Counter(b["forces"].get(foe, {})))
+        mission = "空地支援" if capture else "战略轰炸"
     for mode in modes:
+        if mission:
+            mode = {**mode, "bmr": {mission: counts["bmr"]}}
         alloc = _validate_battle_answer(cid, b, {"stances": mode})
         v = tuple(
             alloc.get(k, {}).get(stance, 0)
@@ -708,6 +751,10 @@ def board_score(state, cid: str) -> float:
     foe_vp = sum(state.tiles[t].victory_points for t in state.countries[foe].tile_ids if t in state.tiles)
     own_u = sum(VALUE.get(tr, 1) * n for (ow, _), u in state.units.items() if ow == cid for tr, n in u.strength.items())
     foe_u = sum(VALUE.get(tr, 1) * n for (ow, _), u in state.units.items() if ow == foe for tr, n in u.strength.items())
+    # Count construction before deployment too: destroying it denies the
+    # opponent its value, capturing it also adds that value to our side.
+    own_u += sum(map(build_value, state.pending_deployments.get(cid, {}).values()))
+    foe_u += sum(map(build_value, state.pending_deployments.get(foe, {}).values()))
     def risk(country):
         cap = CAP[country]
         defenders = sum(sum(u.strength.values()) for (owner, _), u in state.units.items()
@@ -716,17 +763,20 @@ def board_score(state, cid: str) -> float:
         if cap not in state.countries[country].tile_ids:
             return 1.0
         return max(0, threat - defenders) / max(1, threat)
-    return (own_vp - foe_vp) / 20.0 + (own_u - foe_u) / 80.0 + 0.35 * (risk(foe) - risk(cid))
+    ca_diff = board_combined_arms_bonus(state, cid) - board_combined_arms_bonus(state, foe)
+    return (own_vp - foe_vp) / 20.0 + (own_u - foe_u) / 80.0 + 0.35 * (risk(foe) - risk(cid)) + 0.06 * ca_diff
 
 
 def battle_reward(rep: dict, cid: str) -> float:
+    foe = OTHER[cid]
     def losses(k: str) -> float:
         return (
             sum(VALUE.get(t, 1) * n for t, n in rep.get("casualties", {}).get(k, {}).items())
             + 0.5 * sum(rep.get("bomb_resource_losses", {}).get(k, {}).values())
         )
     owner = rep.get("captured_by")
-    return tanh((losses(OTHER[cid]) - losses(cid) + 4.0 * ((owner == cid) - (owner == OTHER[cid]))) / 8.0)
+    base = tanh((losses(foe) - losses(cid) + 4.0 * ((owner == cid) - (owner == foe))) / 8.0)
+    return base + battle_tactics_bonus(rep, cid, foe)
 
 
 def _no_split_teacher(seed: int) -> DecisionTreeOpponent:
@@ -773,7 +823,7 @@ def capital_pressure(state, cid):
     return pressure
 
 
-def _defend_capital(state, cid, legal, draft, max_orders):
+def _defend_capital(state, cid, legal, draft, max_orders, front):
     """Retain real defenders before counting any relief that might be cut off."""
     cap = CAP[cid]
     if cap not in state.countries[cid].tile_ids or not max_orders:
@@ -804,6 +854,7 @@ def _defend_capital(state, cid, legal, draft, max_orders):
         draft["in_army"][cap] += movable
         draft["out_army"][state.units[cid, uid].tile_id] += movable
         draft["rails"] += int(mode == "rail")
+        front.commit(uid, cap, movable)
         del legal[uid]
         need -= movable
         if need <= 0:
@@ -836,12 +887,18 @@ def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponen
             legal_by_uid[uid] = dests
 
     draft = _empty_draft()
-    if v32:
-        _defend_capital(s, cid, legal_by_uid, draft, max_orders)
+    front = FrontPlan(s, cid, OTHER[cid]) if v32 else None
+    if front is not None:
+        _defend_capital(s, cid, legal_by_uid, draft, max_orders, front)
     t_remaining = list(t_orders)
 
     # Autoregressive loop: pick_unit -> pick_dest -> commit -> repeat
     while len(draft["orders"]) < max_orders and legal_by_uid:
+        if front is not None:
+            draft["tactics"] = {
+                uid: {dst: front.score(uid, dst, movable) for dst, _, _, movable in dests}
+                for uid, dests in legal_by_uid.items()
+            }
         t_uid = None
         if use_teacher:
             # Drop any teacher orders whose unit was already ordered or unavailable.
@@ -872,6 +929,8 @@ def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponen
 
         # Commit chosen order into draft state & update live overlays
         u_obj = s.units[cid, chosen_uid]
+        if front is not None:
+            front.commit(chosen_uid, chosen_dst, chosen_mov)
         draft["orders"].append({"unit_id": chosen_uid, "to_tile_id": chosen_dst})
         draft["used"].add(chosen_uid)
         del legal_by_uid[chosen_uid]
@@ -1009,7 +1068,8 @@ def episode_v3(
             if pair:
                 cid, tid = pair
                 d = Decision(s, cid, tid)
-                feat, plans = encode_battle(s, cid, d, teacher_bot=teacher_bots.get(cid))
+                feat, plans = encode_battle(s, cid, d, teacher_bot=teacher_bots.get(cid),
+                                            v32=cid not in legacy_countries)
                 dice = random.getstate()
                 idx = yield cid, feat
                 random.setstate(dice)

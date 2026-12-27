@@ -16,6 +16,7 @@ from torch.distributions import Categorical
 
 from server.warroom_server.ai.decision_tree import PROFILES, DecisionTreeOpponent
 from .inference import numpy_predict
+from .front import PRIOR_SCALE
 from .env import (
     ADJ,
     BATTLE_ACT_DIM,
@@ -82,6 +83,9 @@ class Agent(nn.Module):
             logits = all_logits[torch.arange(z.size(0), device=z.device), stage_idx]
         else:
             logits = self.policy(z).squeeze(-1)
+        # Last field was zero padding in V3.1. Same prior as NumPy play.
+        if actions.shape[-1] in (STRAT_ACT_DIM, PROD_ACT_DIM):
+            logits = logits + PRIOR_SCALE * actions[..., -1]
         logits = logits.masked_fill(~mask, -1e9)
         focus = local.sum(1) / mask.sum(1, keepdim=True).clamp_min(1)
         return Categorical(logits=logits), self.critic(torch.cat([global_ctx[:, 0], focus], -1)).squeeze(-1)

@@ -39,6 +39,45 @@ def _take(counts, amount, priority=None):
     return result
 
 
+def _army_reinforcement(stock, base, slots):
+    """Cover missing ground types once, then reinforce a single main arm (1+1+N)."""
+    troops = ("arm", "art", "inf")
+    add = {}
+    for k in troops:
+        if slots and not base.get(k) and stock.get(k):
+            add[k] = 1
+            slots -= 1
+    # Preserve an existing main arm in `base` before falling back to total count.
+    for k in sorted(
+        troops,
+        key=lambda t: (
+            1 if base.get(t, 0) >= 2 else 0,
+            base.get(t, 0) + stock.get(t, 0),
+            _TROOP_VALUE.get(t, 0),
+        ),
+        reverse=True,
+    ):
+        extra = min(slots, stock.get(k, 0) - add.get(k, 0))
+        if extra:
+            add[k] = add.get(k, 0) + extra
+            slots -= extra
+    return add
+
+
+def _stack_combined_rank(strength: dict) -> tuple[int, int, int, int]:
+    """Rank a ground stack by three-color coverage, 1+1+N shape, arm-main bonus, and size."""
+    c_inf = int(strength.get("inf", 0))
+    c_art = int(strength.get("art", 0))
+    c_arm = int(strength.get("arm", 0))
+    counts = sorted((c_inf, c_art, c_arm))
+    kinds = (counts[0] > 0) + (counts[1] > 0) + (counts[2] > 0)
+    is_11n = 2 if (kinds == 3 and counts[0] == 1 and counts[1] == 1 and counts[2] >= 3) else (
+        1 if (kinds == 3 and counts[0] == 1 and counts[1] <= 2) else 0
+    )
+    arm_main = 1 if (kinds == 3 and c_arm == counts[2]) else 0
+    return (kinds, is_11n, arm_main, counts[0] + counts[1] + counts[2])
+
+
 def _move(engine, actor, cid, index):
     choices = {}
     chosen_path = None
@@ -453,6 +492,18 @@ def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adapti
                         continue
                     if session["participants"] == [cid]:
                         # Empty province garrison rolls have no opposing formation.
+                        # The default bomber stance would destroy our own future spoils.
+                        if adaptive and not session["is_sea"]:
+                            tokens = session["tokens"]
+                            bombers = sum(t["troop"] == "bmr" for t in tokens)
+                            ground = any(t["troop"] in ("inf", "art", "arm") for t in tokens)
+                            if bombers and ground and any(
+                                owner != cid and any(sites.get(tid, {}).values())
+                                for owner, sites in state.pending_deployments.items()
+                            ):
+                                engine.combat_set_stance(cid, tid, [
+                                    {"troop": "bmr", "to_stance": "空地支援", "count": bombers}
+                                ])
                         engine.combat_confirm(cid, tid, True)
                         engine.combat_auto_roll(tid)
                         return
@@ -505,10 +556,24 @@ def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adapti
                         and not u.is_carrier_air and 0 < sum(u.strength.values()) < MAX_UNIT_SIZE
                     ]
                     if candidates:
-                        size, target_uid = max(candidates)
-                        engine.deploy_add_to_unit(cid, tid, target_uid, _take(group, MAX_UNIT_SIZE - size))
+                        if adaptive and branch.value == "army":
+                            def _cand_key(pair):
+                                c_sz, c_uid = pair
+                                base = state.units[cid, c_uid].strength
+                                inc = _army_reinforcement(group, base, MAX_UNIT_SIZE - c_sz)
+                                merged = {k: base.get(k, 0) + inc.get(k, 0) for k in ("inf", "art", "arm")}
+                                return (_stack_combined_rank(merged), c_sz, c_uid)
+                            size, target_uid = max(candidates, key=_cand_key)
+                            base = state.units[cid, target_uid].strength
+                            add = _army_reinforcement(group, base, MAX_UNIT_SIZE - size)
+                        else:
+                            size, target_uid = max(candidates)
+                            add = _take(group, MAX_UNIT_SIZE - size)
+                        engine.deploy_add_to_unit(cid, tid, target_uid, add)
                     elif available_command_tokens(cid, branch, state.units) > 0:
-                        engine.deploy_create_unit(cid, tid, _take(group, MAX_UNIT_SIZE))
+                        add = (_army_reinforcement(group, {}, MAX_UNIT_SIZE)
+                               if adaptive and branch.value == "army" else _take(group, MAX_UNIT_SIZE))
+                        engine.deploy_create_unit(cid, tid, add)
                     else:
                         # Rulebook p. 20 Step 2.5: try merging same-branch stacks elsewhere first to free a token.
                         freed = False
@@ -540,8 +605,25 @@ def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adapti
             total = sum(u.strength.values())
             if owner == cid and total > 0 and not u.is_carrier_air:
                 by_tile_branch.setdefault((u.tile_id, u.unit_type), []).append((total, uid))
-        for items in by_tile_branch.values():
+        for (tid_m, branch_m), items in by_tile_branch.items():
             if len(items) < 2:
+                continue
+            if adaptive and branch_m.value == "army":
+                best_pair = None
+                for i, (s1, u1) in enumerate(items):
+                    for s2, u2 in items[i + 1:]:
+                        if s1 + s2 > MAX_UNIT_SIZE:
+                            continue
+                        dst_uid, src_uid = (u1, u2) if (s1, u1) >= (s2, u2) else (u2, u1)
+                        st1 = state.units[cid, dst_uid].strength
+                        st2 = state.units[cid, src_uid].strength
+                        merged = {k: st1.get(k, 0) + st2.get(k, 0) for k in ("inf", "art", "arm")}
+                        rank = (_stack_combined_rank(merged), s1 + s2, dst_uid)
+                        if best_pair is None or rank > best_pair[0]:
+                            best_pair = (rank, src_uid, dst_uid)
+                if best_pair is not None:
+                    engine.merge_units(cid, best_pair[1], best_pair[2])
+                    return
                 continue
             items.sort(key=lambda pair: (-pair[0], pair[1]))
             for i, (dst_size, dst_uid) in enumerate(items):
@@ -559,15 +641,27 @@ def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adapti
             payment = flexible_payment(state, cid, count) if adaptive else _take(stock, count)
             engine.discard_morale_resources(cid, payment)
         elif state.pending_desertions.get(cid):
+            tile_ground: dict[tuple[str, str], int] = {}
+            if adaptive:
+                for (owner, _), unit in state.units.items():
+                    if owner == cid and unit.unit_type.value == "army":
+                        for tr, cnt in unit.strength.items():
+                            if cnt > 0:
+                                tile_ground[unit.tile_id, tr] = tile_ground.get((unit.tile_id, tr), 0) + cnt
             choices = [
-                (_TROOP_VALUE.get(troop, 0), uid, troop)
+                (
+                    1 if (adaptive and unit.unit_type.value == "army" and tile_ground.get((unit.tile_id, troop), 0) == 1) else 0,
+                    _TROOP_VALUE.get(troop, 0),
+                    uid,
+                    troop,
+                )
                 for (owner, uid), unit in state.units.items()
                 if owner == cid
                 for troop, cnt in unit.strength.items()
                 if cnt > 0
             ]
             if choices:
-                _, uid, troop = min(choices)
+                _, _, uid, troop = min(choices)
                 engine.desert_morale_troop(cid, uid, troop)
                 return
         else:
