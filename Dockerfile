@@ -47,6 +47,7 @@ RUN --mount=type=bind,source=docker/numpy,target=/wheels \
     fi; \
     python -c "import numpy; print('NumPy', numpy.__version__)"
 COPY rl/east_v3/__init__.py rl/east_v3/env.py rl/east_v3/front.py rl/east_v3/inference.py rl/east_v3/v31_best.npz rl/east_v3/v32_best.npz /app/rl/east_v3/
+COPY rl/east_v33/__init__.py rl/east_v33/runtime.py rl/east_v33/player.py rl/east_v33/micro.py rl/east_v33/search.py rl/east_v33/v33_best.npz /app/rl/east_v33/
 COPY VERSION /app/VERSION
 COPY server/warroom_server /app/server/warroom_server
 COPY warroom/data /app/warroom/data

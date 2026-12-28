@@ -65,6 +65,11 @@ try {
     foreach ($name in @("__init__.py", "env.py", "front.py", "inference.py", "v31_best.npz", "v32_best.npz")) {
         Copy-Item -LiteralPath (Join-Path $Root "rl/east_v3/$name") -Destination $DstRL -Force
     }
+    $DstV33 = Join-Path $BundleDir "rl/east_v33"
+    New-Item -ItemType Directory -Force -Path $DstV33 | Out-Null
+    foreach ($name in @("__init__.py", "runtime.py", "player.py", "micro.py", "search.py", "v33_best.npz")) {
+        Copy-Item -LiteralPath (Join-Path $Root "rl/east_v33/$name") -Destination $DstV33 -Force
+    }
 
     # Resolve both target architectures at packaging time, never on the VPS.
     $WheelDir = Join-Path $BundleDir "docker/numpy"
@@ -98,7 +103,7 @@ try {
     $DeployDoc = @"
 # Warroom Server v$AppVersion Docker 部署说明
 
-内含 Linux x86-64 和 ARM64 的 NumPy 安装包，构建时从本地校验并安装，无需访问 PyPI。首次拉取 Python 基础镜像或安装可选的 Gemini CLI 仍需联网。内置东线 V3.2 权重，CPU 即可运行。默认端口 ``8765``，健康检查 ``GET /health``。
+内含 Linux x86-64 和 ARM64 的 NumPy 安装包，构建时从本地校验并安装，无需访问 PyPI。首次拉取 Python 基础镜像或安装可选的 Gemini CLI 仍需联网。东线默认使用 V3.3，保留 V3.2、V3.1 权重以兼容旧存档，CPU 即可运行。默认端口 ``8765``，健康检查 ``GET /health``。
 
 ## 1. 上传并解压到云服务器
 

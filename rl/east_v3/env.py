@@ -861,7 +861,8 @@ def _defend_capital(state, cid, legal, draft, max_orders, front):
             break
 
 
-def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponent | None = None, *, v32=True):
+def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponent | None = None, *,
+                   v32=True, patrol=False):
     """Share the exact unit, destination and bid masks between rollout and live play."""
     s, cid = d._state, d._cid
     ctx = d.payload()
@@ -883,6 +884,16 @@ def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponen
         if owner != cid or sum(u.strength.values()) <= 0:
             continue
         dests = legal_destinations_for_unit(s, cid, uid)
+        if patrol and u.unit_type == UnitType.NAVY and not u.dived:
+            from server.warroom_server.game.movement import navy_round_trip_paths
+            paths = navy_round_trip_paths(cid, u.tile_id, s.countries, s.tiles, s.scenario_id)
+            if paths:
+                pinned = _required_pinned_troops(
+                    u, cid, s.tiles[u.tile_id], s.units, pact_active=s.pact_active,
+                    next_tile=s.tiles[paths[0][1]], countries=s.countries)
+                movable = sum(u.strength.values()) - pinned
+                if movable > 0:
+                    dests.append((u.tile_id, "step", 2, movable))
         if dests:
             legal_by_uid[uid] = dests
 
@@ -981,6 +992,8 @@ def episode_v3(
     use_teacher: bool = True,
     legacy_countries=frozenset(),
     observe=None,
+    opening_plans=None,
+    observe_state=None,
 ):
     """Coroutine driving one Eastern Front game with autoregressive strategy decisions."""
     dice = random.Random(seed).getstate()
@@ -1007,6 +1020,8 @@ def episode_v3(
     last_eval = 0
     for _ in range(5000):
         s = engine.state
+        if observe_state is not None:
+            observe_state(s)
         if s.game_winner or s.round_state.round_number > limit:
             if ledger is not None:
                 ledger.extend(s.battle_reports)
@@ -1031,9 +1046,15 @@ def episode_v3(
         # Autoregressive PLANNING for strategy learners
         if phase == Phase.PLANNING and not s.turn_order_picker_queue:
             cid = next((c for c in ("GER", "SOV") if c in strategy_learners and c not in s.planning_bids), None)
+            # A scripted first turn can also precede a search bot's normal decisions.
+            if not cid and s.round_state.round_number == 1 and opening_plans:
+                cid = next((c for c in opening_plans if c not in s.planning_bids), None)
             if cid:
                 d = Decision(s, cid)
-                plan = yield from planning_steps(d, last_revealed_bids[OTHER[cid]], teacher_bots.get(cid), v32=cid not in legacy_countries)
+                if s.round_state.round_number == 1 and opening_plans and cid in opening_plans:
+                    plan = opening_plans[cid]
+                else:
+                    plan = yield from planning_steps(d, last_revealed_bids[OTHER[cid]], teacher_bots.get(cid), v32=cid not in legacy_countries)
                 result = d.submit(engine, plan)
                 if observe is not None:
                     observe(d, plan, result)

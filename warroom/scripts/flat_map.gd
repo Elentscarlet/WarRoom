@@ -510,7 +510,7 @@ func _ready() -> void:
 					USER_PREFS.set_ai_key(entered, remember_check.button_pressed)
 					_game_client.start_solo_from_save(save_payload, true, entered, get_solo_player_name(), saved_prov)
 				)
-				dialog.canceled.connect(func(): _game_client.start_solo_from_save(save_payload, false, "", get_solo_player_name(), "rl_v32"))
+				dialog.canceled.connect(func(): _game_client.start_solo_from_save(save_payload, false, "", get_solo_player_name(), "rl"))
 				dialog.visibility_changed.connect(func():
 					if not dialog.visible:
 						dialog.queue_free()

@@ -15,6 +15,7 @@ datas += [
 ]
 for weights in ("v31_best.npz", "v32_best.npz"):
     datas.append((str(ROOT / "rl/east_v3" / weights), "rl/east_v3"))
+datas.append((str(ROOT / "rl/east_v33/v33_best.npz"), "rl/east_v33"))
 
 a = Analysis(
     [str(ROOT / "packaging" / "server_entry.py")],
@@ -46,6 +47,10 @@ a = Analysis(
         "rl.east_v3.env",
         "rl.east_v3.front",
         "rl.east_v3.inference",
+        "rl.east_v33.runtime",
+        "rl.east_v33.player",
+        "rl.east_v33.micro",
+        "rl.east_v33.search",
     ],
     hookspath=[],
     hooksconfig={},

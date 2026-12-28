@@ -459,7 +459,7 @@ func _show_country_picker(picker_theme: Theme) -> void:
 	var default_mode := "manual"
 	if supports_ai:
 		var has_remote_or_key := (not str(solo_srv.get("host", "")).strip_edges().is_empty()) or (not saved_key.is_empty())
-		default_mode = "online_ai" if has_remote_or_key else "rl_v32"
+		default_mode = "online_ai" if has_remote_or_key else "rl"
 
 	var state := {
 		"country_id": str(choices[0][1]),
@@ -516,8 +516,8 @@ func _show_country_picker(picker_theme: Theme) -> void:
 			else:
 				var opp: String = "苏联" if str(state["country_id"]) == "GER" else "德国"
 				match str(state["mode"]):
-					"rl_v32":
-						mh_lbl.text = "你指挥 %s，对手 %s 由强化学习 AI 托管（本地模型免费运行，注重兵种优势与 1+1+N 编组）" % [cname, opp]
+					"rl":
+						mh_lbl.text = "你指挥 %s，对手 %s 由强化学习 AI 托管（V3.3，支持竞价推演、移动搜索和战斗分伤）" % [cname, opp]
 					"online_ai":
 						mh_lbl.text = "你指挥 %s，对手 %s 由 DeepSeek 在线 AI 托管（规划/生产各1次，每处交战另计1次）" % [cname, opp]
 					"gemini_ai":
@@ -547,7 +547,7 @@ func _show_country_picker(picker_theme: Theme) -> void:
 		mode_row.add_theme_constant_override("separation", 10)
 		layout.add_child(mode_row)
 		for mdef in [
-			["rl_v32", "强化学习 AI", "东线强化学习模型（新版权重），注重兵种优势、三色齐全与 1+1+N 配比，免费本地运行"],
+			["rl", "强化学习 AI", "东线 V3.3，支持竞价推演、移动搜索和战斗分伤，免费本地运行"],
 			["online_ai", "DeepSeek AI", "DeepSeek 大模型托管对手（需配置服务端或填写访问密钥）"],
 			["gemini_ai", "Gemini AI", "Gemini CLI 托管对手（服务端需启用 [gemini_cli] 并登录）"],
 			["manual", "双人手动", "本地热座模式，不启用 AI，手动操控双方"],
@@ -655,8 +655,8 @@ func _show_country_picker(picker_theme: Theme) -> void:
 			if not _map.select_country(cid, focus_tid, true, true, entered_key, req_prov):
 				start_btn.disabled = false
 				start_btn.text = "开始游戏"
-		elif mode == "rl_v32":
-			if _map.select_country(cid, focus_tid, true, false, "", "rl_v32"):
+		elif mode == "rl":
+			if _map.select_country(cid, focus_tid, true, false, "", "rl"):
 				_close_country_picker()
 		else:
 			if _map.select_country(cid, focus_tid, false, false, "", ""):
@@ -992,15 +992,16 @@ func _on_match_state_updated(state: Dictionary) -> void:
 	var prov_name: String = "Gemini" if ai_provider == "gemini_cli" else "DeepSeek"
 	var ai_cid: String = str(state.get("ai_country_id", "GER" if str(state.get("selected_country_id", "GER")) == "SOV" else "SOV"))
 	var ai_name: String = str(UNIT_SYMBOLS.COUNTRY_NAMES.get(ai_cid, ai_cid))
-	if ai_provider in ["rl_v31", "rl_v32"]:
+	var rl_versions := {"rl_v31": "强化学习 V3.1", "rl_v32": "强化学习 V3.2", "rl_v33": "强化学习 V3.3"}
+	if rl_versions.has(ai_provider):
 		ai_status = str(state.get("rl_status", "ready"))
-		prov_name = "强化学习 AI" if ai_provider == "rl_v32" else "强化学习 V3.1"
+		prov_name = str(rl_versions[ai_provider])
 	_update_ai_usage(state, ai_status)
 	if ai_status != _last_ai_status:
 		_last_ai_status = ai_status
 		if ai_status == "applied":
 			_show_save_toast("%s已采用 %s 方案" % [ai_name, prov_name], false)
-		elif ai_provider in ["rl_v31", "rl_v32"] and ai_status == "fallback":
+		elif rl_versions.has(ai_provider) and ai_status == "fallback":
 			_show_save_toast("%s 模型不可用，本局已切换到内置决策树兜底" % prov_name, true)
 	var new_phase := str(state.get("phase", ""))
 	var new_round := int(state.get("round_number", 1))

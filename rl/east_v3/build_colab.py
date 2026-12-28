@@ -139,8 +139,15 @@ def build_colab_v3(starter_dir: Path | None = None) -> tuple[Path, Path, str]:
     return zip_path, nb_path, sha
 
 
+def find_starter_dir() -> Path | None:
+    dist = REPO_ROOT / "dist"
+    for folder in (dist / "archive" / "training" / "v32_pilot", dist / "v32_pilot"):
+        if any(folder.glob("east_v32_*.pt")):
+            return folder
+    return None
+
+
 if __name__ == "__main__":
-    starters = REPO_ROOT / "dist" / "v32_pilot"
-    zp, np_, digest = build_colab_v3(starters if starters.is_dir() else None)
+    zp, np_, digest = build_colab_v3(find_starter_dir())
     print(f"Built {zp} ({zp.stat().st_size/1024:.1f} KB) SHA-256={digest}")
     print(f"Built {np_}")

@@ -28,7 +28,7 @@ from .game.save_load import deserialize_match_state, remap_state_players, serial
 from .game.state import MatchState
 from .scenarios import DEFAULT_SCENARIO, _read_config, get_data_dir
 
-_RL_LABELS = {"rl_v31": "V3.1 AI", "rl_v32": "强化学习 AI"}
+_RL_LABELS = {"rl_v31": "V3.1 AI", "rl_v32": "强化学习 V3.2", "rl_v33": "强化学习 V3.3"}
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024
@@ -668,7 +668,7 @@ class ClientSession:
             if norm in ("gemini_cli", "gemini"):
                 return "gemini_cli"
             if norm == "rl":
-                return "rl_v32"
+                return "rl_v33"
             if norm == "deepseek" or norm in _RL_LABELS:
                 return norm
             if norm == "offline":
@@ -714,17 +714,32 @@ class ClientSession:
                     self._ai_status = str(exc)
 
     def _advance_solo_ai(self, engine):
+        if self._ai_provider == "rl_v33" and not self._rl_fallback() and not engine.state.game_winner:
+            try:
+                from rl.east_v33.runtime import live_player
+                controller = live_player(engine.state, self._ai_cid, self._last_rl_bid(engine))
+                self._ai_status = "applied"
+                advance_ai(engine, self._ai_cid, on_offline=self._log_offline, controller=controller)
+                return
+            except Exception:
+                # Resume at the current pending action. Do not replay completed moves or rolls.
+                logging.getLogger(__name__).exception("V3.3 failed, continuing this match with V3.2")
+                self._ai_provider = "rl_v32"
+                self._ai_status = ""
         advance_ai(engine, self._ai_cid, defer=self._defer_ai, on_offline=self._log_offline,
                    apply_policy=self._apply_rl if self._ai_provider in _RL_LABELS else None,
                    adaptive=self._ai_provider == "rl_v32" and self._ai_status != "fallback")
 
+    def _last_rl_bid(self, engine):
+        # Only bids from completed, revealed rounds may enter the model.
+        rd = engine.state.round_state.round_number
+        return next((entry[self._human_cid] for entry in reversed(self._ai_memory.get("bids", []))
+                     if entry["r"] < rd and self._human_cid in entry), -1)
+
     def _apply_rl(self, engine, decision):
         if self._ai_status == "fallback":
             return None
-        # Only bids from completed, revealed rounds may enter the model.
-        rd = engine.state.round_state.round_number
-        last_bid = next((entry[self._human_cid] for entry in reversed(self._ai_memory.get("bids", []))
-                         if entry["r"] < rd and self._human_cid in entry), -1)
+        last_bid = self._last_rl_bid(engine)
         try:
             from rl.east_v3.inference import decide
             answer = decide(decision, last_bid, v32=True) if self._ai_provider == "rl_v32" else decide(decision, last_bid)

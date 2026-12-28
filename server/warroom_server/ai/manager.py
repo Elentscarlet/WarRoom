@@ -673,7 +673,8 @@ def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adapti
             _offline(engine, cid, on_offline, apply_policy=apply_policy)
 
 
-def advance(engine: GameEngine, cid: str, *, defer=None, on_offline=None, apply_policy=None, adaptive=False) -> None:
+def advance(engine: GameEngine, cid: str, *, defer=None, on_offline=None, apply_policy=None,
+            adaptive=False, controller=None) -> None:
     """Process one decision at a time until the next human input."""
     for _ in range(512):
         before = engine.state
@@ -686,7 +687,10 @@ def advance(engine: GameEngine, cid: str, *, defer=None, on_offline=None, apply_
         )
         if needs_choice and defer is not None and defer(engine, cid):
             return
-        _step(engine, cid, on_offline, defer, apply_policy, adaptive=adaptive)
+        if controller is not None:
+            controller.act(engine, cid, on_offline=on_offline)
+        else:
+            _step(engine, cid, on_offline, defer, apply_policy, adaptive=adaptive)
         if engine.state is before:
             return
     raise RuntimeError("AI decision limit exceeded")

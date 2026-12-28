@@ -8,23 +8,30 @@ from .env import ADJ, encode_battle, encode_production, planning_steps
 from .front import PRIOR_SCALE
 
 
-def numpy_predict(w: dict[str, np.ndarray], f) -> int:
-    """Pure-NumPy deterministic argmax inference (supports both 1-head and 3-head strategy checkpoints)."""
-    level, x, actions, target, _, _ = f
+def _linear(w, a, k):
+    return a @ w[k + ".weight"].T + w[k + ".bias"]
+
+
+def _silu(a):
+    return a / (1.0 + np.exp(-np.clip(a, -40.0, 40.0)))
+
+
+def numpy_embeddings(w, x):
+    """Encode a single map or a batch of search leaves."""
     adj = w["adj"]
-
-    def linear(a, k):
-        return a @ w[k + ".weight"].T + w[k + ".bias"]
-
-    def silu(a):
-        return a / (1.0 + np.exp(-np.clip(a, -40.0, 40.0)))
-
-    h = linear(x, "embed")
+    h = _linear(w, x, "embed")
     for i in range(3):
         p = f"layers.{i}."
-        z = linear(np.concatenate([h, adj @ h], 1), p + "0")
-        z = (z - z.mean(1, keepdims=True)) / np.sqrt(z.var(1, keepdims=True) + 1e-5)
-        h = h + silu(z * w[p + "1.weight"] + w[p + "1.bias"])
+        z = _linear(w, np.concatenate([h, adj @ h], -1), p + "0")
+        z = (z - z.mean(-1, keepdims=True)) / np.sqrt(z.var(-1, keepdims=True) + 1e-5)
+        h = h + _silu(z * w[p + "1.weight"] + w[p + "1.bias"])
+    return h
+
+
+def numpy_scores(w, f):
+    level, x, actions, target, _, _ = f
+    h = numpy_embeddings(w, x)
+
     ctx = np.broadcast_to(h.mean(0), (len(actions), h.shape[1]))
     z2 = np.concatenate([ctx, target @ h, actions], 1)
     if "policy_heads.0.0.weight" in w:
@@ -32,12 +39,17 @@ def numpy_predict(w: dict[str, np.ndarray], f) -> int:
         head_p = f"policy_heads.{stage}."
     else:
         head_p = "policy."
-    scores = linear(silu(linear(z2, head_p + "0")), head_p + "2").reshape(-1)
+    scores = _linear(w, _silu(_linear(w, z2, head_p + "0")), head_p + "2").reshape(-1)
     if level in ("strategy", "production"):
         scores += PRIOR_SCALE * actions[:, -1]
     if not np.isfinite(scores).all():
         raise ValueError("Nonfinite scores in numpy_predict")
-    return int(scores.argmax())
+    return scores
+
+
+def numpy_predict(w: dict[str, np.ndarray], f) -> int:
+    """Pure-NumPy deterministic argmax inference."""
+    return int(numpy_scores(w, f).argmax())
 
 
 @lru_cache(maxsize=4)
