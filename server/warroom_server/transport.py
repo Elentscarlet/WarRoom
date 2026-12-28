@@ -26,6 +26,7 @@ from .game.phases import OfficerAssignments, Phase
 from .game.refit import deployment_excess, valid_air_landing_tiles
 from .game.save_load import deserialize_match_state, remap_state_players, serialize_match_state
 from .game.state import MatchState
+from .human_replay import HumanWinReplay
 from .scenarios import DEFAULT_SCENARIO, _read_config, get_data_dir
 
 _RL_LABELS = {"rl_v31": "V3.1 AI", "rl_v32": "强化学习 V3.2", "rl_v33": "强化学习 V3.3"}
@@ -241,6 +242,9 @@ class Room:
     surrender_votes: dict[str, SurrenderVote] = field(default_factory=dict)
     created_at: float = field(default_factory=time)
     started_at: float | None = None
+    empty_since: float | None = None
+    finished_at: float | None = None
+    _reclaim_handle: asyncio.TimerHandle | None = field(default=None, repr=False, compare=False)
     history_recorded_match_id: str = ""
     final_report_cache: dict | None = None
 
@@ -324,8 +328,84 @@ class Room:
 
 
 class RoomManager:
-    def __init__(self) -> None:
+    EMPTY_LOBBY_TTL: float = 30.0
+    EMPTY_PLAYING_TTL: float = 30 * 60.0
+    FINISHED_ROOM_TTL: float = 10 * 60.0
+
+    def __init__(
+        self,
+        *,
+        empty_lobby_ttl: float = EMPTY_LOBBY_TTL,
+        empty_playing_ttl: float = EMPTY_PLAYING_TTL,
+        finished_room_ttl: float = FINISHED_ROOM_TTL,
+    ) -> None:
         self.rooms: dict[str, Room] = {}
+        self.empty_lobby_ttl = float(empty_lobby_ttl)
+        self.empty_playing_ttl = float(empty_playing_ttl)
+        self.finished_room_ttl = float(finished_room_ttl)
+
+    def _cancel_reclaim_timer(self, room: Room) -> None:
+        if room._reclaim_handle is not None:
+            room._reclaim_handle.cancel()
+            room._reclaim_handle = None
+
+    def reclaim_room(self, room: Room) -> bool:
+        self._cancel_reclaim_timer(room)
+        if self.rooms.get(room.room_id) is room:
+            self.rooms.pop(room.room_id, None)
+            return True
+        return False
+
+    def _schedule_reclaim(self, room: Room, delay: float) -> None:
+        self._cancel_reclaim_timer(room)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        def _expire() -> None:
+            room._reclaim_handle = None
+            self.cleanup_expired_rooms()
+
+        room._reclaim_handle = loop.call_later(max(0.0, delay), _expire)
+
+    def add_client(self, room: Room, writer: asyncio.StreamWriter, player_id: str) -> None:
+        room.clients[writer] = player_id
+        room.empty_since = None
+        if room.finished_at is None and not (room.engine is not None and room.engine.state.game_winner):
+            self._cancel_reclaim_timer(room)
+
+    def mark_finished(self, room: Room, *, now: float | None = None) -> None:
+        ts = time() if now is None else now
+        if room.finished_at is None:
+            room.finished_at = ts
+        remaining = self.finished_room_ttl - (ts - room.finished_at)
+        if remaining <= 0:
+            self.reclaim_room(room)
+        else:
+            self._schedule_reclaim(room, remaining)
+
+    def cleanup_expired_rooms(self, *, now: float | None = None) -> list[str]:
+        ts = time() if now is None else now
+        removed: list[str] = []
+        for room in list(self.rooms.values()):
+            is_finished = room.engine is not None and bool(room.engine.state.game_winner)
+            if is_finished or room.finished_at is not None:
+                if room.finished_at is None:
+                    room.finished_at = ts
+                if ts - room.finished_at >= self.finished_room_ttl:
+                    if self.reclaim_room(room):
+                        removed.append(room.room_id)
+                continue
+            if room.clients:
+                room.empty_since = None
+                continue
+            if room.empty_since is not None:
+                ttl = self.empty_lobby_ttl if room.engine is None else self.empty_playing_ttl
+                if ts - room.empty_since >= ttl:
+                    if self.reclaim_room(room):
+                        removed.append(room.room_id)
+        return removed
 
     def create_room(
         self,
@@ -336,6 +416,7 @@ class RoomManager:
         saved_state: MatchState | None = None,
         save_meta: dict | None = None,
     ) -> Room:
+        self.cleanup_expired_rooms()
         if saved_state is not None:
             scenario_id = saved_state.scenario_id
         elif scenario_id not in _SCENARIO_FILES:
@@ -357,24 +438,38 @@ class RoomManager:
         raise RuntimeError("Failed to allocate room code.")
 
     def get_room(self, room_id: str) -> Room:
+        self.cleanup_expired_rooms()
         room = self.rooms.get(room_id.strip().upper())
         if room is None:
             raise ValueError(f"Room {room_id!r} not found.")
         return room
 
-    def remove_client(self, room: Room, writer: asyncio.StreamWriter, *, reconnecting: bool = False) -> None:
+    def remove_client(
+        self,
+        room: Room,
+        writer: asyncio.StreamWriter,
+        *,
+        reconnecting: bool = False,
+        now: float | None = None,
+    ) -> None:
+        ts = time() if now is None else now
         pid = room.clients.pop(writer, None)
         if pid is not None and pid not in room.clients.values():
             room.offline.add(pid)
         if not room.clients:
             if room.engine is None:
                 if reconnecting:
-                    def expire():
-                        if not room.clients and room.engine is None and self.rooms.get(room.room_id) is room:
-                            self.rooms.pop(room.room_id, None)
-                    asyncio.get_running_loop().call_later(30, expire)
+                    room.empty_since = ts
+                    self._schedule_reclaim(room, self.empty_lobby_ttl)
                 else:
-                    self.rooms.pop(room.room_id, None)
+                    self.reclaim_room(room)
+            else:
+                if room.empty_since is None:
+                    room.empty_since = ts
+                if room.finished_at is not None or room.engine.state.game_winner:
+                    self.mark_finished(room, now=ts)
+                else:
+                    self._schedule_reclaim(room, self.empty_playing_ttl)
             return
         if room.host_player_id not in room.clients.values():
             room.host_player_id = next(iter(room.clients.values()))
@@ -399,6 +494,7 @@ class ClientSession:
         self.connected_at = time()
         self.engine: GameEngine | None = None
         self._solo_ai = False
+        self._human_replay: HumanWinReplay | None = None
         self._human_cid = "GER"
         self._ai_cid = "SOV"
         self._client_ip = ""
@@ -423,6 +519,9 @@ class ClientSession:
         self._history_recorded_match_id = ""
         self._final_report_cache: dict | None = None
         self.room: Room | None = None
+        self._spectators: set["ClientSession"] = set()
+        self._spectating_target: "ClientSession" | None = None
+        self._ended_spectators_to_notify: list["ClientSession"] = []
         self._room_manager = room_manager or _GLOBAL_ROOMS
         self._sessions = session_registry if session_registry is not None else _ACTIVE_SESSIONS
         self._writer = writer
@@ -678,7 +777,7 @@ class ClientSession:
         return ""
 
     def _set_ai(self, enabled=False, deepseek=False, attempted=False, meter=None,
-                human_cid="GER", ai_cid="SOV", memory=None, provider: str = ""):
+                human_cid="GER", ai_cid="SOV", memory=None, provider: str = "", resumed=False):
         self.cancel_ai()
         self.meter = meter or Meter()
         self._solo_ai = enabled
@@ -691,6 +790,7 @@ class ClientSession:
             elif deepseek:
                 resolved = "deepseek"
         self._ai_provider = resolved
+        self._human_replay = HumanWinReplay(human_cid, resolved or "offline", resumed=resumed) if enabled else None
         self._deepseek = resolved in ("deepseek", "gemini_cli")
         self._ai_status = ""
         self._battle_attempts = set()
@@ -728,6 +828,7 @@ class ClientSession:
                 self._ai_status = ""
         advance_ai(engine, self._ai_cid, defer=self._defer_ai, on_offline=self._log_offline,
                    apply_policy=self._apply_rl if self._ai_provider in _RL_LABELS else None,
+                   tree_rebase=not self._ai_provider or self._rl_fallback(),
                    adaptive=self._ai_provider == "rl_v32" and self._ai_status != "fallback")
 
     def _last_rl_bid(self, engine):
@@ -1010,6 +1111,7 @@ class ClientSession:
         try:
             # If submission failed, _attempted forces the normal offline strategy.
             reply = self._snapshot_reply()
+            self._observe_replay({}, reply)
         finally:
             self._pending_offline_logs = None
         for log, fields in pending_logs:
@@ -1019,6 +1121,8 @@ class ClientSession:
                 await _send_ws_json(self._writer, reply)
             except OSError:
                 pass
+        if self._spectators:
+            await _broadcast_spectators(self, "state_snapshot")
 
     @property
     def active_engine(self) -> GameEngine | None:
@@ -1081,6 +1185,53 @@ class ClientSession:
                 if c_obj is not None and c_obj.player_id == self.player_id:
                     return
         raise PermissionError(f"Player {self.player_id!r} is not participating in combat on {tile_id!r}.")
+
+    def _stop_spectating(self) -> None:
+        if self._spectating_target is not None:
+            self._spectating_target._spectators.discard(self)
+            self._spectating_target = None
+
+    def _detach_spectators(self, *, notify: bool = True) -> list["ClientSession"]:
+        detached = list(self._spectators)
+        self._spectators.clear()
+        for spec in detached:
+            if spec._spectating_target is self:
+                spec._spectating_target = None
+        if notify and detached:
+            self._ended_spectators_to_notify.extend(detached)
+        return detached
+
+    def _ai_display_label(self) -> str:
+        if self._ai_provider == "gemini_cli":
+            return "Gemini AI"
+        if self._deepseek:
+            return "DeepSeek AI"
+        return self._offline_ai_label()
+
+    def _spectator_snapshot_reply(self, target: "ClientSession") -> dict:
+        eng = target.engine
+        if eng is None:
+            raise ValueError("该 AI 对局已结束或不存在。")
+        state = eng.state.to_snapshot(viewer_player_id=self.player_id)
+        human_label = target._human_player_name or target.display_name or "玩家"
+        ai_label = target._ai_display_label()
+        for cid, country in state.get("countries", {}).items():
+            if cid == target._ai_cid:
+                country["player_name"] = ai_label
+            elif cid == target._human_cid:
+                country["player_name"] = human_label
+        state["spectating"] = True
+        state["available_countries"] = []
+        state["surrender_votes"] = {}
+        state["match_id"] = eng.state.match_id
+        if eng.state.game_winner and target._final_report_cache is not None:
+            state["final_report"] = dict(target._final_report_cache)
+        return {
+            "type": "state_snapshot",
+            "state": state,
+            "is_room_host": False,
+            "my_player_id": self.player_id,
+        }
 
     def _leave_current_room(self, *, reconnecting: bool = False) -> Room | None:
         room = self.room
@@ -1212,6 +1363,7 @@ class ClientSession:
             return None
         if self.room is not None:
             room = self.room
+            self._room_manager.mark_finished(room)
             if room.history_recorded_match_id == state.match_id and room.final_report_cache is not None:
                 return dict(room.final_report_cache)
             players_by_country: dict[str, dict] = {}
@@ -1326,6 +1478,29 @@ class ClientSession:
         return reply
 
     def handle_message(self, payload: dict) -> dict:
+        reply = self._dispatch_message(payload)
+        self._observe_replay(payload, reply)
+        return reply
+
+    def _observe_replay(self, payload, reply):
+        if self._human_replay is None or not self.solo_ai or self.engine is None:
+            return
+        if reply.get("type") not in ("state_snapshot", "units_update", "combat_session_update",
+                                      "production_assignment_update"):
+            return
+        state = self.engine.state
+        try:
+            # Incremental replies omit most of the board. Reconstruct the same
+            # player-visible view, without touching or exposing the private log.
+            view = reply.get("state") or state.to_snapshot(viewer_player_id=self.player_id)
+            self._human_replay.observe(state, view, payload, self._effective_ai_mode())
+        except Exception:
+            logging.getLogger(__name__).exception("Could not record solo replay")
+            self._human_replay = None
+        if state.game_winner:
+            self._human_replay = None
+
+    def _dispatch_message(self, payload: dict) -> dict:
         if not isinstance(payload, dict):
             raise ValueError("Message payload must be a JSON object.")
         msg_type = payload.get("type")
@@ -1351,6 +1526,10 @@ class ClientSession:
             return self._handle_join_room(payload)
         if msg_type == "leave_room":
             return self._handle_leave_room()
+        if msg_type == "spectate_match":
+            return self._handle_spectate_match(payload)
+        if msg_type == "leave_spectate":
+            return self._handle_leave_spectate()
         if msg_type == "set_room_scenario":
             return self._handle_set_room_scenario(payload)
         if msg_type == "select_room_country":
@@ -1368,7 +1547,11 @@ class ClientSession:
         if msg_type == "export_save":
             return self._handle_export_save(payload)
         if msg_type == "get_state":
+            if self._spectating_target is not None:
+                return self._spectator_snapshot_reply(self._spectating_target)
             return self._snapshot_reply()
+        if self._spectating_target is not None:
+            raise PermissionError("观战模式无法执行对局操作。")
         if self.active_engine is not None and self.active_engine.state.game_winner:
             raise ValueError("对局已结束。")
         if self.active_engine is not None and self.active_engine.state.neutral_choice:
@@ -1549,6 +1732,19 @@ class ClientSession:
                 "phase": st.round_state.phase.name,
                 "is_self": sess is self,
             }
+        if sess._spectating_target is not None and sess._spectating_target.engine is not None:
+            st = sess._spectating_target.engine.state
+            return {
+                "player_id": sess.player_id,
+                "player_name": sess.display_name or sess._human_player_name or "观众",
+                "activity": "spectating",
+                "scenario_id": st.scenario_id,
+                "room_id": "",
+                "countries": [],
+                "round_number": st.round_state.round_number,
+                "phase": st.round_state.phase.name,
+                "is_self": sess is self,
+            }
         return {
             "player_id": sess.player_id,
             "player_name": sess.display_name or sess._human_player_name or "游客",
@@ -1562,6 +1758,7 @@ class ClientSession:
         }
 
     def _build_hall_state(self) -> dict:
+        self._room_manager.cleanup_expired_rooms()
         now_ts = time()
         sessions = list(self._sessions)
         if self not in sessions:
@@ -1575,7 +1772,8 @@ class ClientSession:
             "solo_gemini": 2,
             "solo_offline": 3,
             "solo_sandbox": 4,
-            "hall": 5,
+            "spectating": 5,
+            "hall": 6,
         }
         online_players.sort(
             key=lambda item: (
@@ -1659,6 +1857,8 @@ class ClientSession:
                 "players": players_info,
                 "from_save": False,
                 "can_join": False,
+                "can_spectate": bool(s.solo_ai),
+                "spectator_count": len(s._spectators),
                 "duration_sec": max(0, int(round(now_ts - ref_ts))),
             })
 
@@ -1713,6 +1913,7 @@ class ClientSession:
         if save_data is not None:
             saved_state, save_meta = _load_saved_match(save_data)
             scenario_id = saved_state.scenario_id
+        self._stop_spectating()
         self._leave_current_room()
         if payload.get("player_id") is not None:
             req_pid = str(payload["player_id"]).strip()
@@ -1727,13 +1928,14 @@ class ClientSession:
             saved_state=saved_state,
             save_meta=save_meta,
         )
+        self._detach_spectators(notify=not (self.engine is not None and self.engine.state.game_winner))
         self.finalize_match(reason="player_left")
         self._set_ai()
         self.display_name = player_name
         self.room = room
         self.engine = None
         if self._writer is not None:
-            room.clients[self._writer] = self.player_id
+            self._room_manager.add_client(room, self._writer, self.player_id)
         return {"type": "lobby_state", "lobby": room.to_lobby_dict(self.player_id)}
 
     def _handle_join_room(self, payload: dict) -> dict:
@@ -1742,6 +1944,7 @@ class ClientSession:
         explicit_name = str(payload["player_name"]).strip()[:40] if has_explicit_name else ""
         player_name = explicit_name or "玩家"
         reconnect_token = str(payload.get("reconnect_token") or "").strip()
+        self._stop_spectating()
         self._leave_current_room()
         room = self._room_manager.get_room(room_id)
         reconnected = False
@@ -1783,19 +1986,56 @@ class ClientSession:
         room.offline.discard(self.player_id)
         if room.host_player_id in room.offline and not room.clients:
             room.host_player_id = self.player_id
+        self._detach_spectators(notify=not (self.engine is not None and self.engine.state.game_winner))
         self.finalize_match(reason="player_left")
         self._set_ai()
         self.room = room
         self.engine = None
         if self._writer is not None:
-            room.clients[self._writer] = self.player_id
+            self._room_manager.add_client(room, self._writer, self.player_id)
         if room.engine is not None:
             return self._snapshot_reply()
         return {"type": "lobby_state", "lobby": room.to_lobby_dict(self.player_id)}
 
     def _handle_leave_room(self) -> dict:
+        self._stop_spectating()
         self.finalize_match(reason="player_left")
         self._leave_current_room()
+        return {"type": "left_room"}
+
+    def _handle_spectate_match(self, payload: dict) -> dict:
+        match_id = str(payload.get("match_id", "")).strip()
+        if not match_id:
+            raise ValueError("match_id 不能为空。")
+        raw_name = payload.get("player_name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            self.display_name = raw_name.strip()[:40]
+        target: ClientSession | None = None
+        for s in list(self._sessions):
+            if (
+                s is not self
+                and s.room is None
+                and s.solo_ai
+                and s.engine is not None
+                and not s.engine.state.game_winner
+                and s.engine.state.match_id == match_id
+            ):
+                target = s
+                break
+        if target is None:
+            raise ValueError("该 AI 对局已结束或不存在。")
+        self._detach_spectators(notify=not (self.engine is not None and self.engine.state.game_winner))
+        self.finalize_match(reason="player_left")
+        self._set_ai()
+        self.engine = None
+        self._leave_current_room()
+        self._stop_spectating()
+        self._spectating_target = target
+        target._spectators.add(self)
+        return self._spectator_snapshot_reply(target)
+
+    def _handle_leave_spectate(self) -> dict:
+        self._stop_spectating()
         return {"type": "left_room"}
 
     def _handle_set_room_scenario(self, payload: dict) -> dict:
@@ -1919,7 +2159,9 @@ class ClientSession:
         engine = GameEngine.from_scenario(players, officers, scenario_path=scenario_path)
         if payload.get("auto_settle_economy", True):
             engine.settle_economy(self.player_id, expected_round=1)
+        self._detach_spectators(notify=not (self.engine is not None and self.engine.state.game_winner))
         self.finalize_match(reason="player_left")
+        self._stop_spectating()
         self._leave_current_room()
         self._human_player_name = player_name
         if player_name:
@@ -1975,7 +2217,9 @@ class ClientSession:
         use_online_ai = requested_provider in ("deepseek", "gemini_cli")
         if use_online_ai:
             self._authorize_deepseek(payload, consume=False)
+        self._detach_spectators(notify=not (self.engine is not None and self.engine.state.game_winner))
         self.finalize_match(reason="player_left")
+        self._stop_spectating()
         self._leave_current_room()
         self._human_player_name = player_name
         if player_name:
@@ -1988,7 +2232,7 @@ class ClientSession:
         self._set_ai(
             ai, use_online_ai, save_data.get("deepseek_attempted") is True,
             meter, human_cid=primary_cid, ai_cid=ai_cid, memory=save_data.get("ai_memory"),
-            provider=requested_provider,
+            provider=requested_provider, resumed=True,
         )
         if (self._ai_provider in _RL_LABELS and self._ai_provider == saved_provider
                 and save_data.get("rl_status") == "fallback"):
@@ -2758,6 +3002,59 @@ async def _broadcast_room(
     await asyncio.gather(*(_send_one(w, pid) for w, pid in peers))
 
 
+async def _broadcast_spectators(
+    host_session: ClientSession,
+    msg_type: str,
+    shared_payload: dict | None = None,
+) -> None:
+    specs = list(host_session._spectators)
+    if not specs:
+        return
+    shared_frame: bytes | None = (
+        encode_ws_frame(0x1, json.dumps(shared_payload).encode("utf-8"))
+        if shared_payload is not None
+        else None
+    )
+
+    async def _send_one(spec: ClientSession) -> None:
+        w = spec._writer
+        if w is None or w.is_closing():
+            spec._stop_spectating()
+            return
+        try:
+            if shared_frame is not None:
+                await _send_ws_frame(w, shared_frame)
+            elif msg_type == "state_snapshot" and host_session.engine is not None:
+                await _send_ws_json(w, spec._spectator_snapshot_reply(host_session))
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            spec._stop_spectating()
+
+    await asyncio.gather(*(_send_one(s) for s in specs))
+
+
+async def _notify_spectators_ended(
+    spectators: list[ClientSession],
+    message: str = "房主已离开或开始了新对局，观战已结束。",
+) -> None:
+    if not spectators:
+        return
+    frame = encode_ws_frame(
+        0x1,
+        json.dumps({"type": "spectate_ended", "message": message}).encode("utf-8"),
+    )
+
+    async def _send_one(spec: ClientSession) -> None:
+        w = spec._writer
+        if w is None or w.is_closing():
+            return
+        try:
+            await _send_ws_frame(w, frame)
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            pass
+
+    await asyncio.gather(*(_send_one(s) for s in spectators))
+
+
 _WS_KEEPALIVE_INTERVAL_SEC = 25.0
 
 
@@ -2844,6 +3141,10 @@ async def _handle_client(
                     continue
 
                 rtype = reply.get("type")
+                ended_specs = session._ended_spectators_to_notify[:]
+                session._ended_spectators_to_notify.clear()
+                if ended_specs:
+                    await _notify_spectators_ended(ended_specs)
                 if prev_room is not None and prev_room is not session.room and prev_room.clients:
                     await _broadcast_room(prev_room, "state_snapshot" if prev_room.engine else "lobby_state")
                 if rtype in ("combat_session_update", "production_assignment_update", "units_update") and session.room is not None:
@@ -2854,10 +3155,23 @@ async def _handle_client(
                     await _send_ws_json(writer, reply)
                 else:
                     await _send_ws_json(writer, reply)
+                    if session.room is None and session.solo_ai and session._spectators:
+                        if rtype in ("combat_session_update", "production_assignment_update", "units_update"):
+                            await _broadcast_spectators(session, rtype, shared_payload=reply)
+                        elif rtype == "state_snapshot":
+                            await _broadcast_spectators(session, "state_snapshot")
     except (asyncio.IncompleteReadError, ConnectionError):
         pass
     finally:
         _ACTIVE_SESSIONS.discard(session)
+        session._stop_spectating()
+        session._detach_spectators(
+            notify=not (session.engine is not None and session.engine.state.game_winner)
+        )
+        ended_specs = session._ended_spectators_to_notify[:]
+        session._ended_spectators_to_notify.clear()
+        if ended_specs:
+            await _notify_spectators_ended(ended_specs, "房主已断开连接，观战已结束。")
         session.finalize_match(reason="player_left")
         session.cancel_ai()
         if keepalive_task is not None:

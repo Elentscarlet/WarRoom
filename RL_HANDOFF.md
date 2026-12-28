@@ -1,8 +1,23 @@
 # Warroom 东线强化学习交接
 
+## 真人胜局与回放
+
+东线单人对 AI 的新对局从开局起记录玩家视角，真人获胜后才写入 `logs/human_wins/<match_id>.json`。目录与大厅的 `match_history.json` 同级，源码运行默认在 `server/logs/`，部署时以服务端的 `WARROOM_AI_DIR` 或可执行文件目录为准。普通战报轮转不清理胜局。读档续局仅保留恢复后的操作，写入独立的 `resumed/` 子目录。没有真人操作的对局、失败、平局、未结束、双人手动和多人房间均不写入。
+
+打开 [本地回放页](rl/human_replay.html) 并选择单局 JSON，即可按回合和操作查看局面。每帧记录一次玩家操作及自动结算后的可见变化，初始帧和单独的 AI 更新没有玩家操作。回放不重新掷骰。首帧给出初始局面，后续帧的 `changes` 按顶层字段整体替换。战斗报告保存在 `battle_reports`。为限制反复撤销带来的内存占用，单局帧数据超过 16 MiB 时放弃该局录制并写服务端错误日志。
+
+在仓库根目录执行以下命令，默认只读完整胜局。可把目录替换成单局文件或线上拷回的目录。输出文件须为新文件。
+
+```powershell
+python -X utf8 -m rl.human_replays server/logs/human_wins
+python -X utf8 -m rl.human_replays server/logs/human_wins --action submit_planning --output plans.jsonl
+```
+
+每行样本的 `observation` 为操作前局面，`action` 是服务端接受的玩家操作。暗标、未公开指令和战斗准备中的敌方姿态不会作为已知决策输入。可用 `server.warroom_server.human_replay.transitions` 读取操作前后局面。按 `match_id` 划分训练集和验证集，先筛查取消、撤销及异常操作。仅胜局数据适合提取示范打法，不能单独用于估计胜率。现有训练流程不会自动读取这些文件。历史战报缺失逐步操作，无法还原为完整样本。
+
 ## V3.3 搜索与重训实验
 
-东线「强化学习 AI」现使用 V3.3 试玩组合（德国第 20 步、苏联第 6 步）。游戏权重位于 `rl/east_v33/v33_best.npz`，详见 [运行说明](rl/east_v33/README.md)。本机复核记录在 `dist/v33_colab_24/REVIEW.md`，Windows 试玩版在 `dist/playtests/Warroom-V33-Playtest/`。
+东线「强化学习 AI」现使用 V3.3 试玩组合（德国第 20 步、苏联第 6 步）。游戏权重位于 `rl/east_v33/v33_best.npz`，详见 [运行说明](rl/east_v33/README.md)。本机复核记录在 `dist/v33_colab_24/REVIEW.md`，Windows 试玩版在 `dist/playtests/Warroom-V33-Playtest.zip`。
 
 新增德国训练对手池 `g9`。半数对局保留 V3.2，半数由苏联按玩家指令突袭 G9 后交给冻结 V3.3，3、4、5 油轮换。对阵原版 V3.3 德国时，三档苏联分别获 41、54、59 胜，每档 100 局。详细对照与续训命令见 [开局报告](rl/east_v33/README.md#原版-v33-接管与出价对照)。
 

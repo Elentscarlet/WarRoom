@@ -1,11 +1,12 @@
 import random
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 import numpy as np
 
 from rl.east_v3 import env as e
-from rl.east_v33 import micro, openings, opponents, player, search, train
+from rl.east_v33 import micro, openings, opponents, player, search, tanks, train
 from server.warroom_server.game import combat_session as rules
 from server.warroom_server.game.movement import navy_round_trip_paths
 
@@ -15,6 +16,112 @@ class EastV33Tests(unittest.TestCase):
     def setUpClass(cls):
         cls.models = search.load(player.BASE)
         cls.state = e.GameEngine(e._start_state()).settle_economy("p1", expected_round=1)
+
+    def tank_state(self, groups):
+        units = self.state.units.copy()
+        for uid, (tile, troops) in groups.items():
+            units["GER", uid] = replace(units["GER", uid], tile_id=tile, strength=troops)
+        return replace(self.state, units=units)
+
+    def test_joint_attack_arrives_from_three_origins_without_reorganization(self):
+        s = self.tank_state({"22": ("G8", {"arm": 5}), "37": ("G7", {"inf": 1}),
+                             "40": ("G9", {"art": 1})})
+        bot = tanks.TankPlayer(self.models, 7, k=1)
+        game = e.GameEngine(s)
+        answer, _ = bot.policy(game, e.Decision(s, "GER"))
+        self.assertFalse(answer["reorg"])
+        self.assertEqual(answer["oil_bid"], 0)
+        self.assertEqual({o["unit_id"] for o in answer["orders"] if o["to_tile_id"] == "R4"
+                          and s.units["GER", o["unit_id"]].unit_type == e.UnitType.ARMY}, {"22", "37", "40"})
+        game.submit_planning("SOV", 0, [])
+        first = game.state.turn_order_picker_queue[0]
+        game.pick_turn_order_slot("p1", first, int(first != "GER"))
+        game.pick_turn_order_slot("p1", e.OTHER[first], int(first == "GER"))
+        bot.act(game, "GER")
+        self.assertEqual(tanks._forces(game.state, "GER")["R4"], {"inf": 1, "art": 1, "arm": 5})
+
+    def test_tanks_can_attack_alone_and_use_support_already_on_target(self):
+        s = self.tank_state({"22": ("G8", {"arm": 5}), "37": ("R4", {"inf": 1}),
+                             "40": ("G9", {"art": 1})})
+        own, enemy = tanks._forces(s, "GER"), tanks._forces(s, "SOV")
+        moves = tanks._ground_moves(s)
+        self.assertEqual(tanks.joint_attack(s, own, enemy, moves, 2), {"22": "R4", "40": "R4"})
+        own.pop("R4")
+        self.assertEqual(tanks.joint_attack(s, own, enemy, moves, 1), {"22": "R4"})
+        self.assertEqual(tanks.joint_attack(s, own, enemy, moves, 0), {})
+        self.assertGreater(tanks.tanks_needed({"arm": 5}), tanks.tanks_needed({"inf": 2}))
+
+    def test_joint_attack_respects_shared_pinning(self):
+        s = self.tank_state({"22": ("G8", {"arm": 3}), "37": ("G8", {"arm": 3})})
+        units = s.units.copy()
+        units["SOV", "34"] = replace(units["SOV", "34"], tile_id="G8", strength={"inf": 2})
+        s = replace(s, units=units)
+        moves = tanks._ground_moves(s)
+        self.assertIn("R4", moves["22"])
+        self.assertIn("R4", moves["37"])
+        moves = {uid: moves[uid] for uid in ("22", "37")}
+        self.assertFalse(tanks.joint_attack(s, tanks._forces(s, "GER"), tanks._forces(s, "SOV"), moves, 2))
+
+    def tank_plan(self, state, orders):
+        base = dict(oil_bid=3, orders=[dict(unit_id=i, to_tile_id=t) for i, t in orders.items()])
+        d = e.Decision(state, "GER")
+        bot = tanks.TankPlayer(self.models, 7, k=1)
+        with patch.object(tanks, "plan", return_value=(base, [], None)):
+            answer, _ = bot.policy(e.GameEngine(state), d)
+        moves = {o["unit_id"]: o["to_tile_id"] for o in answer["orders"]}
+        self.assertEqual(len(moves), len(answer["orders"]))
+        self.assertLessEqual(len(moves), d.payload()["max_orders"])
+        self.assertIn(answer["oil_bid"], (0, 1))
+        self.assertFalse(answer["reorg"])
+        return moves
+
+    def test_opening_keeps_attacks_below_tank_threshold(self):
+        raids = {"22": "R4", "40": "R3", "61": "R6", "37": "R5"}
+        orders = self.tank_plan(self.state, raids)
+        self.assertLessEqual(raids.items(), orders.items())
+
+    def test_main_attack_keeps_surplus_troops_and_other_raids(self):
+        s = self.tank_state({"61": ("G6", {"inf": 2, "art": 2, "arm": 4})})
+        orders = self.tank_plan(s, {"22": "R4", "40": "R3"})
+        self.assertIn(orders["61"], {"R5", "R6"})
+        self.assertEqual((orders["22"], orders["40"]), ("R4", "R3"))
+
+    def test_empty_moscow_takes_priority_over_staging_even_with_one_tank(self):
+        s = self.tank_state({"48": ("R2", {"arm": 1})})
+        s = replace(s, units={k: u for k, u in s.units.items()
+                              if k[0] != "SOV" or u.tile_id not in {"R1", "R2"}})
+        orders = self.tank_plan(s, {"48": "R4"})
+        self.assertEqual(orders["48"], "R1")
+
+    def test_both_capitals_take_priority_over_a_joint_attack(self):
+        s = self.tank_state({"22": ("G8", {"arm": 5}), "61": ("R2", {"arm": 6})})
+        units = {k: u for k, u in s.units.items() if k[0] != "SOV" or u.tile_id != "R2"}
+        units["SOV", "34"] = replace(units["SOV", "34"], tile_id="G4", strength={"arm": 6})
+        s = replace(s, units=units)
+        self.assertGreater(e.capital_pressure(s, "GER"), 0)
+        orders = self.tank_plan(s, {"48": "G8", "61": "R1", "22": "G1"})
+        self.assertEqual(list(orders.items())[:2], [("22", "G1"), ("61", "R1")])
+        self.assertNotIn("48", orders)
+
+    def test_tank_production_replaces_only_a_missing_gun(self):
+        s = replace(self.state, round_state=replace(self.state.round_state, phase=e.Phase.PRODUCTION))
+        def purchase(state):
+            decision = e.Decision(state, "GER")
+            return decision.submit(e.GameEngine(state), tanks.production(decision))["units"]
+        self.assertEqual(purchase(s)["arm"], 4)
+        s = replace(s, units={k: replace(u, strength={t: n for t, n in u.strength.items() if t != "art"})
+                              if k[0] == "GER" else u for k, u in s.units.items()})
+        self.assertEqual(purchase(s)["arm"], 3)
+        self.assertEqual(purchase(s)["art"], 1)
+        self.assertEqual(purchase(replace(s, pending_deployments={"GER": {"G4": {"art": 1}}}))["arm"], 4)
+
+    def test_tanks_are_an_opt_in_german_opponent(self):
+        self.assertEqual([train.opponent_for("SOV", i, "tanks") for i in range(8)],
+                         ["v32", "tanks", "v32", "ger_r6_0", "v32", "ger_r5_0", "v32", "ger_r4_r6_3"])
+        for i in range(8):
+            self.assertEqual(train.opponent_for("GER", i, "tanks"), train.opponent_for("GER", i, "g9"))
+        with self.assertRaises(ValueError):
+            openings.match(("tanks", "ger_r6_0", 8, player.BASE, "v33", "GER"))
 
     def test_surface_expectation_and_type_advantage(self):
         # Offensive infantry has one HP, is immune to white, and dies on yellow or black.

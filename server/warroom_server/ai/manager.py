@@ -245,7 +245,7 @@ def _pick_bomb_target(targets, tile):
     return max(targets, key=_score)
 
 
-def _pick_air_landing_tile(state, cid, valid_tiles):
+def _pick_air_landing_tile(state, cid, valid_tiles, *, staging=None):
     """Choose the safest friendly landing tile (non-contested, garrisoned, away from enemy armies)."""
     def _score(tid):
         tile = state.tiles[tid]
@@ -272,6 +272,10 @@ def _pick_air_landing_tile(state, cid, valid_tiles):
             score += 25
         if tile.can_produce_units:
             score += 15
+        # Preserve a deliberate ferry flight unless enemy movement has made
+        # the planned base unsafe. Normal sorties still use the safety score.
+        if tid == staging and not tile.in_conflict and not adj_enemy_army:
+            score += 150
         return (score, tid)
 
     return max(valid_tiles, key=_score)
@@ -463,7 +467,7 @@ def _offline(engine, cid, on_offline, tid=None, apply_policy=None):
         on_offline(state, cid, decision, answer, selected)
 
 
-def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adaptive=False):
+def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adaptive=False, tree_rebase=False):
     state = engine.state
     actor = state.round_state.officers.scheduler
     phase = state.round_state.phase
@@ -537,7 +541,13 @@ def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adapti
     elif phase == Phase.REFIT_DEPLOY:
         for air in state.to_snapshot(country.player_id)["refit_pending_air"]:
             if air["country_id"] == cid and air["valid_tiles"]:
-                best_tile = _pick_air_landing_tile(state, cid, air["valid_tiles"])
+                staging = None
+                if tree_rebase and not any(
+                    r.get("tile_id") == air["tile_id"] and r.get("round") == state.round_state.round_number
+                    for r in state.battle_reports
+                ):
+                    staging = air["tile_id"]
+                best_tile = _pick_air_landing_tile(state, cid, air["valid_tiles"], staging=staging)
                 engine.land_air_unit(cid, air["unit_id"], best_tile)
                 return
         for tid, troops in state.pending_deployments.get(cid, {}).items():
@@ -674,7 +684,7 @@ def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adapti
 
 
 def advance(engine: GameEngine, cid: str, *, defer=None, on_offline=None, apply_policy=None,
-            adaptive=False, controller=None) -> None:
+            adaptive=False, controller=None, tree_rebase=False) -> None:
     """Process one decision at a time until the next human input."""
     for _ in range(512):
         before = engine.state
@@ -690,7 +700,7 @@ def advance(engine: GameEngine, cid: str, *, defer=None, on_offline=None, apply_
         if controller is not None:
             controller.act(engine, cid, on_offline=on_offline)
         else:
-            _step(engine, cid, on_offline, defer, apply_policy, adaptive=adaptive)
+            _step(engine, cid, on_offline, defer, apply_policy, adaptive=adaptive, tree_rebase=tree_rebase)
         if engine.state is before:
             return
     raise RuntimeError("AI decision limit exceeded")

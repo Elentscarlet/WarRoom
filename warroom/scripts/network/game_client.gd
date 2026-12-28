@@ -13,6 +13,7 @@ signal save_exported(save_data: Dictionary)
 signal movement_pin_choice(info: Dictionary)
 signal movement_route_choice(info: Dictionary)
 signal left_room()
+signal spectate_ended(message: String)
 signal request_failed(message: String)
 
 const DEFAULT_HOST := "127.0.0.1"
@@ -219,6 +220,19 @@ func get_hall_state(player_name: String = "") -> void:
 
 func get_match_report(match_id: String) -> void:
 	_send_or_queue({"type": "get_match_report", "match_id": match_id})
+
+
+func spectate_match(match_id: String, player_name: String = "") -> void:
+	_active_room_id = ""
+	_reconnect_token = ""
+	var payload := {"type": "spectate_match", "match_id": match_id}
+	if not player_name.strip_edges().is_empty():
+		payload["player_name"] = player_name.strip_edges()
+	_send_or_queue(payload)
+
+
+func leave_spectate() -> void:
+	_send_or_queue({"type": "leave_spectate"})
 
 
 func combat_open_session(tile_id: String) -> void:
@@ -658,7 +672,7 @@ func _queue_rejoin_if_needed() -> void:
 func _send_or_queue(payload: Dictionary) -> void:
 	var msg_type := str(payload.get("type", ""))
 	if _peer.get_ready_state() != WebSocketPeer.STATE_OPEN:
-		if msg_type not in ["create_room", "create_room_from_save", "join_room", "leave_room", "start_solo", "start_solo_from_save", "ping", "register_hall", "get_hall_state", "get_match_report"]:
+		if msg_type not in ["create_room", "create_room_from_save", "join_room", "leave_room", "spectate_match", "leave_spectate", "start_solo", "start_solo_from_save", "ping", "register_hall", "get_hall_state", "get_match_report"]:
 			_queue_rejoin_if_needed()
 	_pending_messages.append(payload)
 	if _peer.get_ready_state() == WebSocketPeer.STATE_OPEN:
@@ -903,6 +917,8 @@ func _drain_packets() -> void:
 			_reconnect_token = ""
 			_was_connected = false
 			left_room.emit()
+		elif msg_type == "spectate_ended":
+			spectate_ended.emit(str(parsed.get("message", "观战已结束")))
 		elif msg_type == "error":
 			_joining_room = false
 			request_failed.emit(str(parsed.get("message", "结算请求失败")))

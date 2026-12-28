@@ -20,6 +20,7 @@ from rl.east_v3 import inference as v32
 from .opponents import DEFAULT_WEIGHTS, G9_BIDS, GERMAN_OPENINGS, GermanPlayer, SovietPlayer, opening
 from .player import BASE
 from .search import load
+from .tanks import TankPlayer
 from .train import BASE_HASH
 
 
@@ -67,7 +68,11 @@ def match(job):
     prior = random.getstate()
     try:
         bots = {}
-        if version == "v33":
+        if version == "tanks":
+            if "GER" in plans:
+                raise ValueError("Tank strategy replaces German scripted orders")
+            bots["GER"] = TankPlayer(_models(weights), seed)
+        elif version == "v33":
             bots["GER"] = GermanPlayer(_models(weights), seed, name if side == "GER" else "free")
         if soviet == "v33":
             bots["SOV"] = SovietPlayer(_models(weights), seed, name if side == "SOV" else "free")
@@ -153,17 +158,19 @@ if __name__ == "__main__":
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--side", choices=("GER", "SOV"), default="SOV", help="Country using the human opening")
     p.add_argument("--soviet", choices=("v32", "v33"), default="v32")
-    p.add_argument("--germany", nargs="+", choices=("v32", "v33"), default=("v32", "v33"))
+    p.add_argument("--germany", nargs="+", choices=("v32", "v33", "tanks"), default=("v32", "v33"))
     p.add_argument("--openings", nargs="+")
     p.add_argument("--out", type=Path)
     args = p.parse_args()
+    if "tanks" in args.germany and args.side == "GER":
+        p.error("Use --side SOV when Germany plays the tank strategy")
     choices = ("free", *GERMAN_OPENINGS) if args.side == "GER" else ("free", "r6", *G9_BIDS)
     if not args.openings:
         args.openings = choices
     elif not set(args.openings) <= set(choices):
         p.error(f"Choose {args.side} openings from {choices}")
     if args.out is None:
-        prefix = "german" if args.side == "GER" else "continuation"
+        prefix = "tanks" if "tanks" in args.germany else "german" if args.side == "GER" else "continuation"
         args.out = Path(f"dist/v33_openings/{prefix}_{args.soviet}.json")
     if min(args.games, args.workers) < 1 or args.seed < 0:
         p.error("Expected positive budgets and a nonnegative seed")

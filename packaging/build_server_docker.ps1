@@ -103,6 +103,8 @@ try {
     $DeployDoc = @"
 # Warroom Server v$AppVersion Docker 部署说明
 
+东线真人战胜 AI 后，服务端将回放写入挂载目录的 ``logs/human_wins/``。续局单独写入 ``resumed/``。请保持目录可写，定期备份并检查磁盘空间。可把单局 JSON 复制到本地，用 Windows 包中的 ``human_replay.html`` 查看。
+
 内含 Linux x86-64 和 ARM64 的 NumPy 安装包，构建时从本地校验并安装，无需访问 PyPI。首次拉取 Python 基础镜像或安装可选的 Gemini CLI 仍需联网。东线默认使用 V3.3，保留 V3.2、V3.1 权重以兼容旧存档，CPU 即可运行。默认端口 ``8765``，健康检查 ``GET /health``。
 
 ## 1. 上传并解压到云服务器

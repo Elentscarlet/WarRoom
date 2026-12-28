@@ -32,6 +32,153 @@ class DecisionTreeOpponentTests(unittest.TestCase):
                 self.assertIn("orders", validated)
                 self.assertGreater(len(validated["orders"]), 0, f"{preset}/{cid} should mobilize units")
 
+    def test_opening_reserves_orders_for_air_and_reinforcements(self) -> None:
+        state = self._new_eastern_front().state
+        for cid in ("GER", "SOV"):
+            plan = Decision(state, cid).offline()
+            self.assertGreaterEqual(plan["oil_bid"], 3)
+            orders = plan["orders"]
+            self.assertEqual(len({o["unit_id"] for o in orders}), len(orders))
+            self.assertLessEqual(len(orders), 9)
+            self.assertNotIn("reorg", plan)
+            strikes = set()
+            support = set()
+            reserves = set()
+            for order in orders:
+                u = state.units[cid, order["unit_id"]]
+                dst = order["to_tile_id"]
+                if u.unit_type == "air_force":
+                    support.add(dst)
+                elif dst in state.countries[cid].tile_ids:
+                    reserves.add(dst)
+                else:
+                    strikes.add(dst)
+            self.assertTrue(strikes & support)
+            self.assertTrue(reserves)
+
+    def test_threatened_capital_keeps_garrison_and_calls_neighbors(self) -> None:
+        state = self._new_eastern_front().state
+        units = {
+            ("GER", "1"): Unit("1", "G1", "army", {"inf": 2}, False),
+            ("GER", "2"): Unit("2", "G4", "army", {"inf": 3, "arm": 2}, False),
+            ("GER", "3"): Unit("3", "G5", "air_force", {"ftr": 2}, False),
+            ("SOV", "4"): Unit("4", "G8", "army", {"inf": 3, "art": 1, "arm": 2}, False),
+            ("SOV", "5"): Unit("5", "G7", "army", {"inf": 3}, False),
+        }
+        plan = Decision(replace(state, units=units), "GER").offline()
+        orders = {o["unit_id"]: o["to_tile_id"] for o in plan["orders"]}
+        self.assertNotIn("1", orders)
+        self.assertEqual(orders["2"], "G1")
+        self.assertEqual(orders["3"], "G1")
+
+    def test_breakthrough_prioritizes_capital_without_sacrificing_lone_scout(self) -> None:
+        state = self._new_eastern_front().state
+        units = {
+            ("GER", "1"): Unit("1", "R5", "army", {"inf": 1}, False),
+            ("SOV", "2"): Unit("2", "R1", "army", {"inf": 3, "art": 1, "arm": 3}, False),
+        }
+        first = Decision(replace(state, units=units), "GER").offline()
+        self.assertNotIn("R1", [o["to_tile_id"] for o in first["orders"]])
+        units["GER", "3"] = Unit("3", "R7", "army", {"art": 1, "arm": 5}, False)
+        second = Decision(replace(state, units=units), "GER").offline()
+        self.assertEqual([o["to_tile_id"] for o in second["orders"]], ["R1", "R1"])
+
+    def test_planning_does_not_read_current_bid_or_roll_tie_breaks(self) -> None:
+        import random
+
+        state = self._new_eastern_front().state
+        expected = Decision(state, "GER").offline()
+        before = random.getstate()
+        for bid in (0, expected["oil_bid"]):
+            pending = replace(state, planning_bids={"SOV": bid}, planning_orders={"SOV": []})
+            self.assertEqual(Decision(pending, "GER").offline(), expected)
+        self.assertEqual(random.getstate(), before)
+
+    def test_decisive_air_support_and_surface_cap(self) -> None:
+        from server.warroom_server.game.combat_session import LAND_SLOTS, MAX_DICE_PER_STAGE
+
+        state = self._new_eastern_front().state
+        units = {
+            ("GER", "1"): Unit("1", "G1", "army", {"inf": 5, "arm": 3}, False),
+            ("GER", "2"): Unit("2", "G1", "army", {"art": 2}, False),
+            ("GER", "3"): Unit("3", "G5", "air_force", {"ftr": 3, "bmr": 1}, False),
+            ("SOV", "4"): Unit("4", "G1", "army", {"inf": 2, "art": 4, "arm": 2}, False),
+        }
+        st = replace(state, units=units)
+        orders = Decision(st, "GER").offline()["orders"]
+        self.assertIn({"unit_id": "3", "to_tile_id": "G1"}, orders)
+        units["GER", "3"] = replace(units["GER", "3"], tile_id="G1")
+        battle = replace(st, combat_sessions={"G1": open_combat_session("G1", st.tiles["G1"], units)},
+                         round_state=replace(st.round_state, phase=Phase.COMBAT))
+        decision = Decision(battle, "GER", "G1")
+        stances = decision.validate(decision.offline())["stances"]
+        dice = sum(slot["surface"] * stances.get(slot["troop"], {}).get(slot["stance"], 0)
+                   for slot in LAND_SLOTS if slot["surface_label"] == "对地")
+        self.assertEqual(dice, MAX_DICE_PER_STAGE)
+        self.assertEqual(stances["inf"], {"防御": 5})
+        self.assertEqual(stances["arm"], {"进攻": 1, "防御": 2})
+
+    def test_raid_exposed_production_but_avoid_heavy_flak(self) -> None:
+        state = self._new_eastern_front().state
+        units = {("GER", "11"): Unit("11", "G1", "air_force", {"bmr": 1}, False)}
+        st = replace(state, units=units, pending_deployments={"SOV": {"R4": {"arm": 2}}})
+        raid = {"unit_id": "11", "to_tile_id": "R4"}
+        self.assertIn(raid, Decision(st, "GER").offline()["orders"])
+        protected = {**units, ("SOV", "1"): Unit("1", "R4", "army", {"art": 3}, False)}
+        self.assertNotIn(raid, Decision(replace(st, units=protected), "GER").offline()["orders"])
+
+    def test_surplus_aircraft_cover_secondary_battle(self) -> None:
+        state = self._new_eastern_front().state
+        units = {
+            ("GER", "1"): Unit("1", "G1", "army", {"arm": 8}, False),
+            ("GER", "2"): Unit("2", "G1", "army", {"arm": 8}, False),
+            ("SOV", "3"): Unit("3", "G1", "army", {"inf": 6}, False),
+            ("GER", "4"): Unit("4", "G4", "air_force", {"ftr": 3}, False),
+            ("GER", "5"): Unit("5", "G6", "army", {"inf": 2}, False),
+            ("SOV", "6"): Unit("6", "G6", "army", {"inf": 3}, False),
+        }
+        orders = Decision(replace(state, units=units), "GER").offline()["orders"]
+        self.assertIn({"unit_id": "4", "to_tile_id": "G6"}, orders)
+
+    def test_pinned_stacks_share_one_mobile_surplus(self) -> None:
+        state = self._new_eastern_front().state
+        units = {
+            ("GER", "1"): Unit("1", "G7", "army", {"inf": 3}, False),
+            ("GER", "2"): Unit("2", "G7", "army", {"art": 1, "arm": 2}, False),
+            ("SOV", "3"): Unit("3", "G7", "army", {"inf": 4}, False),
+        }
+        plan = Decision(replace(state, units=units), "GER").offline()
+        self.assertEqual(len(plan["orders"]), 1)
+
+    def test_bomber_is_escorted_against_fighters(self) -> None:
+        state = self._new_eastern_front().state
+        units = {
+            ("GER", "1"): Unit("1", "G1", "air_force", {"bmr": 1}, False),
+            ("GER", "2"): Unit("2", "G1", "air_force", {"ftr": 2}, False),
+            ("SOV", "3"): Unit("3", "R4", "air_force", {"ftr": 1}, False),
+        }
+        st = replace(state, units=units, pending_deployments={"SOV": {"R4": {"arm": 2}}})
+        plan = Decision(st, "GER").offline()
+        self.assertEqual({o["unit_id"] for o in plan["orders"] if o["to_tile_id"] == "R4"}, {"1", "2"})
+
+    def test_air_reserve_rebases_toward_front_without_flying_into_flak(self) -> None:
+        from server.warroom_server.ai.manager import _pick_air_landing_tile
+
+        state = self._new_eastern_front().state
+        units = {
+            ("SOV", "1"): Unit("1", "R5", "army", {"inf": 2}, False),
+            ("SOV", "2"): Unit("2", "R13", "air_force", {"ftr": 2}, False),
+            ("GER", "3"): Unit("3", "G6", "army", {"art": 3, "arm": 3}, False),
+            ("GER", "4"): Unit("4", "G7", "army", {"art": 3, "arm": 3}, False),
+        }
+        st = replace(state, units=units)
+        plan = Decision(st, "SOV").offline()
+        dest = next(o["to_tile_id"] for o in plan["orders"] if o["unit_id"] == "2")
+        self.assertIn(dest, state.countries["SOV"].tile_ids)
+        self.assertNotEqual(dest, "R13")
+        self.assertEqual(_pick_air_landing_tile(st, "SOV", ["R1", dest], staging=dest), dest)
+        self.assertEqual(_pick_air_landing_tile(st, "SOV", ["R1", "R5"], staging="R5"), "R1")
+
     def test_combat_pure_air_raid_and_zero_air_branches(self) -> None:
         eng = self._new_eastern_front()
         bot = DecisionTreeOpponent.from_preset("balanced", seed=1)

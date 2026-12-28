@@ -1,1 +1,1 @@
-__version__ = "1.0.7-patch2"
+__version__ = "1.0.7-patch3"

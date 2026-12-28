@@ -148,6 +148,7 @@ def serialize_match_state(
         "turn_order": list(state.turn_order),
         "railways": {tid: list(dests) for tid, dests in state.railways.items()},
         "movement_log": list(state.movement_log),
+        "army_origins": [[cid, uid, *locations] for (cid, uid), locations in state.army_origins.items()],
         "previous_operations": {cid: [dict(op) for op in ops] for cid, ops in state.previous_operations.items()},
         "movement_order_states": {
             cid: list(states) for cid, states in state.movement_order_states.items()
@@ -377,6 +378,17 @@ def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]
 
     match_id = save_data.get("match_id")
     previous = raw.get("previous_operations", {})
+    origins = {}
+    records = raw.get("army_origins", [])
+    if not isinstance(records, list):
+        raise ValueError("Invalid army origins")
+    for record in records:
+        if not isinstance(record, list) or len(record) not in (3, 4) or not all(isinstance(v, str) for v in record):
+            raise ValueError("Invalid army position record")
+        cid, uid, *positions = record
+        if cid not in countries or any(t not in tiles or tiles[t].is_sea for t in positions):
+            raise ValueError("Invalid army position")
+        origins[cid, uid] = tuple(positions)
     if not isinstance(previous, dict):
         raise ValueError("Invalid previous operations")
     if match_id is not None and (not isinstance(match_id, str) or not match_id.strip()):
@@ -404,6 +416,7 @@ def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]
         ),
         railways=railways,
         movement_log=tuple(dict(x) for x in (raw.get("movement_log") or ())),
+        army_origins=origins,
         previous_operations={
             cid: [{"target": op["target"], "result": op["result"]} for op in ops[:9]
                   if isinstance(op, dict) and isinstance(op.get("target"), str)

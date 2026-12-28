@@ -8,6 +8,7 @@ from unittest.mock import patch
 from server.tests.test_engine_and_server import _encode_client_frame
 from server.warroom_server.ai import llm_client
 from server.warroom_server.ai.billing import DAILY_BUDGET, Meter
+from server.warroom_server.ai.decision import Decision
 from server.warroom_server.transport import ClientSession, read_ws_frame, start_ws_server
 
 
@@ -102,7 +103,6 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         return None
 
     async def test_combat_split_private_and_logged(self):
-        from server.warroom_server.ai.decision import Decision
         choice = {"stances": {"inf": {"进攻": 3, "防御": 1}, "arm": {"进攻": 2}, "art": {"防空": 1}}}
         with patch.object(llm_client, "choose", return_value=(choice, None)) as provider:
             await self.open_battle()
@@ -603,11 +603,13 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.session.meter.summary()["balance_synced"])
         with patch.object(llm_client, "choose", return_value=({"id": "unknown", "oil_bid": 100}, None)) as mock:
             self.start()
+            fallback = Decision(self.session.engine.state, "SOV").offline()
             self.send("submit_planning")
             await self.session._ai_task
             state = self.send("get_state")["state"]
             self.assertEqual(state["deepseek_status"], "invalid_reply")
-            self.assertEqual(state["planning_bids"]["SOV"], 1)
+            self.assertEqual(state["planning_bids"]["SOV"], fallback["oil_bid"])
+            self.assertTrue(self.session.engine.state.planning_orders["SOV"])
             self.assertEqual(mock.await_count, 2)
 
     async def test_invalid_reply_retry_recovers_with_error_feedback(self):
@@ -868,6 +870,7 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
     async def test_engine_rejects_answer_and_uses_offline_plan(self):
         with patch.object(llm_client, "choose", side_effect=answer) as mock:
             self.start()
+            fallback = Decision(self.session.engine.state, "SOV").offline()
             original = self.session.engine.submit_planning
 
             def reject_bid(cid, bid, orders):
@@ -880,7 +883,8 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
                 await self.session._ai_task
             state = self.send("get_state")["state"]
             self.assertEqual(state["deepseek_status"], "invalid_reply")
-            self.assertEqual(state["planning_bids"]["SOV"], 1)
+            self.assertEqual(state["planning_bids"]["SOV"], fallback["oil_bid"])
+            self.assertTrue(self.session.engine.state.planning_orders["SOV"])
             self.assertEqual(mock.await_count, 2)
 
     async def test_reload_and_cancel_discard_late_answer(self):
@@ -896,6 +900,7 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
 
             with patch.object(llm_client, "choose", side_effect=late) as mock:
                 self.start()
+                fallback = Decision(self.session.engine.state, "SOV").offline()
                 self.send("submit_planning")
                 task = self.session._ai_task
                 await asyncio.wait_for(entered.wait(), 3)
@@ -908,7 +913,8 @@ class DeepSeekTests(unittest.IsolatedAsyncioTestCase):
                     self.send("get_state")
                 await task
                 state = self.send("get_state")["state"]
-                self.assertEqual(state["planning_bids"]["SOV"], 1)
+                self.assertEqual(state["planning_bids"]["SOV"], fallback["oil_bid"])
+                self.assertTrue(self.session.engine.state.planning_orders["SOV"])
                 self.assertEqual(state["deepseek_status"], "restored" if reload else "stale")
                 self.assertEqual(state["deepseek_usage"]["unknown"], 1)
                 self.assertFalse(state["deepseek_usage"]["balance_synced"])

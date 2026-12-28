@@ -8,6 +8,7 @@ from math import comb
 from server.warroom_server.ai.manager import _LOW_TO_HIGH_TROOPS, _take
 from server.warroom_server.game.combat_session import DICE_FACES, MAX_DICE_PER_STAGE, _BOMB_TROOPS
 from server.warroom_server.game.models import UnitType
+from server.warroom_server.game.movement import _required_pinned_troops, find_movement_route
 from server.warroom_server.game.refit import MAX_UNIT_SIZE, valid_air_landing_tiles
 
 
@@ -52,13 +53,23 @@ def stack_composition_score(force) -> float:
     return score
 
 
+def _front_tiles(state, cid):
+    enemy = {t for c, country in state.countries.items() if c != cid
+             for t in country.tile_ids if not state.tiles[t].is_sea}
+    enemy.update(u.tile_id for (c, _), u in state.units.items()
+                 if c != cid and u.unit_type == UnitType.ARMY and not state.tiles[u.tile_id].is_sea)
+    return enemy | {n for tid in enemy for n in state.tiles[tid].neighbor_ids}
+
+
 def production_mix(allocations, state=None, cid=None) -> float:
     """Reward factory builds that establish three-color and 1+1+N land stacks."""
     best_batch = 0.0
-    for troops in allocations.values():
+    line = _front_tiles(state, cid) if state is not None and cid is not None else None
+    for tid, troops in allocations.items():
         g = {k: int(troops.get(k, 0)) for k in GROUND}
         if min(g.values()) > 0:
-            best_batch = max(best_batch, 0.55 * stack_composition_score(g))
+            weight = 1.0 if line is None or tid in line else 0.5
+            best_batch = max(best_batch, weight * 0.55 * stack_composition_score(g))
 
     if state is None or cid is None:
         return min(1.8, best_batch)
@@ -81,6 +92,8 @@ def production_mix(allocations, state=None, cid=None) -> float:
         before = existing_by_tile[tid]
         after = before + add_g
         gain = stack_composition_score(after) - stack_composition_score(before)
+        if tid not in line:
+            gain *= 0.5
         if gain > best_gain:
             best_gain = gain
 
@@ -130,9 +143,10 @@ def board_combined_arms_bonus(state, cid: str) -> float:
     for (owner, _), u in state.units.items():
         if owner == cid and u.unit_type == UnitType.ARMY and not state.tiles[u.tile_id].is_sea:
             by_tile[u.tile_id].update(u.strength)
+    line = _front_tiles(state, cid)
     scores = [
-        stack_composition_score(force)
-        for force in by_tile.values()
+        stack_composition_score(force) * (1.0 if tid in line else 0.5)
+        for tid, force in by_tile.items()
         if sum(force.get(k, 0) for k in GROUND) >= 3
     ]
     if not scores:
@@ -202,6 +216,109 @@ def _raid_value(builds, bombers):
         value += used * worth
         black -= used
     return value
+
+
+def _interception_tiles(state, foe, stations):
+    """Public threats only. A land unit can enter an enemy station by one step, not by rail."""
+    threats = set()
+    for (owner, _), u in state.units.items():
+        if owner != foe or u.unit_type != UnitType.ARMY:
+            continue
+        src = state.tiles[u.tile_id]
+        for tid in stations.intersection(src.neighbor_ids) - threats:
+            pinned = _required_pinned_troops(
+                u, foe, src, state.units, pact_active=state.pact_active,
+                next_tile=state.tiles[tid], countries=state.countries,
+            )
+            if pinned >= sum(u.strength.values()):
+                continue
+            path, _ = find_movement_route(
+                foe, u, tid, state.countries, state.tiles, state.units, state.railways,
+                pact_active=state.pact_active, scenario_id=state.scenario_id,
+            )
+            if path:
+                threats.add(tid)
+    return threats
+
+
+class RailPlan:
+    """Score only legal reserve moves. Never change a destination after bids are revealed."""
+
+    def __init__(self, state, cid, foe, legal, paths, distance, last_bid, max_bid):
+        their_oil = state.countries[foe].stockpile.oil
+        self.expected = min(their_oil, last_bid if last_bid >= 0 else 2)
+        # Don't rely on winning a bidding war at the cost of the last production oil.
+        reserve = 2 if their_oil > state.countries[cid].stockpile.oil else 0
+        self.can_lead = max_bid > self.expected and state.countries[cid].stockpile.oil > self.expected + reserve
+        stations = {tid for path in paths.values() for tid in path[1:]}
+        threats = _interception_tiles(state, foe, stations)
+        self.risks = {key: threats.intersection(path[1:]) for key, path in paths.items()}
+        self.load = Counter()
+        self.exposed = 0
+        self.stalled = set()
+        self.staging = set()
+        self.progress = {}
+        self.can_advance = set()
+        self.failed = {o["target"] for o in state.previous_operations.get(cid, ())
+                       if o.get("result") in ("skipped", "invalid")}
+        own = set(state.countries[cid].tile_ids)
+        for uid, options in legal.items():
+            u = state.units[cid, uid]
+            depth = distance.get(u.tile_id, 0)
+            if u.unit_type != UnitType.ARMY or depth <= 1 or u.tile_id not in own:
+                continue
+            origins = state.army_origins.get((cid, uid), ())
+            if len(origins) == 2:
+                a, b = (distance.get(t, 0) for t in origins)
+                if 1 < a <= b <= depth:
+                    self.stalled.add(uid)
+            risky = {dst for dst, *_ in options if self.risks.get((uid, dst))}
+            for dst, *_ in options:
+                if dst not in own or dst not in distance:
+                    continue
+                self.progress[uid, dst] = depth - distance[dst]
+                if depth > distance[dst]:
+                    self.can_advance.add(uid)
+                if (depth > distance[dst] and not self.risks.get((uid, dst))
+                        and risky.intersection(state.tiles[dst].neighbor_ids)):
+                    self.staging.add((uid, dst))
+
+    def commit(self, uid, dst, movable):
+        risks = self.risks.get((uid, dst))
+        if risks:
+            # One formation can cross several threatened stations. Count its troops just once.
+            self.exposed += movable
+            self.load.update({tid: movable for tid in risks})
+
+    def adjustment(self, uid, dst):
+        key = uid, dst
+        risk = self.risks.get(key)
+        stalled = uid in self.stalled
+        progress = self.progress.get(key)
+        score = 0.0
+        if progress is not None and uid in self.can_advance:
+            if progress > 0:
+                score += 1.5 if stalled else 0.45
+            else:
+                score -= 2.5 if stalled else 1.25
+        if risk:
+            shared = max(self.load[t] for t in risk)
+            score -= 0.20 + min(0.9, 0.10 * shared)
+            if not self.can_lead or stalled or dst in self.failed:
+                score -= 2.4
+        elif key in self.staging:
+            score += 2.8 if stalled or not self.can_lead else 0.25
+        return score
+
+    def bid_score(self, bid):
+        # A tie protects half the expected force. Additional oil beyond a winning bid
+        # buys no extra protection. Retain the network's production opportunity cost.
+        if not self.exposed:
+            return 0.0
+        concentration = max(self.load.values())
+        value = min(PRIOR_SCALE, 0.10 * self.exposed + 0.45 * max(0, concentration - 6))
+        lead = 1.0 if bid > self.expected else 0.5 if bid == self.expected else 0.0
+        return value * (lead - 0.5) - 0.12 * max(0, bid - self.expected)
 
 
 class FrontPlan:
@@ -289,10 +406,10 @@ class FrontPlan:
             front_threat = self.front[dst]
             score += 0.65 * (_front_value(combined, front_threat) - _front_value(there, front_threat))
         elif dst in self.own_tiles and _power(there) and sum(combined[k] for k in GROUND) <= MAX_UNIT_SIZE:
-            # Encourage consolidating rear units into three-color 1+1+N stacks before entering combat.
+            # Rear consolidation is only a tie-breaker. Combat composition keeps its full value.
             comp_gain = stack_composition_score(combined) - stack_composition_score(there)
             if comp_gain > 0:
-                score += 0.35 * comp_gain
+                score += 0.07 * comp_gain
         if dst in self.foe_capitals:
             # Decisive capital strike stays high-priority without blindly drowning out front tactics.
             score += 2.8 if _power(there) < max(2, 1.5 * opposing) else 0.0

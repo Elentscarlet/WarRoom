@@ -2259,9 +2259,17 @@ class GameEngine:
         next_turn_index = self._state.movement_turn_index
         next_units = self._state.units
         next_log = self._state.movement_log
+        origins = self._state.army_origins
         next_pending_carrier: tuple[tuple[str, str], ...] = ()
         next_countries = self._state.countries
         if not remaining:
+            # Record once, before anyone moves, including formations with no written order.
+            if self._state.scenario_id == "eastern_front":
+                origins = {
+                    key: (*origins.get(key, ())[-1:], u.tile_id)
+                    for key, u in self._state.units.items()
+                    if u.unit_type == UnitType.ARMY and not self._state.tiles[u.tile_id].is_sea
+                }
             paid_countries = dict(self._state.countries)
             for bid_cid, bid_amt in self._state.planning_bids.items():
                 if bid_amt > 0 and bid_cid in paid_countries:
@@ -2333,6 +2341,7 @@ class GameEngine:
             movement_order_states=next_order_states,
             movement_turn_index=next_turn_index,
             movement_log=next_log,
+            army_origins=origins,
             carrier_pending_fleets=next_pending_carrier,
             phase_confirmations=next_confs,
             combat_start_contested_sea_tiles=contested_sea,

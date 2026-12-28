@@ -6,14 +6,15 @@
 
 ## 0. 架构与目录隔离说明
 
-- 服务端使用 Python 3.12，镜像内含东线 V3.2 权重和 NumPy，可直接在 CPU 上推理。
+- 服务端使用 Python 3.12，东线默认模型为 V3.3，保留 V3.2 和 V3.1 权重，使用 NumPy 在 CPU 上推理。
 - 默认监听 WebSocket 端口 `8765`，同时提供健康检查接口 `GET /health`。
 - 通过挂载宿主机 `./runtime` → 容器 `/app/runtime`（`WARROOM_AI_DIR=/app/runtime`），所有运行时敏感文件与镜像完全隔离：
   ```text
   runtime/
   ├── deepseek.ini      # DeepSeek API 密钥与预算/思考参数（chmod 600）
   ├── ai_keys.json      # 玩家访问密钥库（仅存 SHA-256 哈希，自动创建）
-  └── logs/ai/          # 每局 AI 决策日志（.json）与战报（.md），含结局埋点
+  ├── logs/ai/          # 每局 AI 决策日志（.json）与战报（.md），含结局埋点
+  └── logs/human_wins/  # 真人胜局回放，读档续局在 resumed/，请定期备份
   ```
 - **切勿单文件挂载** `ai_keys.json`（Linux Docker 单文件挂载会导致原子替换写盘报 `Device or resource busy`），请始终挂载整个 `./runtime` 目录。
 

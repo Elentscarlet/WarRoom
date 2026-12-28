@@ -21,6 +21,7 @@ from rl.east_v3.env import SIDE
 from .opponents import DEFAULT_WEIGHTS, G9_BIDS, GERMAN_OPENINGS, V33_HASH, GermanPlayer, SovietPlayer
 from .player import BASE, play
 from .search import load
+from .tanks import TankPlayer
 
 BASE_HASH = "d53456f44582801bacfb92db74eca2e8eb024647287e7841f48d909bd134f931"
 LEVELS = ("strategy", "production")
@@ -33,9 +34,11 @@ def models(path):
 
 def opponent_for(cid, index, pool_name):
     """Keep the original G9 schedule and optionally train both sides against players."""
-    if pool_name == "v32" or index % 2 == 0 or (cid == "SOV" and pool_name != "human"):
+    if pool_name == "v32" or index % 2 == 0 or (cid == "SOV" and pool_name == "g9"):
         return "v32"
     openings = tuple(G9_BIDS if cid == "GER" else GERMAN_OPENINGS)
+    if cid == "SOV" and pool_name == "tanks":
+        openings = ("tanks", *openings)
     return openings[(index // 2) % len(openings)]
 
 
@@ -43,7 +46,9 @@ def game(job):
     path, cid, seed, train, k, width, opponent = job
     try:
         bot = None
-        if opponent != "v32":
+        if opponent == "tanks":
+            bot = TankPlayer(models(DEFAULT_WEIGHTS), seed)
+        elif opponent != "v32":
             controller = SovietPlayer if cid == "GER" else GermanPlayer
             bot = controller(models(DEFAULT_WEIGHTS), seed, opponent)
         outcome, turn, traces, log = play(
@@ -151,7 +156,7 @@ def run(args):
     torch.manual_seed(3307)
     root = args.out
     pool_name = args.opponent_pool
-    if pool_name in ("g9", "human"):
+    if pool_name != "v32":
         if (root / "v33_best.npz").resolve() == DEFAULT_WEIGHTS.resolve():
             raise ValueError("Choose a separate output directory to keep the original V3.3 frozen")
         if hashlib.sha256(DEFAULT_WEIGHTS.read_bytes()).hexdigest() != V33_HASH:
@@ -189,8 +194,8 @@ def run(args):
         german_openings_start = ck.get("german_openings_start")
         if g9_start is not None and (pool_name == "v32" or ck["soviet_hash"] != V33_HASH):
             raise ValueError("Resume the mixed opponent checkpoint with its original pool")
-        if german_openings_start is not None and pool_name != "human":
-            raise ValueError("Resume the German opening checkpoint with --opponent-pool human")
+        if german_openings_start is not None and pool_name != ck.get("opponent_pool", "human"):
+            raise ValueError("Resume the German opening checkpoint with its original opponent pool")
         if step > args.steps:
             raise ValueError("Target precedes the current checkpoint")
         for k, net in nets.items():
@@ -201,9 +206,9 @@ def run(args):
             torch.cuda.set_rng_state(ck["cuda_rng"])
     if not path(step).exists():
         save(path(step), nets)
-    if pool_name in ("g9", "human") and g9_start is None:
+    if pool_name != "v32" and g9_start is None:
         g9_start = step + 1
-    if pool_name == "human" and german_openings_start is None:
+    if pool_name in ("human", "tanks") and german_openings_start is None:
         german_openings_start = step + 1
     with mp.get_context("spawn").Pool(args.workers) as pool:
         for i in range(step + 1, args.steps + 1):
@@ -237,6 +242,7 @@ def run(args):
                     "base": BASE_HASH,
                     "g9_start": g9_start,
                     "german_openings_start": german_openings_start,
+                    "opponent_pool": pool_name,
                     "soviet_hash": V33_HASH if g9_start is not None else None,
                     "rng": torch.get_rng_state(),
                     "cuda_rng": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
@@ -297,7 +303,7 @@ def run(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--out", type=Path)
-    p.add_argument("--opponent-pool", choices=("g9", "v32", "human"), default="g9")
+    p.add_argument("--opponent-pool", choices=("g9", "v32", "human", "tanks"), default="g9")
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--steps", type=int, default=12)
     p.add_argument("--games", type=int, default=16)
@@ -309,7 +315,7 @@ if __name__ == "__main__":
     )
     args = p.parse_args()
     if args.out is None:
-        args.out = Path("dist/v33_human" if args.opponent_pool == "human" else "dist/v33_g9")
+        args.out = Path("dist/v33_" + (args.opponent_pool if args.opponent_pool in ("human", "tanks") else "g9"))
     if min(args.games, args.steps, args.pairs, args.validation, args.workers) < 1 or args.games > 1000:
         p.error("Expected positive budgets and at most 1000 games per side per step")
     if args.steps >= 1000 or args.holdout_seed < 137000000 + args.validation:

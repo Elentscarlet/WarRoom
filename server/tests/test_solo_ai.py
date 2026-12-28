@@ -92,6 +92,10 @@ class SoloAITests(unittest.TestCase):
         self.assertIn("GER", sov_client.engine.state.planning_bids)
 
     def test_ai_waits_for_human_movement(self):
+        # Set up a guaranteed human first move independently of the current AI bidding policy.
+        orders = self.state.planning_orders["SOV"]
+        self.client.engine.cancel_planning("SOV")
+        self.client.engine.submit_planning("SOV", 1, orders)
         self.send("submit_planning", oil_bid=2, orders=[{"unit_id": "11", "to_tile_id": "G6"}])
         self.send("pick_turn_order_slot", slot_index=0)
         self.assertEqual(self.state.movement_order_states["GER"], ("pending",))

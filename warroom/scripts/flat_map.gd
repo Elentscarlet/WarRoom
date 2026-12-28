@@ -39,6 +39,7 @@ var selected_country_id := "":
 
 var is_solo_mode := true
 var solo_ai := false
+var is_spectating := false
 var _session_ai_key: String = ""
 var is_multiplayer_match := false
 var is_loading_solo_save := false
@@ -456,6 +457,8 @@ func _ready() -> void:
 	if _game_client.has_signal("movement_route_choice"):
 		_game_client.movement_route_choice.connect(_on_movement_route_choice)
 	_game_client.request_failed.connect(_on_match_request_failed)
+	if _game_client.has_signal("spectate_ended"):
+		_game_client.spectate_ended.connect(_on_match_request_failed)
 	if _game_client.has_signal("save_exported"):
 		_game_client.save_exported.connect(_on_save_exported)
 	if _game_client.get_parent() == null:
@@ -535,6 +538,13 @@ func _ready() -> void:
 				if not focus_tid.is_empty():
 					_focus_camera_on_tile(focus_tid)
 				country_selected.emit(selected_country_id)
+			elif is_spectating:
+				var raw_c: Variant = init_st.get("countries", {})
+				if raw_c is Dictionary and not raw_c.is_empty():
+					var first_cid: String = str(raw_c.keys()[0])
+					var focus_tid: String = str(COUNTRY_FOCUS_TILES.get(first_cid, ""))
+					if not focus_tid.is_empty():
+						_focus_camera_on_tile(focus_tid)
 
 
 ## Switches the basemap between the terrain relief and the MapChart drawing.
@@ -1092,8 +1102,9 @@ func _on_match_state_received(state: Dictionary) -> void:
 	var raw_traded: Variant = state.get("round_traded_countries", [])
 	round_traded_countries = raw_traded if raw_traded is Array else []
 	is_multiplayer_match = is_multiplayer_match or bool(state.get("is_multiplayer", false))
+	is_spectating = bool(state.get("spectating", false))
 	solo_ai = bool(state.get("solo_ai", false))
-	if solo_ai:
+	if solo_ai and not is_spectating:
 		var human_cid: String = str(state.get("selected_country_id", "GER"))
 		if human_cid.is_empty():
 			human_cid = "GER"

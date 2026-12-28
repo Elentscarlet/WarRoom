@@ -807,7 +807,8 @@ func _on_match_report_received(report: Dictionary) -> void:
 
 func _on_multi_match_started(state: Dictionary) -> void:
 	var tree := get_tree()
-	if tree == null or (not _lobby_page.visible and not _multi_connect_page.visible):
+	var from_hall_spectate: bool = (_hall_page != null and _hall_page.visible and bool(state.get("spectating", false)))
+	if tree == null or (not _lobby_page.visible and not _multi_connect_page.visible and not from_hall_spectate):
 		return
 	var sc_id: String = str(state.get("scenario_id", _latest_lobby.get("scenario_id", "eastern_front")))
 	var my_pid: String = str(_latest_lobby.get("my_player_id", ""))
@@ -1118,6 +1119,18 @@ func _on_hall_join_room(room_id: String) -> void:
 	client.join_room(room_id, pname)
 
 
+func _on_hall_spectate_match(match_id: String) -> void:
+	if _busy or match_id.is_empty():
+		return
+	var pname: String = _hall_name_input.text.strip_edges() if _hall_name_input != null else ""
+	if not pname.is_empty():
+		_save_player_name_pref(pname)
+	USER_PREFS.set_hall_server(_hall_host_input.text, _hall_port_input.text)
+	var client := _ensure_net_client()
+	_begin_busy(_hall_status, "正在进入观战")
+	client.spectate_match(match_id, pname)
+
+
 func _refresh_hall_tabs_and_list() -> void:
 	if _hall_list_box == null:
 		return
@@ -1166,6 +1179,9 @@ func _populate_hall_matches(matches: Array) -> void:
 		var ph_key: String = str(m.get("phase", ""))
 		var ph_lbl: String = str(SAVE_MANAGER.PHASE_LABELS.get(ph_key, ph_key))
 		var can_join: bool = bool(m.get("can_join", false)) and not room_id.is_empty()
+		var match_id: String = str(m.get("match_id", ""))
+		var can_spectate: bool = bool(m.get("can_spectate", false)) and not match_id.is_empty()
+		var spec_cnt: int = int(m.get("spectator_count", 0))
 		var duration_sec: int = int(m.get("duration_sec", 0))
 
 		var card := PanelContainer.new()
@@ -1229,6 +1245,8 @@ func _populate_hall_matches(matches: Array) -> void:
 		var sub_str: String = "参战：%s" % (" vs ".join(p_parts) if not p_parts.is_empty() else "等待玩家加入")
 		if duration_sec > 0:
 			sub_str += " · 已进行 %s" % MATCH_REPORT_DIALOG._format_duration(duration_sec)
+		if spec_cnt > 0:
+			sub_str += " · %d 人观战" % spec_cnt
 		var sub_lbl := _heading(sub_str, 12, Color("9eb6c0"))
 		sub_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		info.add_child(sub_lbl)
@@ -1246,6 +1264,19 @@ func _populate_hall_matches(matches: Array) -> void:
 			join_b.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 			join_b.pressed.connect(func() -> void: _on_hall_join_room(target_room))
 			row.add_child(join_b)
+		elif can_spectate:
+			var target_mid: String = match_id
+			var spec_b := Button.new()
+			spec_b.text = "观战"
+			spec_b.custom_minimum_size = Vector2(92.0, 38.0)
+			spec_b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+			spec_b.add_theme_font_size_override("font_size", 14)
+			spec_b.add_theme_color_override("font_color", Color("fff3bf"))
+			spec_b.add_theme_stylebox_override("normal", _box(Color("3b3116"), Color("ffd43b"), 10.0, 6.0))
+			spec_b.add_theme_stylebox_override("hover", _box(Color("52431d"), Color("ffe066"), 10.0, 6.0))
+			spec_b.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+			spec_b.pressed.connect(func() -> void: _on_hall_spectate_match(target_mid))
+			row.add_child(spec_b)
 
 
 func _populate_hall_players(players: Array) -> void:
@@ -1262,6 +1293,7 @@ func _populate_hall_players(players: Array) -> void:
 		"solo_gemini": ["Gemini 对局", Color("183754"), Color("74c0fc")],
 		"solo_offline": ["强化学习 AI 对局", Color("1b3d38"), Color("63e6be")],
 		"solo_sandbox": ["单人沙盒中", Color("2c333a"), Color("868e96")],
+		"spectating": ["观战中", Color("3b3116"), Color("ffd43b")],
 	}
 	for pv in players:
 		if not (pv is Dictionary):

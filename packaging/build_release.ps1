@@ -97,6 +97,7 @@ if (Test-Path $ServerOutDir) {
 Copy-Item -Recurse -Force (Join-Path $PyDistDir "warroom-server") $ServerOutDir
 [IO.File]::WriteAllText($ConfigPath, $BlankConfig)
 Copy-Item -Force (Join-Path $Root "packaging\README_RELEASE.txt") (Join-Path $OutputDir "README.txt")
+Copy-Item -LiteralPath (Join-Path $Root "rl\human_replay.html") -Destination $OutputDir -Force
 Copy-Item -Force (Join-Path $Root "VERSION") (Join-Path $OutputDir "VERSION.txt")
 Write-Host "    Bundled server copied to: $ServerOutDir"
 

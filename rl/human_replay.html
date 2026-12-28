@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>东线 · 真人胜局回放</title>
+<style>
+*{box-sizing:border-box}body{max-width:1120px;margin:auto;padding:3vw;background:#f4f3ee;color:#192f34;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+header,.controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap}h1{font-size:26px;margin:0 auto 0 0}h2{font-size:17px;margin:0 0 8px}article,details{padding:16px;background:white;border-radius:6px;margin:12px 0}
+button,select,input::file-selector-button{border:0;border-radius:4px;padding:8px 14px;font:inherit;cursor:pointer;background:#20494f;color:white}button:disabled{opacity:.35}select{max-width:100%}input{max-width:100%}input[type=range]{accent-color:#147568;flex:1;min-width:130px}
+small,p{color:#4c6164}#headline{padding:10px 0;color:#19574b}#action{border-left:4px solid #ca8738}
+pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:22em;overflow:auto}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(355px,100%),1fr));gap:16px}
+section article{margin:0;border-top:4px solid #426780}section article+article{border-color:#b36b51}
+summary{cursor:pointer}article div{overflow-wrap:anywhere}.meta{font-weight:bold;padding-bottom:8px}.rows{border-top:1px solid #ddd;padding-top:8px;white-space:pre-line}
+</style>
+<header><h1>东线 · 真人胜局回放</h1><input type="file" id="file" accept=".json" aria-label="选择胜局文件"></header>
+<p id="headline" role="status">从 logs/human_wins 选择一局 JSON 文件。只在本机读取。</p>
+<main hidden id="board">
+<div class="controls">
+<select id="chapter" aria-label="选择回合"></select>
+<button id="back">上一步</button><input id="position" type="range" min="0" value="0" aria-label="回放进度"><button id="next">下一步</button>
+<output id="step"></output></div>
+<article id="action"><h2 id="title"></h2><pre id="choice"></pre></article>
+<section id="sides"></section>
+<details open><summary>冲突与战斗</summary><pre id="battle"></pre></details>
+<details><summary>本步完整变化</summary><pre id="delta"></pre></details>
+<details><summary>终局战报</summary><pre id="reports"></pre></details>
+</main>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const troop = {inf:"步",art:"炮",arm:"坦",ftr:"战",bmr:"轰",CR:"巡",SS:"潜",BB:"战列",CV:"航母"};
+const phase = {PLANNING:"战略规划",MOVEMENT:"移动",COMBAT:"战斗",PRODUCTION:"生产",REFIT_DEPLOY:"整编部署",MORALE:"士气",ECONOMY:"经济",CARRIER_AIRCRAFT:"舰载机"};
+const labels = {submit_planning:"提交指令",pick_turn_order_slot:"选择顺位",execute_movement_order:"执行移动",skip_movement_order:"取消移动",combat_set_stance:"战斗姿态",combat_assign_hit:"分配损伤",combat_assign_bombing_die:"战略轰炸",submit_production:"提交订单",assign_production_unit:"分配生产",land_air_unit:"空军着陆",combat_finalize:"战斗结算"};
+const pretty = x => JSON.stringify(x,null,2);
+const force = obj => Object.entries(obj).map(([k,n])=>(troop[k] || k)+n).join(" ");
+const orders = rows => (rows||[]).map(o=>o.unit_id+"→"+o.to_tile_id).join("　");
+let game,views=[];
+function draw(i) {
+  i = Math.max(0, Math.min(i,views.length-1));
+  const view=views[i], frame=game.frames[i], a=frame.action, before=views[i-1]||view;
+  el("position").value=i;
+  el("back").disabled=i===0;
+  el("next").disabled=i===views.length-1;
+  el("step").textContent=(i+1)+" / "+views.length;
+  el("chapter").value=view.round_number;
+  const name=a?(labels[a.type]||a.type):(i?"自动推进":"初始局面");
+  el("title").textContent="第 "+before.round_number+" 轮 · "+(phase[before.phase]||before.phase)+"　"+name;
+  el("choice").textContent=a?.type==="submit_planning"?
+    "出油 "+a.oil_bid+"　"+orders(a.orders):a?pretty(a):view.game_winner?game.reason:"下方为玩家当时可见的局面";
+  el("sides").replaceChildren();
+  for (const id of ["GER","SOV"]) {
+    const nation=view.countries[id], stock=nation.stockpile;
+    const card=document.createElement("article");
+    const line=(tag,text,cls="")=>{
+      const node=document.createElement(tag);node.className=cls;node.textContent=text;card.append(node);
+    };
+    line("h2",(id==="GER"?"德国":"苏联")+" · "+(id===game.human_country?"玩家":frame.ai_mode));
+    line("div","油 "+stock.oil+"　钢 "+stock.iron+"　民 "+stock.osr+"　出价 "+(view.planning_bids[id]??"—"),"meta");
+    line("div","控制　"+nation.tile_ids.join(" "));
+    line("div","指令　"+(orders(view.planning_orders[id])||"—"));
+    const pending=Object.entries(view.pending_deployments[id]||{}).map(([k,v])=>k+" "+force(v));
+    line("div","在建　"+(pending.join("　")||"—"));
+    const units=Object.values(view.units).filter(u=>u.country_id===id);
+    units.sort((a,b)=>a.tile_id.localeCompare(b.tile_id,"en",{numeric:true}));
+    line("div",units.map(u=>u.tile_id+"　#"+u.id+"　"+force(u.strength)).join("\n"),"rows");
+    el("sides").append(card);
+  }
+  el("battle").textContent="冲突地块　"+(view.conflict_tiles.join(" ")||"无")+"\n"+
+    (Object.keys(view.combat_sessions).length?pretty(view.combat_sessions):"");
+  el("delta").textContent=pretty(frame.changes);
+}
+el("file").onchange=async e=>{
+  const file=e.target.files[0];if(!file)return;
+  el("board").hidden=true;
+  try {
+    game=JSON.parse(await file.text());
+    if(game.schema_version!==1||!game.frames?.length)throw Error();
+    views=[];el("chapter").replaceChildren();
+    for(const frame of game.frames){
+      const last=views[views.length-1], view={...last,...frame.changes};
+      if(last?.round_number!==view.round_number)
+        el("chapter").add(new Option("第 "+view.round_number+" 轮",view.round_number));
+      views.push(view);
+    }
+    el("headline").textContent=game.human_country+" vs "+game.ai_mode+"　"+game.rounds+" 轮　"+game.action_count+
+       " 次操作　"+(game.resumed?"读档续局　":"")+game.reason;
+    el("reports").textContent=pretty(game.battle_reports);
+    el("position").max=views.length-1;
+    draw(0);el("board").hidden=false;
+  }catch{el("headline").textContent="无法读取。请选择 human_wins 中的单局 JSON 回放。";}
+};
+el("chapter").onchange=e=>draw(views.findIndex(v=>String(v.round_number)===e.target.value));
+el("position").oninput=e=>draw(+e.target.value);
+el("back").onclick=()=>draw(+el("position").value-1);
+el("next").onclick=()=>draw(+el("position").value+1);
+</script>
+</html>

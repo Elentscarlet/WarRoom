@@ -81,6 +81,8 @@ class MatchState:
     combat_sessions: dict[str, dict] = field(default_factory=dict)
     match_id: str = field(default_factory=lambda: uuid4().hex)
     mobilized_infantry: dict[str, str] = field(default_factory=dict)  # tile -> CHN command during assignment
+    # Last two pre-movement land positions. Internal only, never sent in player snapshots.
+    army_origins: dict[tuple[str, str], tuple[str, ...]] = field(default_factory=dict)
 
     def casualty_totals(self) -> dict[str, int]:
         return {

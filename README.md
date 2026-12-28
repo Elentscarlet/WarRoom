@@ -6,11 +6,11 @@
 
 ## 开始游戏
 
-1. 在 GitHub Releases 中选择 Windows x64 发行包，如 `Warroom-v1.0.2-Windows-x64.zip`。如果只有源码，请按下方的[开发与部署](#开发与部署)说明运行。
+1. 在 GitHub Releases 中选择 Windows x64 发行包，如 `Warroom-v1.0.7-patch3-Windows-x64.zip`。如果只有源码，请按下方的[开发与部署](#开发与部署)说明运行。
 2. 完整解压后，双击 `Warroom.exe`。请将 `Warroom.pck` 和 `server/` 保留在程序旁边。发行包已包含本地结算服务，无需另装 Python。
 3. 选择「单人模式」，再选择剧本。第一次游玩推荐从「东线战场」开始，只需关注德国和苏联两国的行动。
 
-东线战场可以选择德国或苏联，再选「强化学习 AI」「DeepSeek AI」「Gemini AI」或「双人手动」。本地强化学习无需密钥。v1.0.7-patch2 和试玩版使用 V3.3，v1.0.7-patch1 使用 V3.2。详见 [AI 版本一览](AI_VERSIONS.md)。
+东线战场可以选择德国或苏联，再选「强化学习 AI」「DeepSeek AI」「Gemini AI」或「双人手动」。本地强化学习无需密钥。v1.0.7-patch3 和 patch2 使用 V3.3，patch1 使用 V3.2。详见 [AI 版本一览](AI_VERSIONS.md)。
 
 | 剧本 | 轴心国 | 同盟国 |
 | --- | --- | --- |
@@ -83,6 +83,12 @@
 - 存档保存在运行客户端的电脑上。Windows 默认目录为 `%APPDATA%\Godot\app_userdata\Warroom\saves`。更换房主或电脑时，请一并转移需要的存档。
 
 ## 版本更新
+
+### v1.0.7-patch3
+
+- 大厅支持旁观单人 AI 对局。观战者不能操作部队，指令随各国移动完成后公开。
+- 东线 AI 改进铁路调动和多部队协同。内置决策树会为首都防守和主攻争取先手，按战场总火力分配空军。
+- 真人战胜 AI 后，用浏览器打开发行包里的 `human_replay.html`，选择 `server/logs/human_wins/` 下的单局文件查看回放。续局保存在 `resumed/`，连接远程服务时文件保存在服务端。
 
 ### v1.0.2 · 2026-12-20
 

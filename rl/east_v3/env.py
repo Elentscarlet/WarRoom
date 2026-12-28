@@ -34,6 +34,7 @@ from server.warroom_server.scenarios import get_data_dir
 from .front import (
     GROUND,
     FrontPlan,
+    RailPlan,
     PRIOR_SCALE,
     VALUE,
     battle_tactics_bonus,
@@ -161,7 +162,7 @@ def graph(s, cid: str, draft: dict | None = None, last_opp_bid: int = -1, max_or
     return np.asarray(rows, dtype=np.float32)
 
 
-def legal_destinations_for_unit(state, cid: str, uid: str) -> list[tuple[str, str, int, int]]:
+def legal_destinations_for_unit(state, cid: str, uid: str, *, rail_paths=None) -> list[tuple[str, str, int, int]]:
     """Return exact legal destinations `[(dst, mode, path_len, movable_strength), ...]` for `(cid, uid)`.
 
     Matches `Decision._submit_plan` validation 1-to-1 so zero illegal orders can ever pass the mask.
@@ -226,6 +227,8 @@ def legal_destinations_for_unit(state, cid: str, uid: str) -> list[tuple[str, st
         if movable <= 0:
             continue
         legal.append((dst, mode, len(path) - 1, movable))
+        if rail_paths is not None and mode == "rail":
+            rail_paths[uid, dst] = path
     return legal
 
 
@@ -323,6 +326,8 @@ def encode_pick_unit(
         row.extend([0.0] * (STRAT_ACT_DIM - len(row)))
         if "tactics" in draft:
             row[-1] = 0.65 * max(draft["tactics"][uid].values()) / PRIOR_SCALE
+            if uid in draft.get("urgent", ()):
+                row[-1] = min(1.0, row[-1] + 1.5 / PRIOR_SCALE)
         rows.append(row)
         tgt = np.zeros(len(IDS), dtype=np.float32)
         tgt[INDEX[src]] = 1.0
@@ -484,6 +489,8 @@ def encode_pick_bid(
             cap_danger / 15.0,
         ]
         row.extend([0.0] * (STRAT_ACT_DIM - len(row)))
+        if "rail_bid" in draft:
+            row[-1] = draft["rail_bid"][b] / PRIOR_SCALE
         rows.append(row)
         targets.append(tgt.copy())
 
@@ -823,7 +830,7 @@ def capital_pressure(state, cid):
     return pressure
 
 
-def _defend_capital(state, cid, legal, draft, max_orders, front):
+def _defend_capital(state, cid, legal, draft, max_orders, front, rail):
     """Retain real defenders before counting any relief that might be cut off."""
     cap = CAP[cid]
     if cap not in state.countries[cid].tile_ids or not max_orders:
@@ -855,6 +862,7 @@ def _defend_capital(state, cid, legal, draft, max_orders, front):
         draft["out_army"][state.units[cid, uid].tile_id] += movable
         draft["rails"] += int(mode == "rail")
         front.commit(uid, cap, movable)
+        rail.commit(uid, cap, movable)
         del legal[uid]
         need -= movable
         if need <= 0:
@@ -880,10 +888,11 @@ def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponen
 
     # Precompute exact legal destinations for all own units once per PLANNING turn.
     legal_by_uid: dict[str, list[tuple[str, str, int, int]]] = {}
+    rail_paths = {}
     for (owner, uid), u in sorted(s.units.items()):
         if owner != cid or sum(u.strength.values()) <= 0:
             continue
-        dests = legal_destinations_for_unit(s, cid, uid)
+        dests = legal_destinations_for_unit(s, cid, uid, rail_paths=rail_paths)
         if patrol and u.unit_type == UnitType.NAVY and not u.dived:
             from server.warroom_server.game.movement import navy_round_trip_paths
             paths = navy_round_trip_paths(cid, u.tile_id, s.countries, s.tiles, s.scenario_id)
@@ -900,14 +909,23 @@ def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponen
     draft = _empty_draft()
     front = FrontPlan(s, cid, OTHER[cid]) if v32 else None
     if front is not None:
-        _defend_capital(s, cid, legal_by_uid, draft, max_orders, front)
+        foe = OTHER[cid]
+        enemy_land = {t for t in s.countries[foe].tile_ids if t in LAND_GRAPH}
+        enemy_land.update(u.tile_id for (c, _), u in s.units.items()
+                          if c == foe and u.unit_type == UnitType.ARMY and u.tile_id in LAND_GRAPH)
+        rail = RailPlan(s, cid, foe, legal_by_uid, rail_paths, _bfs_land_dist(sorted(enemy_land)),
+                        last_opp, min(max_bid, MAX_BID_CHOICES))
+        draft["urgent"] = rail.stalled & rail.can_advance
+        _defend_capital(s, cid, legal_by_uid, draft, max_orders, front, rail)
     t_remaining = list(t_orders)
 
     # Autoregressive loop: pick_unit -> pick_dest -> commit -> repeat
     while len(draft["orders"]) < max_orders and legal_by_uid:
         if front is not None:
             draft["tactics"] = {
-                uid: {dst: front.score(uid, dst, movable) for dst, _, _, movable in dests}
+                uid: {dst: max(-PRIOR_SCALE, min(PRIOR_SCALE,
+                           front.score(uid, dst, movable) + rail.adjustment(uid, dst)))
+                      for dst, _, _, movable in dests}
                 for uid, dests in legal_by_uid.items()
             }
         t_uid = None
@@ -942,6 +960,7 @@ def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponen
         u_obj = s.units[cid, chosen_uid]
         if front is not None:
             front.commit(chosen_uid, chosen_dst, chosen_mov)
+            rail.commit(chosen_uid, chosen_dst, chosen_mov)
         draft["orders"].append({"unit_id": chosen_uid, "to_tile_id": chosen_dst})
         draft["used"].add(chosen_uid)
         del legal_by_uid[chosen_uid]
@@ -958,6 +977,8 @@ def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponen
 
     # Independent oil bid step
     if max_bid > 0:
+        if front is not None:
+            draft["rail_bid"] = [rail.bid_score(b) for b in range(min(max_bid, MAX_BID_CHOICES) + 1)]
         # Initiative-aware teacher bid for warmup (PPO unshackles bid_head to learn Nash bidding).
         init_t_bid = None
         if use_teacher:

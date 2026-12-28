@@ -9,14 +9,14 @@ Integrates directly with `GameEngine`, `Decision`, and `ai.manager.advance`:
 from __future__ import annotations
 
 from collections import Counter, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import random
 from typing import Mapping
 
-from ..game.combat_session import _side_of
+from ..game.combat_session import LAND_SLOTS, MAX_DICE_PER_STAGE, _side_of
 from ..game.engine import GameEngine
 from ..game.models import CountryStatus, UnitType, available_command_tokens
-from ..game.movement import are_enemies, find_movement_route, _required_pinned_troops
+from ..game.movement import are_enemies, find_movement_route
 from ..game.phases import Phase
 from ..game.production import RELIEF_TOTAL_COST
 from ..game.refit import MAX_UNIT_SIZE
@@ -52,9 +52,9 @@ class StrategyProfile:
     """Tunable tactical parameters to create diverse RL opponent pools."""
 
     name: str = "balanced"
-    # Minimum ratio (attack_power / defense_power) to launch a main offensive.
+    # Caution multiplier on the minimum force ratio for a pinning attack.
     attack_ratio: float = 1.15
-    # Maximum fraction of oil stockpile willing to spend on a critical bid.
+    # Initiative budget on an eight-oil scale. Capital emergencies can exceed it.
     bid_aggression: float = 0.50
     # Desired fighter ratio relative to enemy air (1.0 = match, 1.3 = contest supremacy).
     air_parity_ratio: float = 1.15
@@ -161,6 +161,401 @@ def _tile_value(state, tid: str, my_cid: str) -> float:
     return val
 
 
+_LAND = ("inf", "art", "arm")
+
+
+def _field_power(force: Counter) -> float:
+    """Compare whole battlefields. Extra types protect hits, but confer no movement bonus."""
+    kinds = sum(force[t] > 0 for t in _LAND)
+    power = _stack_surface_power(force)
+    if kinds == 3:
+        # A long rank with two singleton supporting colors wastes more incoming hits.
+        power += 0.6 * sum(force[t] == 1 for t in _LAND)
+    return power + 1.4 * max(0, kinds - 1)
+
+
+def _coordinate_ground_fire(stances, counts, enemy_air):
+    """Reach 30 surface dice with the fewest exposed ground troops when achievable."""
+    inf, arm = counts.get("inf", 0), counts.get("arm", 0)
+    fixed = sum(slot["surface"] * stances.get(slot["troop"], {}).get(slot["stance"], 0)
+                for slot in LAND_SLOTS if slot["troop"] not in ("inf", "arm")
+                and slot["surface_label"] == "对地")
+    # Do not expose the whole infantry line just to chase a nominal cap.
+    if fixed + inf + 4 * arm + min(1, inf) < MAX_DICE_PER_STAGE:
+        return
+    need = max(0, MAX_DICE_PER_STAGE - fixed - inf - 2 * arm)
+    # Each attacking tank adds two dice per HP given up. Defending tanks
+    # supply flak, so use an infantryman for the odd die against aircraft.
+    tanks = min(arm, (need + (0 if enemy_air else 1)) // 2)
+    foot = min(inf, max(0, need - 2 * tanks))
+    if foot + 2 * tanks < need:
+        tanks += 1
+    for troop, attack, total in (("inf", foot, inf), ("arm", tanks, arm)):
+        if total:
+            stances[troop] = {k: v for k, v in (("进攻", attack), ("防御", total - attack)) if v}
+
+
+class _FrontPlan:
+    """One simultaneous plan. Only visible troops, control and previously revealed bids matter."""
+
+    def __init__(self, state, cid, profile, limit, trace, rng):
+        self.state = state
+        self.cid = cid
+        self.profile = profile
+        self.limit = limit
+        self.trace = trace
+        self.orders = []
+        self.assigned = set()
+        self.routes = {}
+        self.land = sorted(t for t, tile in state.tiles.items() if not tile.is_sea and not tile.is_impassable)
+        self.own = set(state.countries[cid].tile_ids)
+        self.foe = "SOV" if cid == "GER" else "GER"
+        self.hostile = set(state.countries[self.foe].tile_ids)
+        self.home, self.goal = ("G1", "R1") if cid == "GER" else ("R1", "G1")
+        self.to_goal = _bfs_distances(state.tiles, [self.goal])
+        self.to_front = _bfs_distances(state.tiles, sorted(self.hostile))
+        self.armies, self.planes = {}, {}
+        self.friendly = {t: Counter() for t in self.land}
+        self.enemy = {t: Counter() for t in self.land}
+        self.enemy_air = {t: Counter() for t in self.land}
+        self.noise = {t: rng.uniform(-5, 5) * profile.epsilon for t in self.land} if profile.epsilon else {}
+        for (owner, uid), u in sorted(state.units.items()):
+            tid = u.tile_id
+            if not sum(u.strength.values()):
+                continue
+            if u.unit_type == UnitType.ARMY and tid in self.friendly:
+                if owner == cid:
+                    self.friendly[tid].update(u.strength)
+                    self.armies[uid] = u
+                else:
+                    self.enemy[tid].update(u.strength)
+            elif u.unit_type == UnitType.AIR_FORCE:
+                if owner == cid:
+                    self.planes[uid] = u
+                elif tid in self.enemy_air:
+                    self.enemy_air[tid].update(u.strength)
+
+        self.free = Counter()
+        mobile = Counter()
+        for t in self.land:
+            balance = sum(self.friendly[t].values()) - sum(self.enemy[t].values())
+            self.free[t] = max(0, balance)
+            mobile[t] = max(0, -balance)
+        self.pressure = {
+            t: sum(self.enemy[t].values()) + sum(mobile[n] for n in state.tiles[t].neighbor_ids)
+            for t in self.land
+        }
+        self.oil_edge = (state.countries[cid].can_gain_oil
+                         and state.countries[cid].stockpile.oil > state.countries[self.foe].stockpile.oil)
+        self.attacks = []
+        self.rail_risk = 0
+        self.splits = []
+        self.tokens = available_command_tokens(cid, UnitType.ARMY, state.units)
+        self.air = {t: Counter() for t in self.land}
+        self.raids = set()
+
+    def _route(self, uid, u, dest):
+        key = uid, dest
+        if key not in self.routes:
+            s = self.state
+            path, _ = find_movement_route(
+                self.cid, u, dest, s.countries, s.tiles, s.units, s.railways,
+                pact_active=s.pact_active, scenario_id=s.scenario_id,
+            )
+            self.routes[key] = path
+        return self.routes[key]
+
+    def _available(self, uid, u, dest):
+        src = u.tile_id
+        if uid in self.assigned or not self.free[src] or dest == src:
+            return False
+        # The capital cannot rely on planned arrivals. A lost bid may sever every railway.
+        if src == self.home and self.pressure[src]:
+            return False
+        if not self.tokens and self.free[src] < sum(u.strength.values()):
+            return False
+        return bool(self._route(uid, u, dest))
+
+    @staticmethod
+    def _moving(unit, capacity):
+        # Same leave-behind priority as manager._move, including earlier orders from this tile.
+        remaining = Counter(unit.strength)
+        leave = max(0, sum(remaining.values()) - capacity)
+        for troop in _LAND:
+            take = min(leave, remaining[troop])
+            remaining[troop] -= take
+            leave -= take
+        return +remaining
+
+    def _send(self, uid, unit, dest, reason):
+        src = unit.tile_id
+        self.assigned.add(uid)
+        self.orders.append({"unit_id": uid, "to_tile_id": dest})
+        if unit.unit_type == UnitType.ARMY:
+            moving = self._moving(unit, self.free[src])
+            if sum(moving.values()) < sum(unit.strength.values()):
+                self.tokens -= 1  # partial move leaves a new pinned command
+            elif (reason == "strike" and self.tokens >= 2 and self.profile.split_aggressiveness >= 0.5
+                  and not self.pressure[dest] and not self.enemy_air[dest] and self.to_goal.get(dest, 9) > 1
+                  and self.pressure[src] and sum(self.friendly[src].values()) == sum(moving.values())
+                  and moving["inf"] >= 2 and sum(moving.values()) >= 5):
+                # A pair survives the empty-province garrison roll. Retain the main
+                # force on the threatened line without using another order.
+                moving = Counter(inf=2)
+                alias = f"s{len(self.splits) + 1}"
+                self.splits.append({"op": "split", "unit_id": uid, "strength": dict(moving), "as": alias})
+                self.orders[-1]["unit_id"] = alias
+                self.tokens -= 1
+            self.free[src] -= sum(moving.values())
+            self.friendly[src] -= moving
+            self.friendly[dest].update(moving)
+            path = self._route(uid, unit, dest)
+            if len(path) > 2 and any(self.pressure[t] for t in path):
+                self.rail_risk += sum(moving.values())
+        self.trace.append(f"ORD:{reason}:{src}->{dest}")
+
+    def _rescue(self):
+        target = self.pressure[self.home]
+        if not target:
+            return
+        candidates = []
+        for uid, u in self.armies.items():
+            if self._available(uid, u, self.home):
+                strength = self._moving(u, self.free[u.tile_id])
+                path = self._route(uid, u, self.home)
+                # Adjacent defenders can still enter a contested capital after losing initiative.
+                candidates.append((len(path) == 2, _stack_surface_power(strength), uid))
+        for _, _, uid in sorted(candidates, reverse=True):
+            if len(self.orders) >= self.limit or sum(self.friendly[self.home].values()) >= target + 2:
+                break
+            u = self.armies[uid]
+            if self._available(uid, u, self.home):
+                self._send(uid, u, self.home, "rescue")
+
+    def _strike(self, dest):
+        """Assemble a legal group before scoring it, with no double counting of pinned troops."""
+        defenders = self.enemy[dest]
+        defense = _field_power(defenders)
+        near_goal = self.to_goal.get(dest, 9)
+        capital = dest == self.goal
+        candidates = []
+        for uid, u in self.armies.items():
+            if dest not in self.state.tiles[u.tile_id].neighbor_ids or not self._available(uid, u, dest):
+                continue
+            power = _stack_surface_power(self._moving(u, self.free[u.tile_id]))
+            # Avoid pulling a spearhead back from the enemy capital for a peripheral raid.
+            if not capital and self.to_goal.get(u.tile_id, 9) < near_goal and not self.pressure[self.home]:
+                continue
+            candidates.append((power, uid))
+        if not candidates:
+            return None
+
+        force = self.friendly[dest].copy()
+        capacity = self.free.copy()
+        tokens = self.tokens
+        picked = []
+        for _, uid in sorted(candidates, reverse=bool(defense or near_goal <= 1)):
+            u = self.armies[uid]
+            moving = self._moving(u, capacity[u.tile_id])
+            if not moving:
+                continue
+            if sum(moving.values()) < sum(u.strength.values()):
+                if not tokens:
+                    continue
+                tokens -= 1
+            force.update(moving)
+            capacity[u.tile_id] -= sum(moving.values())
+            picked.append(uid)
+            if len(picked) >= self.limit - len(self.orders):
+                break
+            if not capital and (not defense or _field_power(force) >= defense * 1.55):
+                break
+
+        power = _field_power(force)
+        # Air can turn a close fight but cannot capture a province by itself.
+        slots = self.limit - len(self.orders) - len(picked)
+        support = sum(sorted((_stack_surface_power(u.strength) for uid, u in self.planes.items()
+                              if self._route(uid, u, dest)), reverse=True)[:slots])
+        if self._flak(dest) >= 5 and not self._decisive(dest, sum(force.values())):
+            support = 0
+        ratio = (power + min(power * 0.4, support * 0.5)) / max(1, defense)
+        minimum = 0.65 if capital else self.profile.attack_ratio * 0.72
+        if defense and ratio < minimum:
+            return None
+        score = _tile_value(self.state, dest, self.cid) + self.noise.get(dest, 0)
+        score += (12 if self.oil_edge else 8) * max(0, 3 - near_goal)
+        if not self.oil_edge and near_goal == 1 and sum(force.values()) <= sum(defenders.values()) + 1:
+            score -= 15  # An isolated spearhead on the capital approach is easily surrounded.
+        if capital:
+            score += 200
+        elif defense:
+            score += 2 * min(sum(force.values()), sum(defenders.values()))
+            score += min(12, 6 * (ratio - 1)) if self.oil_edge else min(20, 12 * (ratio - 1))
+        else:
+            score += 15
+        return score, dest, picked
+
+    def _attack(self):
+        remaining = {t for t in self.land if t in self.hostile}
+        while remaining and len(self.orders) < self.limit:
+            best = max((x for t in sorted(remaining) if (x := self._strike(t))), default=None)
+            if best is None:
+                break
+            _, dest, group = best
+            for uid in group:
+                self._send(uid, self.armies[uid], dest, "strike")
+            self.attacks.append(dest)
+            remaining.remove(dest)
+
+    def _decisive(self, t, attackers):
+        defenders = sum(self.enemy[t].values())
+        return (t in (self.home, self.goal) or defenders >= 6
+                or (self.to_goal.get(t) == 1 and attackers >= 3)
+                or (self.state.tiles[t].in_conflict and min(attackers, defenders) >= 3))
+
+    def _flak(self, t):
+        return (3 * self.enemy_air[t]["ftr"] + self.enemy_air[t]["bmr"]
+                + 2 * self.enemy[t]["art"] + self.enemy[t]["arm"])
+
+    def _air_score(self, t, wing):
+        """Estimate marginal support, including the cost of contesting the air first."""
+        own, enemy = self.friendly[t], self.enemy[t]
+        defenders = sum(enemy.values())
+        attackers = sum(own.values())
+        fighters = self.enemy_air[t]["ftr"]
+        aa = self._flak(t)
+        on_station = self.air[t]
+        escort = max(0, fighters + self.enemy_air[t]["bmr"] - on_station["ftr"])
+        if t in self.raids and escort and wing.get("ftr"):
+            return 45, "escort"
+
+        defending = t == self.home and self.pressure[t] > 0
+        if defending or (attackers and self.pressure[t]):
+            decisive = self._decisive(t, attackers)
+            if not decisive and aa >= 5:
+                return None
+            # Reserve fighters to cover enemy air. Extra support lets armor and
+            # infantry defend without dropping below the surface dice limit.
+            def dice(planes):
+                cap = min(planes["ftr"], fighters + self.enemy_air[t]["bmr"])
+                return (own["inf"] + 2 * (own["art"] + own["arm"])
+                        + 3 * (planes["ftr"] - cap) + 4 * planes["bmr"])
+
+            before = min(MAX_DICE_PER_STAGE, dice(on_station))
+            after = min(MAX_DICE_PER_STAGE, dice(on_station + Counter(wing)))
+            cover = min(escort, wing.get("ftr", 0))
+            if after <= before and not cover:
+                return None
+            score = 2 * min(attackers, defenders) + (after - before) + 3 * cover
+            if decisive:
+                score += 100 if t in (self.home, self.goal) else 36
+            elif defenders:
+                score += 26 - 3 * aa
+            else:
+                score += min(8, self.pressure[t])
+            return score - 3 * sum(on_station.values()), "air_cas"
+
+        if t not in self.hostile or attackers or not wing.get("bmr") or aa >= 5:
+            return None
+        tile = self.state.tiles[t]
+        resources = tile.base_production
+        pending = self.state.pending_deployments.get(self.foe, {}).get(t, {})
+        value = (10 * sum(pending.values()) + 4 * resources.oil + 3 * resources.iron
+                 + resources.osr + (3 if tile.can_produce_units and not tile.bomb_tokens else 0))
+        if value and not on_station["bmr"]:
+            return 14 + min(29, value * self.profile.bombing_bias) - 3 * aa, "air_bomb"
+        return None
+
+    def _air_support(self, limit):
+        while len(self.orders) < limit:
+            choices = []
+            for uid, u in self.planes.items():
+                if uid in self.assigned:
+                    continue
+                for t in self.land:
+                    if not self._route(uid, u, t):
+                        continue
+                    mission = self._air_score(t, u.strength)
+                    if mission:
+                        score, role = mission
+                        choices.append((score, uid, t, role))
+            if not choices:
+                break
+            _, uid, dest, role = max(choices, key=lambda x: x[0])
+            u = self.planes[uid]
+            self.air[dest].update(u.strength)
+            if role == "air_bomb":
+                self.raids.add(dest)
+            if dest == u.tile_id:
+                self.assigned.add(uid)
+            else:
+                self._send(uid, u, dest, role)
+
+    def _rebase(self):
+        # A safe forward airfield can cover next round's front without flying
+        # through AA this turn. Never stage on a threatened or contested tile.
+        fronts = [t for t in self.land if t in self.hostile and self.to_goal.get(t, 9) <= 2
+                  and any(self.friendly.get(n) for n in self.state.tiles[t].neighbor_ids)]
+        if not fronts:
+            return
+        coverage = {}
+        for t in self.land:
+            if t not in self.own or self.pressure[t]:
+                continue
+            distance = _bfs_distances(self.state.tiles, [t], land_only=False)
+            coverage[t] = sum(1 for f in fronts if distance.get(f, 9) <= 2)
+        for uid, u in self.planes.items():
+            if uid in self.assigned or len(self.orders) >= self.limit or coverage.get(u.tile_id):
+                continue
+            choices = [(count, t) for t, count in coverage.items()
+                       if count > coverage.get(u.tile_id, 0) and self._route(uid, u, t)]
+            if choices:
+                self._send(uid, u, max(choices)[1], "rebase")
+
+    def _mobilize(self):
+        fronts = [t for t in self.land if t in self.own and (self.to_front.get(t) == 1 or self.enemy[t])]
+        rear = [(uid, u) for uid, u in self.armies.items()
+                if uid not in self.assigned and self.free[u.tile_id] and self.to_front.get(u.tile_id, 99) > 1]
+        for uid, u in sorted(rear, key=lambda item: -_stack_surface_power(item[1].strength)):
+            if len(self.orders) >= self.limit:
+                return
+            src = u.tile_id
+            choices = []
+            for t in fronts:
+                if not self._available(uid, u, t):
+                    continue
+                path = self._route(uid, u, t)
+                guard = sum(self.friendly[t].values())
+                score = _tile_value(self.state, t, self.cid) * 0.45 - 7 * self.to_goal.get(t, 9)
+                score += min(12, self.pressure[t] * 1.5) - 1.4 * guard
+                if len(path) > 2 and any(self.pressure[p] for p in path):
+                    score -= 4
+                if t in self.state.tiles[self.home].neighbor_ids and self.pressure[t] > guard:
+                    score += 8
+                choices.append((score, t))
+            if not choices:
+                choices = [(-self.to_front[t], t) for t in self.state.tiles[src].neighbor_ids
+                           if t in self.own and self.to_front.get(t, 99) < self.to_front.get(src, 99)
+                           and self._available(uid, u, t)]
+            if choices:
+                self._send(uid, u, max(choices)[1], "reinforce")
+
+    def orders_for_turn(self):
+        self._rescue()
+        self._attack()
+        # Cover the decisive fight before spending every order on reserve marches.
+        breakthrough = self.pressure[self.home] or self.goal in self.attacks or any(
+            self.friendly[t] and self.enemy[t] and
+            (sum(self.enemy[t].values()) >= 8 or self.state.tiles[t].in_conflict)
+            for t in self.land
+        )
+        self._air_support(self.limit if breakthrough else min(self.limit, len(self.orders) + 2))
+        self._mobilize()
+        self._air_support(self.limit)
+        self._rebase()
+        return self.orders
+
+
 @dataclass
 class DecisionTreeOpponent:
     """Rule-based multi-phase decision tree opponent for RL training and evaluation."""
@@ -247,7 +642,7 @@ class DecisionTreeOpponent:
                     dec.submit(engine, dec._safe_fallback())
                 continue
 
-            _manager_step(engine, cid)
+            _manager_step(engine, cid, tree_rebase=True)
             if engine.state is before:
                 return
 
@@ -283,464 +678,30 @@ class DecisionTreeOpponent:
                 self.last_trace.append("PLAN:surrender_hopeless")
                 return {"surrender": True, "plan_note": "兵力悬殊且核心失守，决策树判定投降"}
 
-        # Node 1: Graph & threat intelligence
-        owners = {tid: _tile_owner(state, tid) for tid in state.tiles}
-        my_capitals = [tid for tid, t in state.tiles.items() if t.is_capital and owners.get(tid) == cid]
-        enemy_capitals = [
-            tid for tid, t in state.tiles.items()
-            if t.is_capital and owners.get(tid) not in (None, cid) and are_enemies(cid, owners[tid], pact_active=state.pact_active)
-        ]
-        enemy_tiles = [
-            tid for tid, ow in owners.items()
-            if ow not in (None, cid) and are_enemies(cid, ow, pact_active=state.pact_active)
-        ]
-
-        dist_to_my_cap = _bfs_distances(state.tiles, my_capitals)
-        dist_to_enemy_cap = _bfs_distances(state.tiles, enemy_capitals)
-        dist_to_enemy = _bfs_distances(state.tiles, enemy_tiles)
-
-        my_army_on: Counter[str] = Counter()
-        my_power_on: Counter[str] = Counter()
-        enemy_army_on: Counter[str] = Counter()
-        enemy_power_on: Counter[str] = Counter()
-        enemy_air_on: Counter[str] = Counter()
-        enemy_bmr_tiles: set[str] = set()
-        my_air_on: Counter[str] = Counter()
-
-        for (owner, _uid), u in state.units.items():
-            cnt = sum(u.strength.values())
-            if cnt <= 0:
-                continue
-            tid = u.tile_id
-            if owner == cid:
-                if u.unit_type == UnitType.ARMY:
-                    my_army_on[tid] += cnt
-                    my_power_on[tid] += _stack_surface_power(u.strength)
-                elif u.unit_type == UnitType.AIR_FORCE:
-                    my_air_on[tid] += cnt
-            elif are_enemies(cid, owner, pact_active=state.pact_active):
-                if u.unit_type == UnitType.ARMY:
-                    enemy_army_on[tid] += cnt
-                    enemy_power_on[tid] += _stack_surface_power(u.strength)
-                elif u.unit_type == UnitType.AIR_FORCE:
-                    enemy_air_on[tid] += cnt
-                    if u.strength.get("bmr", 0) > 0:
-                        enemy_bmr_tiles.add(tid)
-
-        # Compute enemy bombers' 2-step threat envelope and adjacent enemy ground pressure.
-        bmr_dist = _bfs_distances(state.tiles, sorted(enemy_bmr_tiles), land_only=False) if enemy_bmr_tiles else {}
-        adj_enemy_power: dict[str, float] = {}
-        for tid, tile in state.tiles.items():
-            if tile.is_sea:
-                continue
-            pressure = enemy_power_on[tid]
-            for nb in tile.neighbor_ids:
-                if nb in state.tiles and not state.tiles[nb].is_sea:
-                    # Discount pinned enemy armies slightly.
-                    free_ratio = max(0.0, (enemy_army_on[nb] - my_army_on[nb]) / max(1, enemy_army_on[nb]))
-                    pressure += enemy_power_on[nb] * free_ratio * 0.85
-            adj_enemy_power[tid] = pressure
-
-        # Node 2: Pre-movement reorganization (merge to free tokens / split large stacks for multi-tasking)
+        # Merge only when command tokens run out. Splitting every large stack
+        # makes one attack consume two orders and crowds out the supporting aircraft.
         sandbox = GameEngine(state)
-        reorg: list[dict] = []
-        aliases: dict[str, str] = {}
-        alias_seq = 0
-
-        avail_army_tokens = available_command_tokens(cid, UnitType.ARMY, sandbox.state.units)
-        merged_tiles: set[str] = set()
-        if avail_army_tokens == 0:
-            # Merge small same-tile friendly armies only when completely out of command tokens.
-            by_tile: dict[str, list[tuple[int, str]]] = {}
-            for (owner, uid), u in sandbox.state.units.items():
-                tot = sum(u.strength.values())
-                if owner == cid and u.unit_type == UnitType.ARMY and tot > 0:
-                    by_tile.setdefault(u.tile_id, []).append((tot, uid))
+        reorg = []
+        if not available_command_tokens(cid, UnitType.ARMY, state.units):
+            by_tile = {}
+            for (owner, uid), u in state.units.items():
+                if owner == cid and u.unit_type == UnitType.ARMY:
+                    by_tile.setdefault(u.tile_id, []).append((sum(u.strength.values()), uid))
             for tid, stacks in sorted(by_tile.items()):
-                if len(stacks) < 2:
-                    continue
                 stacks.sort()
-                if stacks[0][0] + stacks[1][0] <= MAX_UNIT_SIZE:
-                    src_uid, dst_uid = stacks[0][1], stacks[1][1]
-                    try:
-                        sandbox.merge_units(cid, src_uid, dst_uid)
-                        reorg.append({"op": "merge", "from_unit_id": src_uid, "to_unit_id": dst_uid})
-                        merged_tiles.add(tid)
-                        avail_army_tokens += 1
-                        self.last_trace.append(f"REORG:merge@{tid}")
-                        if len(reorg) >= 3 or avail_army_tokens >= 2:
-                            break
-                    except ValueError:
-                        pass
-
-        # Split large frontline/capital stacks when leaving 1-2 inf garrison unlocks a clean strike/reinforce.
-        # Only split tiles that currently have a single friendly army stack so mid-PLANNING save/reload stays idempotent.
-        if avail_army_tokens >= 2 and self.profile.split_aggressiveness >= 0.45:
-            army_stacks_per_tile: Counter[str] = Counter(
-                u.tile_id
-                for (ow, _), u in sandbox.state.units.items()
-                if ow == cid and u.unit_type == UnitType.ARMY and sum(u.strength.values()) > 0
-            )
-            for (owner, uid), u in sorted(list(sandbox.state.units.items())):
-                if len(reorg) >= 5 or avail_army_tokens <= 1:
-                    break
-                if owner != cid or u.unit_type != UnitType.ARMY:
-                    continue
-                tot = sum(u.strength.values())
-                tid = u.tile_id
-                if tot < 5 or state.tiles[tid].is_sea or army_stacks_per_tile[tid] != 1 or tid in merged_tiles:
-                    continue
-                # Split if stack is on own capital or threatened frontline with >=2 inf and >=2 mobile hitters.
-                is_cap = tid in my_capitals
-                under_threat = adj_enemy_power.get(tid, 0.0) > 0.0
-                inf_cnt = u.strength.get("inf", 0)
-                arm_cnt = u.strength.get("arm", 0)
-                art_cnt = u.strength.get("art", 0)
-                if not (is_cap or under_threat):
-                    continue
-                if inf_cnt >= 2 and (arm_cnt + inf_cnt + art_cnt) >= 5:
-                    # Keep 1-2 inf (and at most 1 art) as garrison; split strike corps (arm + surplus inf).
-                    keep_inf = 2 if (is_cap or adj_enemy_power.get(tid, 0.0) >= 6.0) else 1
-                    send_strength: dict[str, int] = {}
-                    if arm_cnt > 0:
-                        send_strength["arm"] = arm_cnt
-                    if inf_cnt - keep_inf > 0:
-                        send_strength["inf"] = inf_cnt - keep_inf
-                    if art_cnt >= 2:
-                        send_strength["art"] = 1
-                    send_tot = sum(send_strength.values())
-                    if 2 <= send_tot <= tot - 1:
-                        alias_seq += 1
-                        alias_name = f"s{alias_seq}"
-                        before_ids = {k[1] for k in sandbox.state.units if k[0] == cid}
-                        try:
-                            sandbox.split_unit(cid, uid, send_strength)
-                            after_ids = {k[1] for k in sandbox.state.units if k[0] == cid}
-                            created = sorted(after_ids - before_ids)
-                            if len(created) == 1:
-                                aliases[alias_name] = created[0]
-                                reorg.append({"op": "split", "unit_id": uid, "strength": send_strength, "as": alias_name})
-                                avail_army_tokens -= 1
-                                self.last_trace.append(f"REORG:split@{tid}->{alias_name}")
-                        except ValueError:
-                            pass
-
-        # Map real unit_id -> output id (alias if created by split, else raw uid)
-        real_to_ref: dict[str, str] = {real_id: al for al, real_id in aliases.items()}
-        work_state = sandbox.state
-
-        # Recompute post-reorg mobile army/air units
-        orders: list[dict] = []
-        used_uids: set[str] = set()
-        committed_to: Counter[str] = Counter()
-        committed_power: Counter[str] = Counter()
-        remaining_guard: Counter[str] = Counter()
-        for (owner, _uid), u in work_state.units.items():
-            if owner == cid and u.unit_type == UnitType.ARMY:
-                remaining_guard[u.tile_id] += sum(u.strength.values())
-
-        def _can_move_unit(uid: str, dest: str) -> bool:
-            if uid in used_uids or len(orders) >= max_orders:
-                return False
-            u = work_state.units.get((cid, uid))
-            if u is None or sum(u.strength.values()) <= 0:
-                return False
-            if u.unit_type == UnitType.ARMY and dest == u.tile_id:
-                return False
-            try:
-                path, _ = find_movement_route(
-                    cid,
-                    u,
-                    dest,
-                    work_state.countries,
-                    work_state.tiles,
-                    work_state.units,
-                    work_state.railways,
-                    pact_active=work_state.pact_active,
-                    scenario_id=work_state.scenario_id,
-                )
-            except ValueError:
-                return False
-            if not path:
-                return False
-            if len(path) >= 2:
-                pinned = _required_pinned_troops(
-                    u,
-                    cid,
-                    work_state.tiles[u.tile_id],
-                    work_state.units,
-                    pact_active=work_state.pact_active,
-                    next_tile=work_state.tiles[path[1]],
-                    countries=work_state.countries,
-                )
-                if pinned >= sum(u.strength.values()):
-                    return False
-            return True
-
-        def _assign_order(uid: str, dest: str, reason: str) -> bool:
-            if not _can_move_unit(uid, dest):
-                return False
-            u = work_state.units[(cid, uid)]
-            orders.append({"unit_id": real_to_ref.get(uid, uid), "to_tile_id": dest})
-            used_uids.add(uid)
-            if u.unit_type == UnitType.ARMY:
-                cnt = sum(u.strength.values())
-                remaining_guard[u.tile_id] -= cnt
-                committed_to[dest] += cnt
-                committed_power[dest] += _stack_surface_power(u.strength)
-            self.last_trace.append(f"ORD:{reason}:{u.tile_id}->{dest}")
-            return True
-
-        my_armies = [
-            (uid, u)
-            for (owner, uid), u in sorted(work_state.units.items())
-            if owner == cid and u.unit_type == UnitType.ARMY and sum(u.strength.values()) > 0
-        ]
-        my_airs = [
-            (uid, u)
-            for (owner, uid), u in sorted(work_state.units.items())
-            if owner == cid and u.unit_type == UnitType.AIR_FORCE and sum(u.strength.values()) > 0
-        ]
-
-        # Node 3A (Priority 1): Capital & Dist-1 Gateway Emergency Defense
-        critical_def_tiles: list[tuple[float, str]] = []
-        for tid in sorted(work_state.tiles):
-            if owners.get(tid) != cid or work_state.tiles[tid].is_sea:
-                continue
-            d_cap = dist_to_my_cap.get(tid, 99)
-            threat = adj_enemy_power.get(tid, 0.0)
-            if threat <= 0:
-                continue
-            deficit = threat - (my_power_on[tid] + committed_power[tid])
-            if d_cap == 0 and deficit > -2.0:
-                critical_def_tiles.append((100.0 + deficit, tid))
-            elif d_cap == 1 and deficit > 1.5 and _tile_value(work_state, tid, cid) >= 8.0:
-                critical_def_tiles.append((60.0 + deficit + _tile_value(work_state, tid, cid), tid))
-        critical_def_tiles.sort(reverse=True)
-
-        emergency_turn = False
-        for _, def_tid in critical_def_tiles[:2]:
-            emergency_turn = emergency_turn or (def_tid in my_capitals)
-            # Pull rear/less-threatened armies (preferring railway moves) into def_tid.
-            candidates = []
-            for uid, u in my_armies:
-                if uid in used_uids or u.tile_id == def_tid:
-                    continue
-                if u.tile_id in my_capitals and adj_enemy_power.get(u.tile_id, 0.0) > 0:
-                    continue
-                if not _can_move_unit(uid, def_tid):
-                    continue
-                # Don't strip a tile that itself is under heavy attack.
-                if adj_enemy_power.get(u.tile_id, 0.0) > 0 and remaining_guard[u.tile_id] - sum(u.strength.values()) < 2:
-                    continue
-                candidates.append((_stack_surface_power(u.strength), uid))
-            for _, uid in sorted(candidates, reverse=True):
-                if my_power_on[def_tid] + committed_power[def_tid] >= adj_enemy_power[def_tid] * 1.15:
-                    break
-                _assign_order(uid, def_tid, "rescue")
-
-        # Node 3B (Priority 2): Concentrated Main Strike(s) & Opportunistic Empty-Tile Snipes
-        strike_targets: list[tuple[float, str, list[tuple[float, str]]]] = []
-        for dest in sorted(enemy_tiles):
-            tile = work_state.tiles[dest]
-            if tile.is_sea:
-                continue
-            attackers: list[tuple[float, str]] = []
-            for uid, u in my_armies:
-                if uid in used_uids:
-                    continue
-                # Never leave own capital completely empty if enemy is adjacent.
-                if u.tile_id in my_capitals and adj_enemy_power.get(u.tile_id, 0.0) > 0:
-                    if remaining_guard[u.tile_id] - sum(u.strength.values()) < 2:
-                        continue
-                # Only consider 1-step attacks into enemy territory.
-                if dest not in work_state.tiles[u.tile_id].neighbor_ids:
-                    continue
-                if not _can_move_unit(uid, dest):
-                    continue
-                pwr = _stack_surface_power(u.strength)
-                attackers.append((pwr, uid))
-            if not attackers:
-                continue
-            attackers.sort(reverse=True)
-            total_atk = sum(p for p, _ in attackers)
-            # Estimate nearby friendly air boost (within 2 steps of dest)
-            air_boost = sum(
-                _stack_surface_power(u.strength) * 0.7
-                for _uid, u in my_airs
-                if dest in _bfs_distances(work_state.tiles, [u.tile_id], land_only=False)
-                and _bfs_distances(work_state.tiles, [u.tile_id], land_only=False)[dest] <= 2
-            )
-            def_pwr = enemy_power_on[dest]
-            val = _tile_value(work_state, dest, cid)
-            # Bonus for tiles close to enemy capital
-            cap_bonus = max(0.0, 10.0 - 3.0 * dist_to_enemy_cap.get(dest, 5))
-            jitter = self._rng.uniform(-1.5, 1.5) * self.profile.epsilon if self.profile.epsilon > 0 else 0.0
-
-            if def_pwr <= 0.01:
-                # Empty enemy tile: high value low-cost snipe!
-                score = 45.0 + val * 1.4 + cap_bonus + jitter
-                strike_targets.append((score, dest, [attackers[-1]]))  # smallest valid stack suffices
-            else:
-                ratio = (total_atk + air_boost * 0.65) / max(1.0, def_pwr)
-                if ratio >= self.profile.attack_ratio:
-                    score = val * 1.3 + cap_bonus + (ratio - 1.0) * 14.0 + jitter
-                    strike_targets.append((score, dest, attackers))
-
-        strike_targets.sort(reverse=True)
-        main_battle_tiles: list[str] = []
-        for _score, dest, cand_attackers in strike_targets:
-            if len(orders) >= max_orders:
-                break
-            def_pwr = enemy_power_on[dest]
-            need_pwr = max(2.5, def_pwr * 1.65) if def_pwr > 0 else 1.0
-            picked_any = False
-            for _pwr, uid in cand_attackers:
-                if uid in used_uids or len(orders) >= max_orders:
-                    continue
-                u = work_state.units[(cid, uid)]
-                # Keep at least 1 defender on a high-value threatened tile unless overwhelming.
-                if (
-                    adj_enemy_power.get(u.tile_id, 0.0) > 0
-                    and remaining_guard[u.tile_id] - sum(u.strength.values()) == 0
-                    and u.tile_id in my_capitals
-                ):
-                    continue
-                if _assign_order(uid, dest, "snipe" if def_pwr <= 0 else "strike"):
-                    picked_any = True
-                    if committed_power[dest] >= need_pwr:
-                        break
-            if picked_any:
-                main_battle_tiles.append(dest)
-                if len(main_battle_tiles) >= 3:
-                    break
-
-        # Node 3C (Priority 3): Rear-to-Front Railway Mobilization (never let rear armies sit idle!)
-        staging_tiles = [
-            tid for tid in sorted(work_state.tiles)
-            if owners.get(tid) == cid
-            and not work_state.tiles[tid].is_sea
-            and not work_state.tiles[tid].in_conflict
-            and dist_to_enemy.get(tid, 99) == 1
-        ]
-        # Rank staging tiles by proximity to enemy capital, tile value, and current threat.
-        staging_tiles.sort(
-            key=lambda t: (
-                -(adj_enemy_power.get(t, 0.0) * 1.5 + _tile_value(work_state, t, cid) - 2.0 * dist_to_enemy_cap.get(t, 5)),
-                t,
-            )
-        )
-        for uid, u in my_armies:
-            if uid in used_uids or len(orders) >= max_orders:
-                continue
-            src = u.tile_id
-            d_en = dist_to_enemy.get(src, 99)
-            if d_en <= 1:
-                continue  # already on frontline
-            if src in my_capitals and adj_enemy_power.get(src, 0.0) > 0 and remaining_guard[src] - sum(u.strength.values()) < 2:
-                continue
-            # Prefer railway jump directly to top frontline staging tile.
-            moved = False
-            for target in staging_tiles:
-                if _assign_order(uid, target, "rail_front"):
-                    moved = True
-                    break
-            if not moved:
-                # Step 1 land tile closer to nearest enemy (or enemy capital).
-                nbs = [
-                    nb for nb in work_state.tiles[src].neighbor_ids
-                    if nb in work_state.tiles
-                    and not work_state.tiles[nb].is_sea
-                    and owners.get(nb) == cid
-                    and dist_to_enemy.get(nb, 99) < d_en
-                ]
-                nbs.sort(key=lambda nb: (dist_to_enemy.get(nb, 99), dist_to_enemy_cap.get(nb, 99), nb))
-                for nb in nbs:
-                    if _assign_order(uid, nb, "march_front"):
+                if len(stacks) >= 2 and stacks[0][0] + stacks[1][0] <= MAX_UNIT_SIZE:
+                    src, dst = stacks[0][1], stacks[1][1]
+                    sandbox.merge_units(cid, src, dst)
+                    reorg.append({"op": "merge", "from_unit_id": src, "to_unit_id": dst})
+                    self.last_trace.append(f"REORG:merge@{tid}")
+                    if len(reorg) >= 2:
                         break
 
-        # Node 3D (Priority 4): Air Force Deployment (Capital CAP / Bomber Raid / Close Air Support)
-        active_conflicts = [tid for tid, t in work_state.tiles.items() if t.in_conflict and not t.is_sea]
-        battle_candidates = list(dict.fromkeys(main_battle_tiles + active_conflicts + [t for _, t in critical_def_tiles]))
-
-        # Count how many fighters to reserve on own capital/key factory against enemy bombers.
-        cap_aa_need = 0
-        cap_guard_tile = my_capitals[0] if my_capitals else ""
-        if cap_guard_tile and bmr_dist.get(cap_guard_tile, 99) <= 2:
-            cap_aa_need = min(2, len(enemy_bmr_tiles))
-        cap_ftr_assigned = 0
-
-        for uid, u in my_airs:
-            if uid in used_uids or len(orders) >= max_orders:
-                continue
-            air_dist = _bfs_distances(work_state.tiles, [u.tile_id], land_only=False)
-            reachable = [tid for tid, d in air_dist.items() if d <= 2 and not work_state.tiles[tid].is_sea]
-            has_bmr = u.strength.get("bmr", 0) > 0
-            has_ftr = u.strength.get("ftr", 0) > 0
-
-            # Sub-tree 4a: Keep CAP fighters on own capital when enemy bomber is within 2 steps.
-            if (
-                has_ftr
-                and not has_bmr
-                and cap_aa_need > cap_ftr_assigned
-                and cap_guard_tile in reachable
-            ):
-                if u.tile_id != cap_guard_tile:
-                    if _assign_order(uid, cap_guard_tile, "air_cap"):
-                        cap_ftr_assigned += u.strength.get("ftr", 0)
-                        continue
-                else:
-                    cap_ftr_assigned += u.strength.get("ftr", 0)
-                    continue
-
-            # Sub-tree 4b: Strategic bombing raid if bomber-heavy & safe enemy high-value factory/capital.
-            if has_bmr and self.profile.bombing_bias >= 0.5:
-                bomb_targets = []
-                for tid in reachable:
-                    if owners.get(tid) in (None, cid) or not are_enemies(cid, owners[tid], pact_active=state.pact_active):
-                        continue
-                    t = work_state.tiles[tid]
-                    if not (t.is_capital or t.can_produce_units or t.base_production.oil + t.base_production.iron >= 2):
-                        continue
-                    if t.bomb_tokens >= 3:
-                        continue
-                    # Avoid flying bombers into heavy enemy CAP/AA.
-                    if enemy_air_on[tid] >= 2:
-                        continue
-                    bomb_score = _tile_value(work_state, tid, cid) - enemy_air_on[tid] * 8.0
-                    bomb_targets.append((bomb_score, tid))
-                bomb_targets.sort(reverse=True)
-                if bomb_targets and bomb_targets[0][0] >= 12.0:
-                    if _assign_order(uid, bomb_targets[0][1], "air_bomb"):
-                        continue
-
-            # Sub-tree 4c: Support highest-leverage ground battle within 2 steps.
-            best_bt = None
-            best_bt_score = -1e9
-            for tid in battle_candidates:
-                if tid not in reachable:
-                    continue
-                # Avoid flying 1-2 lone fighters into overwhelming enemy air/AA without ground support.
-                friendly_ground = my_army_on[tid] + committed_to[tid]
-                if friendly_ground == 0 and enemy_air_on[tid] >= u.strength.get("ftr", 0) + 2:
-                    continue
-                sc = (
-                    _tile_value(work_state, tid, cid)
-                    + (12.0 if tid in main_battle_tiles else 0.0)
-                    + min(friendly_ground, 8) * 1.5
-                    + min(enemy_army_on[tid], 8) * 1.2
-                    - (6.0 if enemy_air_on[tid] > u.strength.get("ftr", 0) * 2 else 0.0)
-                )
-                if sc > best_bt_score:
-                    best_bt_score = sc
-                    best_bt = tid
-            if best_bt and best_bt != u.tile_id:
-                _assign_order(uid, best_bt, "air_cas")
-
-        # Node 4: Oil Bidding Decision Tree (opponent-aware & production-preserving)
-        oil_bid = self._choose_oil_bid(state, cid, ctx, max_bid, emergency_turn, main_battle_tiles, committed_to)
-
-        plan: dict = {
+        front = _FrontPlan(sandbox.state, cid, self.profile, max_orders, self.last_trace, self._rng)
+        orders = front.orders_for_turn()
+        reorg.extend(front.splits)
+        oil_bid = self._choose_oil_bid(front, ctx, max_bid)
+        plan = {
             "oil_bid": oil_bid,
             "orders": orders,
             "plan_note": f"DT[{self.profile.name}] bid={oil_bid} ord={len(orders)}",
@@ -748,71 +709,36 @@ class DecisionTreeOpponent:
         if reorg:
             plan["reorg"] = reorg
 
-        # Node 5: Atomic final verification against Decision.submit on a copy; prune safely if any edge conflict.
-        try:
-            Decision(state, cid).submit(GameEngine(state), plan)
-            return plan
-        except ValueError:
-            # Drop orders one-by-one from the tail or fall back without reorg if sandbox detects conflict.
-            safe_orders = list(orders)
-            while safe_orders:
-                candidate = {"oil_bid": oil_bid, "orders": safe_orders, "plan_note": plan["plan_note"]}
-                if reorg:
-                    candidate["reorg"] = reorg
-                try:
-                    Decision(state, cid).submit(GameEngine(state), candidate)
-                    return candidate
-                except ValueError:
-                    safe_orders.pop()
-            return {"oil_bid": min(oil_bid, max_bid), "orders": [], "plan_note": "DT fallback hold"}
+        # Do not let a validation-only tie shuffle consume the real game's random stream.
+        preview = replace(state, planning_bids={}, planning_orders={})
+        decision.submit(GameEngine(preview), plan)
+        return plan
 
-    def _choose_oil_bid(
-        self,
-        state,
-        cid: str,
-        ctx: dict,
-        max_bid: int,
-        emergency_turn: bool,
-        main_battle_tiles: list[str],
-        committed_to: Counter[str],
-    ) -> int:
-        if max_bid <= 0:
+    def _choose_oil_bid(self, front, ctx, max_bid):
+        """Value initiative when the enemy can pin an attack or cut a reinforcement route."""
+        if not max_bid or not front.orders:
             return 0
-        nation = ctx["nations"][cid]
-        stock = nation["stockpile"]
-        exp_inc = nation["expected_income"]
-        # Reserve enough oil to build armor with available iron (2 iron + 1 oil per arm).
-        oil_needed_for_arm = min(stock["iron"] // 2, 4)
-        surplus_oil = max(0, stock["oil"] - oil_needed_for_arm)
+        emergency = front.pressure[front.home] > 0 or front.goal in front.attacks
+        pins = sum(min(sum(front.friendly[t].values()), sum(front.enemy[t].values())) for t in front.attacks)
+        high_stakes = emergency or pins >= 4 or front.rail_risk >= 4
+        if not high_stakes and not (pins or front.rail_risk):
+            return 0
 
-        # Read opponent's recent bids from memory if available.
-        mem_bids = (ctx.get("memory") or {}).get("bids") or []
-        enemy_recent_bids: list[int] = []
-        for entry in mem_bids[-3:]:
-            if not isinstance(entry, dict):
-                continue
-            for k, v in entry.items():
-                if k not in ("r", cid) and isinstance(v, int):
-                    enemy_recent_bids.append(v)
-
-        major_offensive = sum(committed_to[t] for t in main_battle_tiles) >= 6
-        if emergency_turn or major_offensive:
-            cap = max(1, int(round(max_bid * self.profile.bid_aggression)))
-            if enemy_recent_bids:
-                # Outbid opponent's recent max by +1, never massively overbidding vs 0-bid players.
-                target = min(max(enemy_recent_bids) + 1, cap, max_bid)
-            else:
-                target = min(2 if emergency_turn else 1, cap, max_bid)
-            if not emergency_turn and stock["oil"] <= 2 and exp_inc["oil"] <= 4:
-                return min(1, max_bid)
-            return max(0, min(target, max_bid))
-
-        if main_battle_tiles:
-            if enemy_recent_bids and max(enemy_recent_bids) == 0:
-                return min(1, max_bid)
-            return min(surplus_oil, 1, max_bid)
-
-        return 0
+        enemy_oil = ctx["nations"][front.foe]["stockpile"]["oil"]
+        history = (ctx.get("memory") or {}).get("bids") or []
+        revealed = [item[front.foe] for item in history[-3:]
+                    if isinstance(item, dict) and type(item.get(front.foe)) is int]
+        target = min(enemy_oil, max(revealed, default=enemy_oil)) + 1
+        if emergency:
+            return min(max_bid, target)
+        if not high_stakes:
+            return min(1, max_bid)
+        budget = max(1, round(8 * self.profile.bid_aggression))
+        if front.state.round_state.round_number == 1 and max_bid > enemy_oil:
+            budget = max(budget, enemy_oil + 1)
+        elif max_bid <= 2:
+            budget = 1
+        return min(budget, target, max_bid)
 
     # ------------------------------------------------------------------
     # Tree 2: Combat Stances (Zero-Air / Pure-Air / 30-Dice Cap / d12 Targeting)
@@ -872,10 +798,12 @@ class DecisionTreeOpponent:
             else:
                 can_bomb_value = (
                     not own_tile
-                    and tile.bomb_tokens < 3
-                    and (tile.is_capital or tile.can_produce_units or tile.base_production.oil + tile.base_production.iron >= 2)
+                    and (tile.is_capital or tile.can_produce_units or tile.base_production.oil
+                         or tile.base_production.iron or tile.base_production.osr)
                 )
-                urgent_ground = enemy_surface_units >= 4 and my_units > 0 and my_units <= enemy_units + 2
+                urgent_ground = (enemy_surface_units and any(counts.get(k) for k in _LAND)
+                                 and (tile.is_capital or (enemy_surface_units >= 4 and my_units <= enemy_units + 2)
+                                      or any(by_tile.get(tid) for by_tile in state.pending_deployments.values())))
                 if can_bomb_value and not urgent_ground and "战略轰炸" in opts and self.profile.bombing_bias >= 0.5:
                     stances["bmr"] = {"战略轰炸": n_bmr}
                 elif "空地支援" in opts:
@@ -1004,6 +932,8 @@ class DecisionTreeOpponent:
             if troop not in stances:
                 stances[troop] = {opts[0]: counts[troop]}
 
+        if not is_sea and enemy_surface_units and (counts.get("ftr") or counts.get("bmr")):
+            _coordinate_ground_fire(stances, counts, enemy_air)
         self.last_trace.append(f"COMBAT:{tid}:mixed")
         return {"stances": stances}
 

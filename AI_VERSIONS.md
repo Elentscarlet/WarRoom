@@ -29,9 +29,10 @@
 | 目录或文件 | 实际内容 |
 |---|---|
 | `dist/releases/v1.0.7-patch2/` | Windows 和 Docker 包默认使用 V3.3 德 20、苏 6，保留 V3.2 与 V3.1 权重 |
-| `dist/playtests/Warroom-V33-Playtest/` | 当前 Windows 试玩版，使用上述 V3.3 组合，并带有 V3.2、V3.1 |
+| `dist/releases/v1.0.7-patch3/` | 沿用 V3.3 德 20、苏 6，更新调兵、后备决策树和真人胜局回放 |
+| `dist/playtests/Warroom-V33-Playtest.zip` | Windows 试玩版，使用上述 V3.3 组合，并带有 V3.2、V3.1 |
 | `dist/releases/v1.0.7-patch1/` | 原发行包，强化学习模型为 V3.2 合成兵种版 |
-| `dist/archive/playtests/Warroom-V32-Playtest/` | 早期 V3.2 试训版，带有 `v32_pilot.npz`，与后来的发行权重不同 |
+| `dist/archive/playtests/Warroom-V32-Playtest.zip` | 早期 V3.2 试训版，带有 `v32_pilot.npz`，与后来的发行权重不同 |
 | `dist/archive/training/v32_combined_arms_run/v32_best_prev_v107.npz` | v1.0.7 初版 V3.2 备份，德国第 20 步、苏联第 16 步 |
 | `dist/v33_anchored/v33_best.npz` | V3.3 原版，德苏均为第 6 步，冻结作训练对手 |
 | `dist/v33_colab_24/v33_best.npz` | Colab 续训自动选出的双第 6 步，数组与原版一致 |

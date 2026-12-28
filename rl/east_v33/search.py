@@ -125,6 +125,22 @@ def candidates(s, cid, w, rng, k, last_bid):
     return out
 
 
+def rail_balance(before, leaf, cid):
+    """Value formations actually stranded in a simulated pair of public-board plans."""
+    balance = 0.0
+    for move in leaf.movement_log:
+        if move["status"] != "invalid":
+            continue
+        country, dst = move["country_id"], move["to_tile_id"]
+        unit = before.units.get((country, move["unit_id"]))
+        if (unit is None or unit.unit_type != e.UnitType.ARMY or dst not in before.countries[country].tile_ids
+                or before.tiles[unit.tile_id].is_sea or before.tiles[dst].is_sea
+                or dst in before.tiles[unit.tile_id].neighbor_ids):
+            continue
+        balance += (-1 if country == cid else 1) * sum(unit.strength.values())
+    return 0.12 * balance
+
+
 def plan(state, cid, models, rng, k=5, last_bid=-1):
     # Reconstruct both players from public information even if the second bot
     # runs after its opponent has committed or a client restored a save.
@@ -157,7 +173,8 @@ def plan(state, cid, models, rng, k=5, last_bid=-1):
             )
     leaf_values = values(w, list(leaves.values()), cid)
     results = {
-        key: position(leaf, cid) + 1.5 * value for (key, leaf), value in zip(leaves.items(), leaf_values)
+        key: position(leaf, cid) + rail_balance(s, leaf, cid) + 1.5 * value
+        for (key, leaf), value in zip(leaves.items(), leaf_values)
     }
     matrix = np.zeros((len(own), len(enemy)))
     for i, (a, _, _, ka) in enumerate(own):

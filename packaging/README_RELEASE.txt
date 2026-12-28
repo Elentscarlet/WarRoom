@@ -4,6 +4,7 @@ Warroom 一体化发行包使用说明
 1. 目录结构
    - Warroom.exe          游戏主程序
    - Warroom.pck          游戏资源包
+   - human_replay.html    真人胜局回放页，可离线使用
    - server/              内置规则与联机结算服务（免装 Python）
 
 2. 单人游玩
@@ -20,6 +21,10 @@ Warroom 一体化发行包使用说明
    单人 AI 决策日志默认保存在 server/logs/ai/，每局生成 Markdown 阅读版和 JSON 数据文件。
    默认启用思考模式，可能增加耗时和费用。日志会保存接口返回的思考内容。
    日志包含未揭示计划。在 server/deepseek.ini 中设置 log_ai_io = false 可关闭。
+
+   真人胜局回放单独记录，不受 log_ai_io 设置影响。用浏览器打开 human_replay.html，
+   从 server/logs/human_wins/ 中选择 JSON 文件。读档续局在 resumed/ 子目录，
+   仅记录恢复后的操作。连接远程服务时，回放保存在服务端。升级前请备份 logs/。
 
 3. 局域网 / 公网多人联机
    - 房主：
