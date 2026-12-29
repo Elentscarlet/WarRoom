@@ -396,7 +396,7 @@ func _ready() -> void:
 		_battle_board.multiplayer_mode = true
 		_battle_board.solo_hotseat = _map.is_solo_mode and not _map.solo_ai
 	var tree := get_tree()
-	var is_mp: bool = (_map != null and bool(_map.is_multiplayer_match)) or (tree != null and tree.has_meta("multiplayer_client"))
+	var is_mp: bool = (_map != null and bool(_map.is_multiplayer_match))
 	var is_solo_save: bool = (_map != null and bool(_map.is_loading_solo_save)) or (tree != null and tree.has_meta("solo_save_data"))
 	if is_mp:
 		if _map != null and not str(_map.selected_country_id).is_empty():
@@ -656,11 +656,17 @@ func _show_country_picker(picker_theme: Theme) -> void:
 				start_btn.disabled = false
 				start_btn.text = "开始游戏"
 		elif mode == "rl":
-			if _map.select_country(cid, focus_tid, true, false, "", "rl"):
-				_close_country_picker()
+			start_btn.disabled = true
+			start_btn.text = "正在启动对局…"
+			if not _map.select_country(cid, focus_tid, true, false, "", "rl"):
+				start_btn.disabled = false
+				start_btn.text = "开始游戏"
 		else:
-			if _map.select_country(cid, focus_tid, false, false, "", ""):
-				_close_country_picker()
+			start_btn.disabled = true
+			start_btn.text = "正在启动对局…"
+			if not _map.select_country(cid, focus_tid, false, false, "", ""):
+				start_btn.disabled = false
+				start_btn.text = "开始游戏"
 
 	start_btn.pressed.connect(do_start)
 	if key_input != null:
@@ -803,10 +809,11 @@ func _make_country_flag(country_id: String, flag_size: Vector2) -> Control:
 
 
 func _on_country_selected(country_id: String) -> void:
-	var existing_picker := get_node_or_null("CountryPicker")
-	if existing_picker != null:
-		existing_picker.hide()
-		existing_picker.queue_free()
+	if _map == null or int(_map.match_version) > 0:
+		var existing_picker := get_node_or_null("CountryPicker")
+		if existing_picker != null:
+			existing_picker.hide()
+			existing_picker.queue_free()
 	for child in _player_flag_slot.get_children():
 		_player_flag_slot.remove_child(child)
 		child.queue_free()
@@ -2099,6 +2106,8 @@ func _on_match_error(message: String) -> void:
 				_battle_board.sync_server_sessions(_map.combat_sessions)
 			if _map.has_method("request_state_sync"):
 				_map.request_state_sync()
+	if _map != null and _map.is_solo_mode and int(_map.match_version) == 0 and (_country_picker_overlay == null or not is_instance_valid(_country_picker_overlay)):
+		_show_country_picker(_make_theme())
 	if not _pending_save_context.is_empty() or _map.is_loading_solo_save or (_country_picker_overlay != null and is_instance_valid(_country_picker_overlay)):
 		_pending_save_context.clear()
 		if _country_picker_start_btn != null and is_instance_valid(_country_picker_start_btn):
@@ -4797,6 +4806,8 @@ func _show_save_toast(msg: String, is_error: bool) -> void:
 
 
 func _on_return_to_main_menu() -> void:
+	if _map != null and _map.has_method("disconnect_match_client"):
+		_map.disconnect_match_client()
 	var tree := get_tree()
 	if tree == null:
 		return
@@ -4807,7 +4818,7 @@ func _on_return_to_main_menu() -> void:
 			if client.has_method("disconnect_from_server"):
 				client.call("disconnect_from_server")
 			client.queue_free()
-	for meta_key in ["multiplayer_player_id", "multiplayer_initial_state"]:
+	for meta_key in ["multiplayer_player_id", "multiplayer_initial_state", "match_launch_mode"]:
 		if tree.has_meta(meta_key):
 			tree.remove_meta(meta_key)
 	tree.change_scene_to_file("res://scenes/main_menu.tscn")

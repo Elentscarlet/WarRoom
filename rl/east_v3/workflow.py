@@ -9,6 +9,7 @@ import shutil
 from tempfile import TemporaryDirectory
 import zipfile
 
+from .env import OIL_PROFILES, SOVIET_OPENINGS
 from .league import LEVELS, LeagueV3
 
 
@@ -82,7 +83,9 @@ def train_to(
 
 def benchmark(league: LeagueV3, *, cid: str = "GER", n: int = 32, seed: int = 94000000) -> dict:
     report = {}
-    opponents = ("v31", "best", "current", "pool", "dt_balanced")
+    opponents = ("v31", "best", "current", "pool", "dt_balanced", *OIL_PROFILES)
+    if cid == "GER":
+        opponents += tuple(SOVIET_OPENINGS)
     for opp in opponents:
         counts = league.evaluate(cid=cid, n=n, opponent=opp, seed=seed)
         report[opp] = counts

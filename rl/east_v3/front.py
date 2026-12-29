@@ -322,7 +322,7 @@ class RailPlan:
 
 
 class FrontPlan:
-    def __init__(self, state, cid, foe):
+    def __init__(self, state, cid, foe, *, patch1_policy=False):
         self.state, self.cid = state, cid
         self.own, self.enemy = defaultdict(Counter), defaultdict(Counter)
         for (owner, _), unit in state.units.items():
@@ -338,6 +338,28 @@ class FrontPlan:
             if threat and _power(threat):
                 self.front[tid] = threat
         self.can_land = {}
+        self.approach_needs = {}
+        if cid == "SOV" and "R1" in self.own_tiles and not patch1_policy:
+            # Only free ground strength one step from each approach can reinforce
+            # an attack there. Count defenders pinning it at the start of planning.
+            for tid in state.tiles["R1"].neighbor_ids:
+                if tid not in self.own_tiles or state.tiles[tid].is_sea:
+                    continue
+                incoming = sum(
+                    max(0, sum(self.enemy[n][k] - self.own[n][k] for k in GROUND))
+                    for n in state.tiles[tid].neighbor_ids if n != "R1"
+                )
+                if incoming:
+                    self.approach_needs[tid] = min(MAX_UNIT_SIZE, incoming)
+
+    def _cover(self, tid, moving, *, leaving=False):
+        """How many of these troops would fill (or open) a gap in the current draft?"""
+        if tid not in self.approach_needs:
+            return 0
+        present = sum(self.own[tid][k] for k in GROUND)
+        if leaving:
+            present -= moving
+        return min(moving, max(0, self.approach_needs[tid] - present))
 
     def _moving(self, uid, movable):
         unit = self.state.units[self.cid, uid]
@@ -357,6 +379,15 @@ class FrontPlan:
 
     def score(self, uid, dst, movable):
         """Return a soft, bounded order preference, never changing the legal action mask."""
+        score = self._tactical_score(uid, dst, movable)
+        unit = self.state.units[self.cid, uid]
+        if self.approach_needs and unit.unit_type == UnitType.ARMY:
+            gain = self._cover(dst, movable) - self._cover(unit.tile_id, movable, leaving=True)
+            score += 0.45 * gain
+            return max(-PRIOR_SCALE, min(PRIOR_SCALE, score))
+        return score
+
+    def _tactical_score(self, uid, dst, movable):
         unit = self.state.units[self.cid, uid]
         src = unit.tile_id
         here, there = self.own[src], self.own[dst]

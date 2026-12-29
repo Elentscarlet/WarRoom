@@ -45,6 +45,8 @@ class MatchState:
     turn_order: tuple[str | None, ...] = ()
     railways: dict[str, tuple[str, ...]] = field(default_factory=dict)
     movement_log: tuple[dict, ...] = ()
+    # Save-only archive. Sent to players exclusively through the final report.
+    replay_rounds: tuple[dict, ...] = ()
     # One round of targets and execution states, without orders or player data.
     previous_operations: dict[str, list[dict]] = field(default_factory=dict)
     movement_order_states: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -101,6 +103,7 @@ class MatchState:
 
     def combat_snapshot(self, session: dict) -> dict:
         view = dict(session)
+        view.pop("dice_history", None)
         if session.get("allocation_participants"):
             view["allocation_actor"] = self.allocation_actor(session)
         if session.get("stage") == "done" and session.get("is_sea"):
@@ -119,6 +122,14 @@ class MatchState:
             return command_token_status(country_id, self.units)
         return command_token_status(country_id, self.units, exclude_keys=set(self.round_neutral_defense_units))
 
+    def completed_movement_countries(self) -> list[str]:
+        # A country reveals all its orders together, even if it acts out of order.
+        if self.round_state.phase == Phase.MOVEMENT:
+            return [cid for cid in self.turn_order[:self.movement_turn_index] if cid]
+        if self.round_state.phase > Phase.MOVEMENT:
+            return [cid for cid in self.turn_order if cid]
+        return []
+
     def to_snapshot(self, viewer_player_id: str | None = None) -> dict:
         owned_cids = (
             {cid for cid, c in self.countries.items() if c.player_id == viewer_player_id}
@@ -130,13 +141,7 @@ class MatchState:
             and self.round_state.phase == Phase.PLANNING
             and not self.turn_order_picker_queue
         )
-        # Bids become public at slot selection. Orders are revealed by country
-        # only after its whole movement turn, even when it acts out of order.
-        completed = []
-        if self.round_state.phase == Phase.MOVEMENT:
-            completed = [cid for cid in self.turn_order[:self.movement_turn_index] if cid]
-        elif self.round_state.phase > Phase.MOVEMENT:
-            completed = [cid for cid in self.turn_order if cid]
+        completed = self.completed_movement_countries()
         visible_orders = owned_cids.union(completed)
         active = (
             self.turn_order[self.movement_turn_index]
@@ -227,7 +232,10 @@ class MatchState:
             "round_traded_countries": list(self.round_traded_countries),
             "available_trades": self._compute_available_trades(),
             "phase_confirmations": list(self.phase_confirmations),
-            "battle_reports": list(self.battle_reports),
+            "battle_reports": [
+                {k: v for k, v in report.items() if k != "dice_history"}
+                for report in self.battle_reports
+            ],
             "casualty_totals": {
                 **self.casualty_history,
                 **({str(self.round_state.round_number): self.casualty_totals()} if self.round_casualties else {}),

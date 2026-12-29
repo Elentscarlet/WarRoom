@@ -21,10 +21,13 @@ from .env import (
     ADJ,
     BATTLE_ACT_DIM,
     NODE_DIM,
+    OIL_PROFILES,
     OTHER,
     PROD_ACT_DIM,
     SIDE,
+    SOVIET_OPENINGS,
     STRAT_ACT_DIM,
+    opening_oil,
     rollout_v3,
 )
 
@@ -36,6 +39,34 @@ if DEVICE.type == "cuda":
 
 CHECKPOINT_VERSION = 32
 LEVELS = ("strategy", "production", "battle")
+
+
+def _opening_schedule(cid, opponent, seeds, step):
+    if opponent in SOVIET_OPENINGS:
+        if cid != "GER":
+            raise ValueError("Soviet openings require Germany as the learning side")
+        return dict.fromkeys(seeds, opponent)
+    if cid != "GER" or opponent != "mix":
+        return {}
+    # Rotate short batches across steps, so even one-game updates see both openings.
+    slots = {0: "sov_r6", 4: "sov_r6_g9"}
+    return {seed: slots[slot] for i, seed in enumerate(seeds)
+            if (slot := ((step - 1) * len(seeds) + i) % 8) in slots}
+
+
+def _bid_schedule(opponent, seeds, step=None):
+    """Keep 3-oil scripted slots 0 and 4 separate from model-planned openings."""
+    offset = (step - 1) * len(seeds) if step is not None else 0
+    if opponent in OIL_PROFILES:
+        return {seed: opening_oil(opponent, seed if step is None else offset + i)
+                for i, seed in enumerate(seeds)}
+    if opponent != "mix":
+        return {}
+    slots = {2: "high_oil", 6: "low_oil"}
+    return {seed: opening_oil(slots[i % 8], i // 8)
+            for i, seed in enumerate(seeds, start=offset) if i % 8 in slots}
+
+
 ACT_DIMS = {
     "strategy": STRAT_ACT_DIM,
     "production": PROD_ACT_DIM,
@@ -130,18 +161,34 @@ def ppo_update(
     minibatch: int = 256,
     clip_eps: float = 0.15,
     entropy_coef: float = 0.0025,
+    crn_groups: list[list[int]] | None = None,
 ) -> int:
-    """Autoregressive-aware GAE + PPO: zero discount within same round, 0.985 discount across rounds."""
+    """Autoregressive-aware GAE + PPO: zero discount within same round, 0.985 discount across rounds.
+
+    When `crn_groups` is supplied (lists of path indices sharing a Common Random Number seed),
+    subtracts the group mean terminal return as a paired control-variate baseline.
+    """
+    path_returns: list[float] = [sum(rec[4] for rec in p) for p in paths]
+    group_baselines: dict[int, float] = {}
+    if crn_groups:
+        for grp in crn_groups:
+            if len(grp) >= 2:
+                mean_r = sum(path_returns[i] for i in grp) / len(grp)
+                for i in grp:
+                    group_baselines[i] = mean_r
+
     data = []
-    for path in paths:
+    for p_idx, path in enumerate(paths):
         vnext = gae = 0.0
         next_round = None
-        for f, a, logp, v, r in reversed(path):
+        bl_shift = group_baselines.get(p_idx, 0.0)
+        for i_step, (f, a, logp, v, r) in enumerate(reversed(path)):
             cur_round = _tag_round(f)
             same_round = (cur_round is not None and next_round is not None and cur_round == next_round)
             gamma = 1.0 if same_round else 0.985
             lam = 0.98 if same_round else 0.95
-            gae = r + gamma * vnext - v + gamma * lam * gae
+            r_eff = (r - 0.5 * bl_shift) if i_step == 0 else r
+            gae = r_eff + gamma * vnext - v + gamma * lam * gae
             data.append((f, a, logp, gae, gae + v))
             vnext = v
             next_round = cur_round
@@ -365,6 +412,14 @@ class LeagueV3:
             self.save(k)
 
     def _build_opponent(self, enemy: str, mode: str, rng: random.Random):
+        if mode in OIL_PROFILES:
+            return self._build_opponent(enemy, "current", rng)
+        if mode in SOVIET_OPENINGS:
+            if enemy != "SOV":
+                raise ValueError("Soviet openings require Germany as the learning side")
+            # The opening overrides only turn-one planning. Use our current team
+            # for battles, production and subsequent turns, with the usual fallback.
+            return self._build_opponent(enemy, "current", rng)
         if mode == "dt_easy":
             return {}, lambda seed: {enemy: DecisionTreeOpponent.from_preset("economy_macro", seed=seed, epsilon=0.35)}
         if mode.startswith("dt_"):
@@ -417,7 +472,19 @@ class LeagueV3:
                 out[k] = self.models[k]
         return out
 
-    def train(self, level: str, cycles: int = 1, games: int = 16, cid: str = "GER", opponent: str = "mix"):
+    def train(
+        self,
+        level: str,
+        cycles: int = 1,
+        games: int = 16,
+        cid: str = "GER",
+        opponent: str = "mix",
+        *,
+        combat_mode: str = "stochastic",
+        use_crn: bool = False,
+        use_micro_solver: bool = False,
+        rao_blackwell: bool = False,
+    ):
         if level not in LEVELS or not 1 <= games <= 256 or cid not in SIDE:
             raise ValueError("Invalid V3.2 training options")
         k = (level, cid)
@@ -430,20 +497,59 @@ class LeagueV3:
             enemy = OTHER[cid]
             mode = schedule[(step - 1) % len(schedule)] if opponent == "mix" else opponent
             opp_nets, dt_factory = self._build_opponent(enemy, mode, rng)
+            # Paired trajectories share their seed, opening and price.
+            seeds = range(seed, seed + (max(1, games // 2) if use_crn else games))
+            openings = _opening_schedule(cid, opponent, seeds, step)
+            bids = _bid_schedule(opponent, seeds, step)
             active = self.team(cid)
             active[k] = self.models[k]
             active.update(opp_nets)
             t0 = time.perf_counter()
             imitation = 0.0
-            paths, stats = rollout_v3(
-                range(seed, seed + games),
-                active,
-                k,
-                choose,
-                dt_opponents_factory=dt_factory,
-                deterministic=False,
-                use_teacher=(imitation > 0.0),
-            )
+            crn_groups = None
+            if use_crn:
+                paths_all = []
+                stats_all = Counter()
+                crn_groups = []
+                # Run paired CRN rollouts per seed so identical dice streams compare two stochastic trajectories
+                p1, s1 = rollout_v3(
+                    seeds, active, k, choose,
+                    dt_opponents_factory=dt_factory, soviet_openings=openings, opponent_bids=bids,
+                    deterministic=False, use_teacher=(imitation > 0.0),
+                    combat_mode=combat_mode, use_micro_solver=use_micro_solver,
+                    use_crn=True, rao_blackwell_battle_reward=rao_blackwell,
+                )
+                p2, s2 = rollout_v3(
+                    seeds, active, k, choose,
+                    dt_opponents_factory=dt_factory, soviet_openings=openings, opponent_bids=bids,
+                    deterministic=False, use_teacher=(imitation > 0.0),
+                    combat_mode=combat_mode, use_micro_solver=use_micro_solver,
+                    use_crn=True, rao_blackwell_battle_reward=rao_blackwell,
+                )
+                paths_all.extend(p1)
+                paths_all.extend(p2)
+                stats_all.update(s1)
+                stats_all.update(s2)
+                n_pair = min(len(p1), len(p2))
+                for i in range(n_pair):
+                    crn_groups.append([i, len(p1) + i])
+                paths, stats = paths_all, dict(stats_all)
+            else:
+                paths, stats = rollout_v3(
+                    seeds,
+                    active,
+                    k,
+                    choose,
+                    dt_opponents_factory=dt_factory,
+                    soviet_openings=openings,
+                    opponent_bids=bids,
+                    deterministic=False,
+                    use_teacher=(imitation > 0.0),
+                    combat_mode=combat_mode,
+                    use_micro_solver=use_micro_solver,
+                    use_crn=False,
+                    rao_blackwell_battle_reward=rao_blackwell,
+                )
             is_strat = (level == "strategy")
             n = ppo_update(
                 self.models[k],
@@ -453,6 +559,7 @@ class LeagueV3:
                 epochs=3,
                 clip_eps=0.15 if is_strat else 0.20,
                 entropy_coef=0.0025 if is_strat else 0.008,
+                crn_groups=crn_groups,
             )
             if not n:
                 raise RuntimeError("No decisions collected during V3.2 rollout")
@@ -461,7 +568,11 @@ class LeagueV3:
                 self.pool[k].append({name: w.detach().cpu().clone() for name, w in self.models[k].state_dict().items()})
                 self.pool[k] = self.pool[k][-16:]
             self.save(k)
-            print(f"V3.2 {level:10s} {cid} step={step:2d} opp={mode:16s} {stats} {n:5d} dec {time.perf_counter()-t0:.2f}s", flush=True)
+            repeats = 2 if use_crn else 1
+            opening_info = f" openings={dict(Counter(list(openings.values()) * repeats))}" if openings else ""
+            if bids:
+                opening_info += f" opponent_bids={dict(Counter(list(bids.values()) * repeats))}"
+            print(f"V3.2 {level:10s} {cid} step={step:2d} opp={mode:16s}{opening_info} {stats} {n:5d} dec {time.perf_counter()-t0:.2f}s", flush=True)
 
     def evaluate(self, cid: str = "GER", n: int = 32, opponent: str = "v31", seed: int = 94000000) -> dict:
         rng = random.Random(seed)
@@ -470,12 +581,15 @@ class LeagueV3:
         active = {**self.team(cid), **opp_nets}
         counts = Counter()
         for first in range(seed, seed + n, 16):
+            seeds = range(first, min(first + 16, seed + n))
             _, stats = rollout_v3(
-                range(first, min(first + 16, seed + n)),
+                seeds,
                 active,
                 ("strategy", cid),
                 choose,
                 dt_opponents_factory=dt_factory,
+                soviet_openings=_opening_schedule(cid, opponent, seeds, 1),
+                opponent_bids=_bid_schedule(opponent, seeds),
                 deterministic=True,
                 use_teacher=False,
             )

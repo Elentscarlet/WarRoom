@@ -75,11 +75,24 @@ def load_team(path, cid):
     return team
 
 
-def decide(d, last_opp_bid=-1, *, v32=False):
-    """Return an answer for the same Decision.submit validation used by other bots."""
+def decide(d, last_opp_bid=-1, *, v32=False, search=False, micro_solver=False):
+    """Return an answer for the same Decision.submit validation used by other bots.
+
+    Pass `search=True, micro_solver=True` with `v32=True` to enable the exact
+    expected-value combat micro-solver and planning equilibrium search.
+    Defaults to raw neural V3.2 behavior so callers expecting deterministic
+    V3.2 + RailPlan (including V3.3 tests and tournament baselines) stay exact.
+    Frozen V3.1 (`v32=False`) is always left untouched.
+    """
     cid = d._cid
     team = _team(cid, v32)
+    use_search = bool(search)
+    use_solver = bool(micro_solver)
+
     if d._planning:
+        if v32 and use_search:
+            from .search import equilibrium_plan
+            return equilibrium_plan(d._state, cid, last_opp_bid)
         steps = planning_steps(d, last_opp_bid, v32=v32)
         action = None
         while True:
@@ -89,6 +102,10 @@ def decide(d, last_opp_bid=-1, *, v32=False):
                 return done.value
             action = numpy_predict(team["strategy"], features)
     if d._battle:
+        if v32 and use_solver:
+            from .combat_solver import solve_battle_stances
+            sol = solve_battle_stances(d._state, cid, d._battle["tile_id"])
+            return {"stances": sol["stances"]}
         features, plans = encode_battle(d._state, cid, d, v32=v32)
     else:
         features, plans = encode_production(d._state, cid, d, v32=v32)

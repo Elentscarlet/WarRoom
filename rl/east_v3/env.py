@@ -14,7 +14,9 @@ and `battle` (stance enumeration + pure-air-raid AA awareness) encoders.
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
-from dataclasses import asdict
+from contextlib import contextmanager
+from dataclasses import asdict, replace
+import hashlib
 from itertools import combinations
 from math import tanh
 import random
@@ -50,6 +52,27 @@ OTHER = {"GER": "SOV", "SOV": "GER"}
 CAP = {"GER": "G1", "SOV": "R1"}
 TROOPS = ("inf", "art", "arm", "ftr", "bmr", "BB", "CV", "CR", "SS")
 MAX_BID_CHOICES = 8
+OIL_PROFILES = {"high_oil": (4, 3), "low_oil": (0, 1)}
+
+
+def opening_oil(profile: str, index: int) -> int:
+    """Alternate prices without consuming the combat or policy RNG."""
+    prices = OIL_PROFILES[profile]
+    return prices[index % len(prices)]
+
+# Player openings for German sparring only. Order matters for rail travel and pinning.
+SOVIET_OPENINGS = {
+    "sov_r6": ("21-R6", "11-R6", "29-R6", "67-R6", "66-R6", "34-R6", "58-R6", "26-R6", "13-R5"),
+    "sov_r6_g9": ("26-R6", "34-R6", "58-R6", "66-R6", "21-R6", "11-R6", "13-R5", "29-G9", "67-G9"),
+}
+
+
+def _soviet_opening(name):
+    orders = []
+    for command in SOVIET_OPENINGS[name]:
+        uid, dst = command.split("-")
+        orders.append({"unit_id": uid, "to_tile_id": dst})
+    return {"oil_bid": 3, "orders": orders}
 
 
 def _start_state():
@@ -439,6 +462,8 @@ def encode_pick_bid(
     max_orders: int,
     last_opp_bid: int = -1,
     teacher_bid: int | None = None,
+    *,
+    v32: bool = True,
 ):
     """Sub-step C: independently pick integer oil bid in `[0, min(max_bid, MAX_BID_CHOICES)]`."""
     foe = OTHER[cid]
@@ -451,6 +476,14 @@ def encode_pick_bid(
     x = graph(state, cid, draft, last_opp_bid=last_opp_bid, max_orders=max_orders)
     upper = min(max_bid, MAX_BID_CHOICES)
     bids = list(range(upper + 1))
+    # Keep the learned opening. Respond only to an observed competitive bid,
+    # never to a pending planning_bids entry from this round.
+    preferred_bid = None
+    if v32 and cid == "SOV" and last_opp_bid >= 2:
+        expected = min(opp.stockpile.oil, last_opp_bid)
+        # Don't chase an expensive auction. Keep at least two oil for production.
+        if expected + 1 <= min(3, max_bid - 2):
+            preferred_bid = expected + 1
 
     # Target vector highlights tiles receiving draft orders (or capital if holding).
     tgt = np.zeros(len(IDS), dtype=np.float32)
@@ -490,7 +523,9 @@ def encode_pick_bid(
         ]
         row.extend([0.0] * (STRAT_ACT_DIM - len(row)))
         if "rail_bid" in draft:
-            row[-1] = draft["rail_bid"][b] / PRIOR_SCALE
+            row[-1] = max(-1.0, min(1.0, float(b == preferred_bid) + draft["rail_bid"][b] / PRIOR_SCALE))
+        else:
+            row[-1] = float(b == preferred_bid)
         rows.append(row)
         targets.append(tgt.copy())
 
@@ -870,7 +905,7 @@ def _defend_capital(state, cid, legal, draft, max_orders, front, rail):
 
 
 def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponent | None = None, *,
-                   v32=True, patrol=False):
+                   v32=True, patrol=False, patch1_policy=False, precomputed_legal=None, opening_bid=None):
     """Share the exact unit, destination and bid masks between rollout and live play."""
     s, cid = d._state, d._cid
     ctx = d.payload()
@@ -887,27 +922,33 @@ def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponen
         t_orders = [(o["unit_id"], o["to_tile_id"]) for o in t_plan.get("orders", [])]
 
     # Precompute exact legal destinations for all own units once per PLANNING turn.
-    legal_by_uid: dict[str, list[tuple[str, str, int, int]]] = {}
     rail_paths = {}
-    for (owner, uid), u in sorted(s.units.items()):
-        if owner != cid or sum(u.strength.values()) <= 0:
-            continue
-        dests = legal_destinations_for_unit(s, cid, uid, rail_paths=rail_paths)
-        if patrol and u.unit_type == UnitType.NAVY and not u.dived:
-            from server.warroom_server.game.movement import navy_round_trip_paths
-            paths = navy_round_trip_paths(cid, u.tile_id, s.countries, s.tiles, s.scenario_id)
-            if paths:
-                pinned = _required_pinned_troops(
-                    u, cid, s.tiles[u.tile_id], s.units, pact_active=s.pact_active,
-                    next_tile=s.tiles[paths[0][1]], countries=s.countries)
-                movable = sum(u.strength.values()) - pinned
-                if movable > 0:
-                    dests.append((u.tile_id, "step", 2, movable))
-        if dests:
-            legal_by_uid[uid] = dests
+    if precomputed_legal is not None:
+        legal_by_uid = {uid: list(v) for uid, v in precomputed_legal.items()}
+        for uid, dests in legal_by_uid.items():
+            if any(mode == "rail" for _, mode, _, _ in dests):
+                legal_destinations_for_unit(s, cid, uid, rail_paths=rail_paths)
+    else:
+        legal_by_uid: dict[str, list[tuple[str, str, int, int]]] = {}
+        for (owner, uid), u in sorted(s.units.items()):
+            if owner != cid or sum(u.strength.values()) <= 0:
+                continue
+            dests = legal_destinations_for_unit(s, cid, uid, rail_paths=rail_paths)
+            if patrol and u.unit_type == UnitType.NAVY and not u.dived:
+                from server.warroom_server.game.movement import navy_round_trip_paths
+                paths = navy_round_trip_paths(cid, u.tile_id, s.countries, s.tiles, s.scenario_id)
+                if paths:
+                    pinned = _required_pinned_troops(
+                        u, cid, s.tiles[u.tile_id], s.units, pact_active=s.pact_active,
+                        next_tile=s.tiles[paths[0][1]], countries=s.countries)
+                    movable = sum(u.strength.values()) - pinned
+                    if movable > 0:
+                        dests.append((u.tile_id, "step", 2, movable))
+            if dests:
+                legal_by_uid[uid] = dests
 
     draft = _empty_draft()
-    front = FrontPlan(s, cid, OTHER[cid]) if v32 else None
+    front = FrontPlan(s, cid, OTHER[cid], patch1_policy=patch1_policy) if v32 else None
     if front is not None:
         foe = OTHER[cid]
         enemy_land = {t for t in s.countries[foe].tile_ids if t in LAND_GRAPH}
@@ -976,7 +1017,11 @@ def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponen
             draft["rails"] += 1
 
     # Independent oil bid step
-    if max_bid > 0:
+    if opening_bid is not None and s.round_state.round_number == 1:
+        # The opponent still plans its own moves. Never sample or train a
+        # policy action for a bid supplied by the opening schedule.
+        chosen_bid = min(opening_bid, max_bid)
+    elif max_bid > 0:
         if front is not None:
             draft["rail_bid"] = [rail.bid_score(b) for b in range(min(max_bid, MAX_BID_CHOICES) + 1)]
         # Initiative-aware teacher bid for warmup (PPO unshackles bid_head to learn Nash bidding).
@@ -989,7 +1034,8 @@ def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponen
             else:
                 init_t_bid = 0
         feat_b, bid_choices = encode_pick_bid(
-            s, cid, draft, max_bid, max_orders, last_opp_bid=last_opp, teacher_bid=init_t_bid
+            s, cid, draft, max_bid, max_orders, last_opp_bid=last_opp, teacher_bid=init_t_bid,
+            v32=v32 and not patch1_policy,
         )
         dice = random.getstate()
         idx_b = yield cid, feat_b
@@ -999,6 +1045,58 @@ def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponen
         chosen_bid = 0
 
     return {"oil_bid": chosen_bid, "orders": draft["orders"]}
+
+
+class CRNDiceStream:
+    """Common Random Numbers (CRN) dice stream keyed deterministically by battle identity.
+
+    Ensures two different action choices compared on the same seed experience identical
+    D12 dice outcomes for each `(round, tile, stage, batch_index, side)`, dramatically
+    shrinking variance without touching Python's global `random` state.
+    """
+
+    def __init__(self, base_seed: int):
+        self.base_seed = int(base_seed)
+        self._counters: Counter = Counter()
+
+    def roll_batch(self, count: int, key: tuple) -> dict[str, int]:
+        from server.warroom_server.game.combat_session import COLORS, DICE_FACES
+        idx = self._counters[key]
+        self._counters[key] = idx + 1
+        h = hashlib.blake2b(f"{self.base_seed}:{key}:{idx}".encode(), digest_size=8).digest()
+        rng = random.Random(int.from_bytes(h, "big"))
+        counts = {c: 0 for c in COLORS}
+        for _ in range(max(0, int(count))):
+            counts[rng.choice(DICE_FACES)] += 1
+        return counts
+
+
+@contextmanager
+def _patch_combat_dice(crn_stream: CRNDiceStream | None, state_getter):
+    """Temporarily route `combat_session.roll_d12_batch` through a CRN stream."""
+    if crn_stream is None:
+        yield
+        return
+    import server.warroom_server.game.combat_session as _cs
+    orig_roll = _cs.roll_d12_batch
+
+    def _crn_roll(count: int) -> dict[str, int]:
+        st = state_getter()
+        rnd = st.round_state.round_number if st is not None else 0
+        sess_keys = tuple(sorted(st.combat_sessions.keys())) if (st is not None and st.combat_sessions) else ()
+        if sess_keys:
+            tid = sess_keys[0]
+            sess = st.combat_sessions[tid]
+            key = (rnd, tid, sess.get("stage", ""), int(sess.get("batch_index", 0)), int(count))
+        else:
+            key = (rnd, "", "", 0, int(count))
+        return crn_stream.roll_batch(count, key)
+
+    _cs.roll_d12_batch = _crn_roll
+    try:
+        yield
+    finally:
+        _cs.roll_d12_batch = orig_roll
 
 
 def episode_v3(
@@ -1015,8 +1113,27 @@ def episode_v3(
     observe=None,
     opening_plans=None,
     observe_state=None,
+    on_finish=None,
+    patch1_policy=False,
+    soviet_opening: str | None = None,
+    opponent_opening_bid: tuple[str, int] | None = None,
+    combat_mode: str = "stochastic",
+    use_micro_solver: bool = False,
+    use_movement_search: bool = False,
+    crn_stream: CRNDiceStream | None = None,
+    rao_blackwell_battle_reward: bool = False,
 ):
     """Coroutine driving one Eastern Front game with autoregressive strategy decisions."""
+    if combat_mode not in ("stochastic", "expected"):
+        raise ValueError(f"Unsupported combat_mode: {combat_mode!r}")
+    if soviet_opening is not None and (soviet_opening not in SOVIET_OPENINGS or "SOV" not in strategy_learners):
+        raise ValueError("A Soviet opening requires a known plan and a Soviet strategy controller")
+    bid_country, bid = opponent_opening_bid if opponent_opening_bid is not None else (None, None)
+    if opponent_opening_bid is not None:
+        if bid_country not in strategy_learners or type(bid) is not int or not 0 <= bid <= MAX_BID_CHOICES:
+            raise ValueError("Opening bid requires a strategy controller and a valid oil price")
+        if soviet_opening and bid_country == "SOV":
+            raise ValueError("Scripted Soviet openings already include a bid")
     dice = random.Random(seed).getstate()
     engine = GameEngine.from_scenario(
         {"GER": "p1", "SOV": "p2"},
@@ -1028,6 +1145,7 @@ def episode_v3(
     dt_map = dt_opponents or {}
     teacher_bots = {c: _no_split_teacher(seed + (1 if c == "SOV" else 0)) for c in SIDE} if use_teacher else {}
     last_revealed_bids: dict[str, int] = {"GER": -1, "SOV": -1}
+    expected_battle_rewards: dict[tuple[int, str], dict[str, float]] = {}
 
     def defer(e, country, tid=None):
         if country in dt_map:
@@ -1038,14 +1156,47 @@ def episode_v3(
             return country in production_learners
         return country in strategy_learners and e.state.round_state.phase == Phase.PLANNING
 
+    def _record_rb_reward(state_now, tid_now: str) -> None:
+        if not rao_blackwell_battle_reward:
+            return
+        from .combat_solver import solve_battle_stances
+        rnd = state_now.round_state.round_number
+        if (rnd, tid_now) in expected_battle_rewards:
+            return
+        res = solve_battle_stances(state_now, "GER", tid_now)
+        val_ger = float(res["value"])
+        expected_battle_rewards[(rnd, tid_now)] = {
+            "GER": tanh(val_ger / 8.0),
+            "SOV": tanh(-val_ger / 8.0),
+        }
+
+    def _advance_step(country: str) -> None:
+        if country in dt_map:
+            dt_map[country].act(engine, country)
+        else:
+            is_modern = country not in legacy_countries
+            advance(
+                engine,
+                country,
+                defer=defer,
+                adaptive=is_modern,
+                micro_solver=bool(use_micro_solver and is_modern),
+                movement_search=bool(use_movement_search and is_modern),
+            )
+
     last_eval = 0
     for _ in range(5000):
         s = engine.state
         if observe_state is not None:
             observe_state(s)
         if s.game_winner or s.round_state.round_number > limit:
+            if on_finish is not None:
+                on_finish(s)
             if ledger is not None:
                 ledger.extend(s.battle_reports)
+                if rao_blackwell_battle_reward and expected_battle_rewards:
+                    for (rnd, tid_b), rmap in expected_battle_rewards.items():
+                        ledger.append({"stage": "rb_eval", "round": rnd, "tile_id": tid_b, **rmap})
                 # A win during combat still needs a distinct end-of-turn value.
                 ledger.append({"stage": "round_eval", "round": last_eval + 1,
                                **{c: board_score(s, c) for c in SIDE}})
@@ -1054,7 +1205,7 @@ def episode_v3(
         phase = s.round_state.phase
         if ledger is not None and phase == Phase.PLANNING and last_eval != s.round_state.round_number:
             last_eval = s.round_state.round_number
-            ledger.append({"stage": "round_eval", "round": last_eval, **{c: board_score(s,c) for c in SIDE}})
+            ledger.append({"stage": "round_eval", "round": last_eval, **{c: board_score(s, c) for c in SIDE}})
         if phase == Phase.ECONOMY:
             engine.settle_economy("p1", expected_round=s.round_state.round_number)
             continue
@@ -1074,8 +1225,15 @@ def episode_v3(
                 d = Decision(s, cid)
                 if s.round_state.round_number == 1 and opening_plans and cid in opening_plans:
                     plan = opening_plans[cid]
+                elif soviet_opening and cid == "SOV" and s.round_state.round_number == 1:
+                    # Submit normally but do not attribute scripted decisions to a policy.
+                    plan = _soviet_opening(soviet_opening)
                 else:
-                    plan = yield from planning_steps(d, last_revealed_bids[OTHER[cid]], teacher_bots.get(cid), v32=cid not in legacy_countries)
+                    plan = yield from planning_steps(
+                        d, last_revealed_bids[OTHER[cid]], teacher_bots.get(cid),
+                        v32=cid not in legacy_countries, patch1_policy=patch1_policy,
+                        opening_bid=bid if cid == bid_country else None,
+                    )
                 result = d.submit(engine, plan)
                 if observe is not None:
                     observe(d, plan, result)
@@ -1110,6 +1268,11 @@ def episode_v3(
             if pair:
                 cid, tid = pair
                 d = Decision(s, cid, tid)
+                if use_micro_solver and cid not in legacy_countries:
+                    from .combat_solver import solve_battle_stances
+                    sol = solve_battle_stances(s, cid, tid)
+                    d.submit(engine, {"stances": sol["stances"]})
+                    continue
                 feat, plans = encode_battle(s, cid, d, teacher_bot=teacher_bots.get(cid),
                                             v32=cid not in legacy_countries)
                 dice = random.getstate()
@@ -1120,13 +1283,11 @@ def episode_v3(
 
         # Advance non-learner actions (DecisionTree opponents or standard manager micro)
         before = engine.state
-        for country in ("GER", "SOV"):
-            if engine.state.game_winner:
-                break
-            if country in dt_map:
-                dt_map[country].act(engine, country)
-            else:
-                advance(engine, country, defer=defer, adaptive=country not in legacy_countries)
+        with _patch_combat_dice(crn_stream, lambda: engine.state):
+            for country in ("GER", "SOV"):
+                if engine.state.game_winner:
+                    break
+                _advance_step(country)
         if engine.state is not before:
             continue
 
@@ -1136,17 +1297,37 @@ def episode_v3(
                 open_c = sorted(k for k, t in engine.state.tiles.items() if t.in_conflict and not t.conflict_flipped)
                 if open_c:
                     engine.combat_open_session(open_c[0])
+                    if rao_blackwell_battle_reward:
+                        _record_rb_reward(engine.state, open_c[0])
                     continue
             else:
                 tid, sess = next(iter(engine.state.combat_sessions.items()))
+                if rao_blackwell_battle_reward and sess["stage"] == "setup":
+                    _record_rb_reward(engine.state, tid)
                 if sess["stage"] == "done":
                     if sess.get("controller_candidates"):
                         engine.combat_select_controller(tid, sess["controller_candidates"][0])
                     else:
                         engine.combat_finalize(tid)
+                elif combat_mode == "expected" and sess["stage"] != "setup":
+                    from .combat_solver import apply_expected_combat_to_session
+                    ns, nc, nt, nd = apply_expected_combat_to_session(
+                        sess, engine.state.countries, engine.state.tiles, engine.state.pending_deployments
+                    )
+                    next_sessions = dict(engine.state.combat_sessions)
+                    next_sessions[tid] = ns
+                    engine._state = replace(
+                        engine.state,
+                        version=engine.state.version + 1,
+                        combat_sessions=next_sessions,
+                        countries=nc,
+                        tiles=nt,
+                        pending_deployments=nd,
+                    )
                 else:
-                    engine.combat_roll_or_advance(tid)
-                    engine.combat_auto_roll(tid)
+                    with _patch_combat_dice(crn_stream, lambda: engine.state):
+                        engine.combat_roll_or_advance(tid)
+                        engine.combat_auto_roll(tid)
                 continue
         raise RuntimeError(f"V3 episode stalled: seed={seed} round={engine.state.round_state}")
     return "timeout", engine.state.round_state.round_number
@@ -1159,11 +1340,20 @@ def rollout_v3(
     choose,
     *,
     dt_opponents_factory=None,
+    soviet_openings: dict[int, str] | None = None,
+    opponent_bids: dict[int, int] | None = None,
     deterministic: bool = False,
     use_teacher: bool = True,
     limit: int = 40,
+    combat_mode: str = "stochastic",
+    use_micro_solver: bool = False,
+    use_movement_search: bool = False,
+    use_crn: bool = False,
+    rao_blackwell_battle_reward: bool = False,
 ):
     """Batch autoregressive rollouts across multiple games, collecting transitions only for `player`."""
+    if soviet_openings and player[1] != "GER":
+        raise ValueError("Scripted Soviet openings are opponents for Germany only")
     strat_c = {c for c in SIDE if ("strategy", c) in controllers}
     prod_c = {c for c in SIDE if ("production", c) in controllers}
     bat_c = {c for c in SIDE if ("battle", c) in controllers}
@@ -1176,6 +1366,7 @@ def rollout_v3(
     for seed in seeds:
         logs = []
         dt_ops = dt_opponents_factory(seed) if dt_opponents_factory is not None else {}
+        crn = CRNDiceStream(seed) if use_crn else None
         gen = episode_v3(
             seed,
             strat_c,
@@ -1186,6 +1377,14 @@ def rollout_v3(
             ledger=logs,
             use_teacher=use_teacher,
             legacy_countries=legacy,
+            soviet_opening=soviet_openings.get(seed) if soviet_openings else None,
+            opponent_opening_bid=((OTHER[player[1]], opponent_bids[seed])
+                                  if opponent_bids and seed in opponent_bids else None),
+            combat_mode=combat_mode,
+            use_micro_solver=use_micro_solver,
+            use_movement_search=use_movement_search,
+            crn_stream=crn,
+            rao_blackwell_battle_reward=rao_blackwell_battle_reward,
         )
         active[seed] = [gen, logs, [], None]
 
@@ -1202,6 +1401,7 @@ def rollout_v3(
                 score = 0.0 if outcome in ("timeout", "draw") else (1.0 if outcome == SIDE[cid] else -1.0)
                 stats[outcome if score == 0.0 else ("win" if score > 0.0 else "loss")] += 1
                 reports = {(r.get("round"), r.get("tile_id")): r for r in logs if r.get("stage") == "结算"}
+                rb_evals = {(r.get("round"), r.get("tile_id")): r[cid] for r in logs if r.get("stage") == "rb_eval"}
                 round_evals = {r["round"]: r[cid] for r in logs if r.get("stage") == "round_eval"}
                 if path:
                     for i, rec in enumerate(path):
@@ -1216,7 +1416,10 @@ def rollout_v3(
                                 if next_val is not None:
                                     r_step = 0.12 * tanh((next_val - round_evals[rnd]) * 2.5)
                         elif isinstance(tag, tuple) and len(tag) == 2:
-                            r_step = 0.25 * battle_reward(reports.get(tag, {}), cid)
+                            if rao_blackwell_battle_reward and tag in rb_evals:
+                                r_step = 0.25 * rb_evals[tag]
+                            else:
+                                r_step = 0.25 * battle_reward(reports.get(tag, {}), cid)
                         rec.append(r_step)
                     path[-1][-1] += score
                     paths.append(path)

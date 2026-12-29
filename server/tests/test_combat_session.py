@@ -496,6 +496,10 @@ class CombatSessionP0Tests(unittest.TestCase):
         self.assertEqual(eng._state.combat_sessions["R1"]["stage"], "done")
         st_fin = eng.combat_finalize("R1", country_id="SOV")
         self.assertNotIn("R1", st_fin.combat_sessions)
+        batches = st_fin.battle_reports[-1]["dice_history"]
+        self.assertEqual([b["stage"] for b in batches], ["surface", "surface"])
+        self.assertEqual(batches[0]["axis"], {"yellow": 1})
+        self.assertNotIn("dice_history", st_fin.to_snapshot()["battle_reports"][-1])
         with self.assertRaises(ValueError):
             eng.combat_finalize("R1", country_id="SOV")
 

@@ -48,6 +48,9 @@ var _reconnect_token := ""
 var _was_connected := false
 var _heartbeat_timer := 0.0
 var _joining_room := false
+var _pending_solo_request: Dictionary = {}
+var _solo_retry_count := 0
+const MAX_SOLO_RETRIES := 3
 
 
 func start_solo_match(country_id: String, scenario_id: String = "eastern_front", solo_ai: bool = false, deepseek: bool = false, ai_key: String = "", player_name: String = "", ai_provider: String = "") -> void:
@@ -117,6 +120,8 @@ func disconnect_from_server() -> void:
 	_connect_elapsed = 0.0
 	_attempt_elapsed = 0.0
 	_pending_messages.clear()
+	_pending_solo_request.clear()
+	_solo_retry_count = 0
 	my_player_id = ""
 	_active_room_id = ""
 	_reconnect_token = ""
@@ -225,6 +230,8 @@ func get_match_report(match_id: String) -> void:
 func spectate_match(match_id: String, player_name: String = "") -> void:
 	_active_room_id = ""
 	_reconnect_token = ""
+	_pending_solo_request.clear()
+	_solo_retry_count = 0
 	var payload := {"type": "spectate_match", "match_id": match_id}
 	if not player_name.strip_edges().is_empty():
 		payload["player_name"] = player_name.strip_edges()
@@ -671,6 +678,9 @@ func _queue_rejoin_if_needed() -> void:
 
 func _send_or_queue(payload: Dictionary) -> void:
 	var msg_type := str(payload.get("type", ""))
+	if msg_type in ["start_solo", "start_solo_from_save"]:
+		_pending_solo_request = payload.duplicate(true)
+		_solo_retry_count = 0
 	if _peer.get_ready_state() != WebSocketPeer.STATE_OPEN:
 		if msg_type not in ["create_room", "create_room_from_save", "join_room", "leave_room", "spectate_match", "leave_spectate", "start_solo", "start_solo_from_save", "ping", "register_hall", "get_hall_state", "get_match_report"]:
 			_queue_rejoin_if_needed()
@@ -679,6 +689,16 @@ func _send_or_queue(payload: Dictionary) -> void:
 		_flush_pending()
 	elif not _connecting:
 		_start_connecting()
+
+
+func _pick_free_local_port() -> int:
+	var srv := TCPServer.new()
+	if srv.listen(0, "127.0.0.1") == OK:
+		var free_port := srv.get_local_port()
+		srv.stop()
+		if free_port > 0:
+			return free_port
+	return DEFAULT_PORT + 1 + (randi() % 200)
 
 
 func _start_connecting() -> void:
@@ -809,6 +829,8 @@ func _process(delta: float) -> void:
 			_heartbeat_timer = 0.0
 			_queue_rejoin_if_needed()
 			_start_connecting()
+		elif _was_connected and not _pending_solo_request.is_empty():
+			_retry_pending_solo_request()
 		return
 
 	_peer.poll()
@@ -850,6 +872,32 @@ func _process(delta: float) -> void:
 			_heartbeat_timer = 0.0
 			_queue_rejoin_if_needed()
 			_start_connecting()
+		elif _was_connected and not _pending_solo_request.is_empty():
+			_retry_pending_solo_request()
+
+
+func _retry_pending_solo_request() -> void:
+	if _solo_retry_count >= MAX_SOLO_RETRIES:
+		_was_connected = false
+		_pending_solo_request.clear()
+		_solo_retry_count = 0
+		request_failed.emit("本地结算服务连接中断，请重试")
+		return
+	_solo_retry_count += 1
+	_was_connected = false
+	_heartbeat_timer = 0.0
+	_pending_messages.push_front(_pending_solo_request.duplicate(true))
+	if auto_spawn_server:
+		if _server_pid > 0 and not OS.is_process_running(_server_pid):
+			_server_pid = -1
+		if _server_pid <= 0 or _solo_retry_count >= 2:
+			if _server_pid > 0 and OS.is_process_running(_server_pid):
+				OS.kill(_server_pid)
+			_server_pid = -1
+			target_port = _pick_free_local_port()
+			_target_url = ""
+			_spawned_server = false
+	_start_connecting()
 
 
 func _flush_pending() -> void:
@@ -873,6 +921,8 @@ func _drain_packets() -> void:
 		if msg_type == "pong":
 			continue
 		if msg_type == "state_snapshot" and parsed.get("state") is Dictionary:
+			_pending_solo_request.clear()
+			_solo_retry_count = 0
 			if _joining_room:
 				parsed["state"]["choose_country_on_join"] = true
 				_joining_room = false
@@ -918,9 +968,13 @@ func _drain_packets() -> void:
 			_was_connected = false
 			left_room.emit()
 		elif msg_type == "spectate_ended":
+			_pending_solo_request.clear()
+			_solo_retry_count = 0
 			spectate_ended.emit(str(parsed.get("message", "观战已结束")))
 		elif msg_type == "error":
 			_joining_room = false
+			_pending_solo_request.clear()
+			_solo_retry_count = 0
 			request_failed.emit(str(parsed.get("message", "结算请求失败")))
 
 

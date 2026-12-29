@@ -352,7 +352,7 @@ def _pick_sub_retreat_tile(session, state, cid):
     return max(valid, key=_score)
 
 
-def _fight(engine, cid, tid, session, *, adaptive=False):
+def _fight(engine, cid, tid, session, *, adaptive=False, micro_solver=False):
     side = combat._side_of(cid)
     enemy = "axis" if side == "allies" else "allies"
     stage = session["stage"]
@@ -385,7 +385,16 @@ def _fight(engine, cid, tid, session, *, adaptive=False):
     escort = session.get("pending_escort_target")
     if escort:
         if escort["side"] == side:
-            if _should_escort(session, cid, escort):
+            intercept = None
+            if micro_solver:
+                try:
+                    from rl.east_v3.combat_solver import solve_escort_decision
+                    intercept = solve_escort_decision(session, cid, escort)
+                except ImportError:
+                    intercept = None
+            if intercept is None:
+                intercept = _should_escort(session, cid, escort)
+            if intercept:
                 engine.combat_assign_hit(cid, tid, escort["color"], "CR", "护航", actor_country_id=cid)
             else:
                 engine.combat_decline_escort(cid, tid)
@@ -402,7 +411,15 @@ def _fight(engine, cid, tid, session, *, adaptive=False):
                 )
                 or [["miss", ""]]
             )
-            chosen = _pick_bomb_target(targets, state.tiles[tid])
+            chosen = None
+            if micro_solver:
+                try:
+                    from rl.east_v3.combat_solver import solve_bomb_target
+                    chosen = solve_bomb_target(targets, state.tiles[tid], state.pending_deployments)
+                except ImportError:
+                    chosen = None
+            if chosen is None:
+                chosen = _pick_bomb_target(targets, state.tiles[tid])
             engine.combat_assign_bombing_die(cid, tid, bomb["color"], *chosen)
             engine.combat_auto_roll(tid)
         return
@@ -414,15 +431,31 @@ def _fight(engine, cid, tid, session, *, adaptive=False):
             )
             or [["miss", ""]]
         )
-        chosen = _pick_bomb_target(targets, state.tiles[tid])
+        chosen = None
+        if micro_solver:
+            try:
+                from rl.east_v3.combat_solver import solve_bomb_target
+                chosen = solve_bomb_target(targets, state.tiles[tid], state.pending_deployments)
+            except ImportError:
+                chosen = None
+        if chosen is None:
+            chosen = _pick_bomb_target(targets, state.tiles[tid])
         engine.combat_assign_bombing_die(cid, tid, "black", *chosen)
         engine.combat_auto_roll(tid)
         return
     hits = session["pending_hits"].get(enemy, {})
     color = next((c for c in combat.COLORS if hits.get(c)), None)
     if color:
-        tokens = combat._tokens_by_side(session)[enemy]
-        tok = _pick_hit_target(tokens, color, stage, hits)
+        tok = None
+        if micro_solver:
+            try:
+                from rl.east_v3.combat_solver import solve_hit_allocation
+                tok = solve_hit_allocation(session, enemy, stage, hits)
+            except ImportError:
+                tok = None
+        if tok is None:
+            tokens = combat._tokens_by_side(session)[enemy]
+            tok = _pick_hit_target(tokens, color, stage, hits)
         if tok:
             engine.combat_assign_hit(tok["country_id"], tid, color, tok["troop"],
                                      tok["stance"], actor_country_id=cid, unit_id=tok["unit_id"])
@@ -467,7 +500,18 @@ def _offline(engine, cid, on_offline, tid=None, apply_policy=None):
         on_offline(state, cid, decision, answer, selected)
 
 
-def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adaptive=False, tree_rebase=False):
+def _step(
+    engine,
+    cid,
+    on_offline=None,
+    defer=None,
+    apply_policy=None,
+    *,
+    adaptive=False,
+    tree_rebase=False,
+    micro_solver=False,
+    movement_search=False,
+):
     state = engine.state
     actor = state.round_state.officers.scheduler
     phase = state.round_state.phase
@@ -475,13 +519,43 @@ def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adapti
     if phase == Phase.PLANNING:
         queue = state.turn_order_picker_queue
         if queue and queue[0] == cid:
-            engine.pick_turn_order_slot(actor, cid, state.turn_order.index(None))
+            slot_idx = state.turn_order.index(None)
+            if movement_search:
+                try:
+                    from rl.east_v3.search import choose_turn_order_slot
+                    slot_idx = choose_turn_order_slot(state, cid)
+                except ImportError:
+                    pass
+            engine.pick_turn_order_slot(actor, cid, slot_idx)
         elif cid not in state.planning_bids:
             _offline(engine, cid, on_offline, apply_policy=apply_policy)
         return
     if phase == Phase.MOVEMENT:
         if (0 <= state.movement_turn_index < len(state.turn_order)
                 and state.turn_order[state.movement_turn_index] == cid):
+            if movement_search:
+                action = None
+                try:
+                    from rl.east_v3.movement_search import next_movement_action
+                    action = next_movement_action(state, cid)
+                except ImportError:
+                    action = None
+                if action is not None:
+                    idx = int(action["order_index"])
+                    if action["action"] == "skip":
+                        engine.skip_movement_order(actor, cid, idx)
+                        return
+                    try:
+                        engine.execute_movement_order(
+                            actor,
+                            cid,
+                            idx,
+                            leave_by_tile=action.get("leave_by_tile") or {},
+                            path=action.get("path"),
+                        )
+                        return
+                    except ValueError:
+                        pass
             _move(engine, actor, cid, state.movement_order_states[cid].index("pending"))
         return
     if cid in state.phase_confirmations:
@@ -517,7 +591,7 @@ def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adapti
                         return
                     _offline(engine, cid, on_offline, tid, apply_policy)
                     return
-                _fight(engine, cid, tid, session, adaptive=adaptive)
+                _fight(engine, cid, tid, session, adaptive=adaptive, micro_solver=micro_solver)
                 if state is not engine.state:
                     return
         conflicts = [tid for tid, t in state.tiles.items() if t.in_conflict and not t.conflict_flipped]
@@ -683,8 +757,19 @@ def _step(engine, cid, on_offline=None, defer=None, apply_policy=None, *, adapti
             _offline(engine, cid, on_offline, apply_policy=apply_policy)
 
 
-def advance(engine: GameEngine, cid: str, *, defer=None, on_offline=None, apply_policy=None,
-            adaptive=False, controller=None, tree_rebase=False) -> None:
+def advance(
+    engine: GameEngine,
+    cid: str,
+    *,
+    defer=None,
+    on_offline=None,
+    apply_policy=None,
+    adaptive=False,
+    controller=None,
+    tree_rebase=False,
+    micro_solver=False,
+    movement_search=False,
+) -> None:
     """Process one decision at a time until the next human input."""
     for _ in range(512):
         before = engine.state
@@ -700,7 +785,17 @@ def advance(engine: GameEngine, cid: str, *, defer=None, on_offline=None, apply_
         if controller is not None:
             controller.act(engine, cid, on_offline=on_offline)
         else:
-            _step(engine, cid, on_offline, defer, apply_policy, adaptive=adaptive, tree_rebase=tree_rebase)
+            _step(
+                engine,
+                cid,
+                on_offline,
+                defer,
+                apply_policy,
+                adaptive=adaptive,
+                tree_rebase=tree_rebase,
+                micro_solver=micro_solver,
+                movement_search=movement_search,
+            )
         if engine.state is before:
             return
     raise RuntimeError("AI decision limit exceeded")

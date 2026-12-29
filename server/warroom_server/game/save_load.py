@@ -149,6 +149,7 @@ def serialize_match_state(
         "railways": {tid: list(dests) for tid, dests in state.railways.items()},
         "movement_log": list(state.movement_log),
         "army_origins": [[cid, uid, *locations] for (cid, uid), locations in state.army_origins.items()],
+        "replay_rounds": list(state.replay_rounds),
         "previous_operations": {cid: [dict(op) for op in ops] for cid, ops in state.previous_operations.items()},
         "movement_order_states": {
             cid: list(states) for cid, states in state.movement_order_states.items()
@@ -224,6 +225,33 @@ def deserialize_match_state(save_data: dict[str, Any]) -> tuple[MatchState, dict
         return _decode_save(save_data)
     except (AttributeError, KeyError, TypeError, IndexError, OverflowError) as exc:
         raise ValueError(f"存档字段缺失或格式错误：{exc}") from exc
+
+
+def _restore_replay(rows, current_round):
+    archive = []
+    previous = 0
+    for row in rows:
+        number = int(row["round"])
+        if not previous < number < current_round:
+            raise ValueError("回放的回合顺序无效。")
+        previous = number
+        moves = []
+        for move in row["moves"]:
+            entry = {"country_id": str(move["country_id"]), "status": str(move["status"])}
+            for key in ("unit_id", "from_tile_id", "to_tile_id", "target", "mode"):
+                if key in move:
+                    entry[key] = str(move[key])
+            if "order_index" in move:
+                entry["order_index"] = int(move["order_index"])
+            moves.append(entry)
+        archive.append({
+            "round": number, "moves": moves,
+            "bids": {cid: int(bid) for cid, bid in row["bids"].items()},
+            "order": [str(cid) for cid in row["order"]],
+            "stocks": {cid: {k: int(stock[k]) for k in ("oil", "iron", "osr", "stress")}
+                       for cid, stock in row["stocks"].items()},
+        })
+    return tuple(archive)
 
 
 def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]:
@@ -417,6 +445,7 @@ def _decode_save(save_data: dict[str, Any]) -> tuple[MatchState, dict[str, Any]]
         railways=railways,
         movement_log=tuple(dict(x) for x in (raw.get("movement_log") or ())),
         army_origins=origins,
+        replay_rounds=_restore_replay(raw.get("replay_rounds", []), round_state.round_number),
         previous_operations={
             cid: [{"target": op["target"], "result": op["result"]} for op in ops[:9]
                   if isinstance(op, dict) and isinstance(op.get("target"), str)

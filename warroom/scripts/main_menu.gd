@@ -764,6 +764,28 @@ func _cancel_network() -> void:
 		_net_client.disconnect_from_server()
 
 
+func _clear_multiplayer_client() -> void:
+	_end_busy()
+	var tree := get_tree()
+	var seen: Array = []
+	if _net_client != null and is_instance_valid(_net_client):
+		seen.append(_net_client)
+	if tree != null and tree.has_meta("multiplayer_client"):
+		var meta_client: Variant = tree.get_meta("multiplayer_client")
+		if meta_client is Node and is_instance_valid(meta_client) and not seen.has(meta_client):
+			seen.append(meta_client)
+	for client_node in seen:
+		if client_node.has_method("disconnect_from_server"):
+			client_node.call("disconnect_from_server")
+		client_node.queue_free()
+	_net_client = null
+	_hall_connected_target = ""
+	if tree != null:
+		for meta_key in ["multiplayer_client", "multiplayer_player_id", "multiplayer_initial_state", "match_launch_mode"]:
+			if tree.has_meta(meta_key):
+				tree.remove_meta(meta_key)
+
+
 func _on_lobby_received(lobby: Dictionary) -> void:
 	_end_busy()
 	_latest_lobby = lobby
@@ -814,6 +836,7 @@ func _on_multi_match_started(state: Dictionary) -> void:
 	var my_pid: String = str(_latest_lobby.get("my_player_id", ""))
 	if my_pid.is_empty() and _net_client != null and is_instance_valid(_net_client):
 		my_pid = str(_net_client.my_player_id)
+	tree.set_meta("match_launch_mode", "multiplayer")
 	tree.set_meta("selected_scenario_id", sc_id)
 	tree.set_meta("multiplayer_initial_state", state)
 	tree.set_meta("multiplayer_player_id", my_pid)
@@ -1619,6 +1642,8 @@ func _on_save_chosen(save_path: String) -> void:
 		_save_player_name_pref(pname)
 		var h: String = _solo_host_input.text if _solo_host_input != null else ""
 		var p: String = _solo_port_input.text if _solo_port_input != null else "8765"
+		_clear_multiplayer_client()
+		tree.set_meta("match_launch_mode", "solo")
 		tree.set_meta("solo_player_name", pname)
 		tree.set_meta("solo_server_target", _resolve_server_target(h, p))
 		tree.set_meta("selected_scenario_id", sc_id)
@@ -1715,6 +1740,8 @@ func _start_game() -> void:
 	var h: String = _solo_host_input.text if _solo_host_input != null else ""
 	var p: String = _solo_port_input.text if _solo_port_input != null else "8765"
 	USER_PREFS.set_solo_server(h, p)
+	_clear_multiplayer_client()
+	get_tree().set_meta("match_launch_mode", "solo")
 	get_tree().set_meta("solo_player_name", pname)
 	get_tree().set_meta("solo_server_target", _resolve_server_target(h, p))
 	get_tree().set_meta("selected_scenario_id", _selected_scenario_id if not _selected_scenario_id.is_empty() else "eastern_front")

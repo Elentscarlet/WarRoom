@@ -840,6 +840,11 @@ def roll_or_advance_combat(
     next_session["rolled"] = False
     next_session["roll_confirmations"] = []
     next_session["raw_rolls"] = {}
+    if next_session.get("roll_batches"):
+        next_session["dice_history"] = [
+            *next_session.get("dice_history", []),
+            *({"stage": stage, **batch} for batch in next_session["roll_batches"]),
+        ]
     next_session["roll_batches"] = []
     next_session["pending_hits"] = {"axis": {}, "allies": {}}
     next_session.pop("pending_bombing", None)

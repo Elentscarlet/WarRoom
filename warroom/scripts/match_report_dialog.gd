@@ -8,6 +8,7 @@ signal return_menu_requested
 signal closed
 
 const UNIT_SYMBOLS := preload("res://scripts/unit_symbols.gd")
+const REPLAY_PANEL := preload("res://scripts/report_replay.gd")
 
 const TEXT_COLOR := Color("e4edf0")
 const MUTED_COLOR := Color("9ab0ba")
@@ -291,6 +292,7 @@ func show_report(report: Dictionary, in_game_mode: bool = true) -> void:
 
 	_clear_children(_content_box)
 	_populate_side_summary(report)
+	_populate_replay(report)
 	_populate_nations(report)
 	_populate_casualties(report)
 	_populate_ai_review(report)
@@ -326,6 +328,29 @@ func show_report(report: Dictionary, in_game_mode: bool = true) -> void:
 		_scroll.scroll_vertical = 0
 	show()
 	move_to_front()
+
+
+func _populate_replay(report: Dictionary) -> void:
+	var replay: Dictionary = report.get("replay", {})
+	var events: Array = replay.get("events", [])
+	if events.is_empty() and not report.has("replay"):
+		for battle in report.get("battle_highlights", []):
+			if battle is Dictionary:
+				events.append(battle.merged({"kind": "battle"}))
+	if events.is_empty():
+		return
+	_ensure_tile_names_loaded()
+	var title := "对局回放"
+	if not report.has("replay"):
+		title += "  ·  旧战报仅保留部分战役"
+	elif replay.get("partial", false):
+		title += "  ·  旧存档的部分回合仅保留战役"
+	_content_box.add_child(_section_header(title))
+	var panel := REPLAY_PANEL.new()
+	panel.name = "ReplayPanel"
+	panel.add_theme_stylebox_override("panel", _box(Color("102232"), Color("344f60"), 12, 10))
+	_content_box.add_child(panel)
+	panel.setup(events, replay.get("focus", []), COUNTRY_NAMES, _tile_names_zh, TROOP_LABELS)
 
 
 func _populate_side_summary(report: Dictionary) -> void:
@@ -789,7 +814,7 @@ func _populate_battles(report: Dictionary) -> void:
 	var highlights: Array = raw_hl as Array
 	_ensure_tile_names_loaded()
 
-	_content_box.add_child(_section_header("关键战役记录（共 %d 场）" % int(report.get("battle_count", highlights.size()))))
+	_content_box.add_child(_section_header("战役详情（最近 %d 场，共 %d 场）" % [highlights.size(), int(report.get("battle_count", highlights.size()))]))
 
 	var list_v := VBoxContainer.new()
 	list_v.add_theme_constant_override("separation", 8)

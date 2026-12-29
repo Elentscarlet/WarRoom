@@ -826,10 +826,13 @@ class ClientSession:
                 logging.getLogger(__name__).exception("V3.3 failed, continuing this match with V3.2")
                 self._ai_provider = "rl_v32"
                 self._ai_status = ""
+        is_v32 = self._ai_provider == "rl_v32" and self._ai_status != "fallback"
         advance_ai(engine, self._ai_cid, defer=self._defer_ai, on_offline=self._log_offline,
                    apply_policy=self._apply_rl if self._ai_provider in _RL_LABELS else None,
                    tree_rebase=not self._ai_provider or self._rl_fallback(),
-                   adaptive=self._ai_provider == "rl_v32" and self._ai_status != "fallback")
+                   adaptive=is_v32,
+                   micro_solver=is_v32,
+                   movement_search=is_v32)
 
     def _last_rl_bid(self, engine):
         # Only bids from completed, revealed rounds may enter the model.
@@ -843,7 +846,11 @@ class ClientSession:
         last_bid = self._last_rl_bid(engine)
         try:
             from rl.east_v3.inference import decide
-            answer = decide(decision, last_bid, v32=True) if self._ai_provider == "rl_v32" else decide(decision, last_bid)
+            answer = (
+                decide(decision, last_bid, v32=True, search=True, micro_solver=True)
+                if self._ai_provider == "rl_v32"
+                else decide(decision, last_bid)
+            )
         except Exception:
             # Missing model/runtime or an invalid prediction must not strand a solo game.
             logging.getLogger(__name__).exception("RL inference failed, using the offline decision tree")

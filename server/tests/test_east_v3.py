@@ -1,3 +1,4 @@
+import json
 import random
 from collections import Counter
 from dataclasses import replace
@@ -197,6 +198,110 @@ class EastV3EnvAndMaskTests(unittest.TestCase):
                 self.assertTrue(features[2][:, -1].any())
                 choose(features)
 
+    def test_soviet_player_openings_submit_in_order_then_release_to_policy(self):
+        examples = {
+            "sov_r6": "21-R6 11-R6 29-R6 67-R6 66-R6 34-R6 58-R6 26-R6 13-R5",
+            "sov_r6_g9": "26-R6 34-R6 58-R6 66-R6 21-R6 11-R6 13-R5 29-G9 67-G9",
+        }
+        for name, commands in examples.items():
+            with self.subTest(opening=name):
+                plans, states, soviet_turns = [], [], set()
+
+                def observe(d, plan, result):
+                    if d._planning and d._cid == "SOV":
+                        plans.append(result)
+
+                sides = set(v3_env.SIDE)
+                gen = v3_env.episode_v3(99500000, sides, sides, sides, use_teacher=False,
+                                        limit=2, soviet_opening=name, observe=observe, on_finish=states.append)
+                answer = None
+                while True:
+                    try:
+                        cid, features = gen.send(answer)
+                    except StopIteration:
+                        break
+                    if cid == "SOV" and features[0] == "strategy":
+                        soviet_turns.add(features[-1][1])
+                    answer = inference.numpy_predict(inference._team(cid, True)[features[0]], features)
+                self.assertEqual(soviet_turns, {2})
+                self.assertEqual(len(plans), 2)
+                self.assertEqual(plans[0]["oil_bid"], 3)
+                self.assertEqual([o["unit_id"] + "-" + o["to_tile_id"] for o in plans[0]["orders"]],
+                                 commands.split())
+                first = states[0].replay_rounds[0]
+                moves = [m for m in first["moves"] if m["country_id"] == "SOV"]
+                self.assertEqual(first["bids"]["SOV"], 3)
+                self.assertEqual([m["order_index"] for m in moves], list(range(9)))
+                self.assertEqual([m["unit_id"] + "-" + m.get("target", m.get("to_tile_id", "")) for m in moves],
+                                 commands.split())
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch not on PYTHONPATH")
+    def test_german_training_rotates_soviet_openings_only_in_mix(self):
+        from rl.east_v3.league import _opening_schedule
+        seeds = range(500, 532)
+        expected = {"sov_r6": 4, "sov_r6_g9": 4}
+        self.assertEqual(Counter(_opening_schedule("GER", "mix", seeds, 1).values()), expected)
+        short = [name for step in range(1, 9)
+                 for name in _opening_schedule("GER", "mix", range(1), step).values()]
+        self.assertEqual(short, ["sov_r6", "sov_r6_g9"])
+        self.assertEqual(_opening_schedule("SOV", "mix", seeds, 1), {})
+        self.assertEqual(_opening_schedule("GER", "v31", seeds, 1), {})
+        for name in expected:
+            self.assertEqual(_opening_schedule("GER", name, seeds, 1), dict.fromkeys(seeds, name))
+            with self.assertRaises(ValueError):
+                _opening_schedule("SOV", name, seeds, 1)
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch not on PYTHONPATH")
+    def test_oil_schedule_is_balanced_and_disjoint_from_scripted_orders(self):
+        from rl.east_v3.league import _bid_schedule, _opening_schedule
+        seeds = range(500, 532)
+        bids = _bid_schedule("mix", seeds, 1)
+        self.assertEqual(Counter(bids.values()), {0: 2, 1: 2, 3: 2, 4: 2})
+        for cid in v3_env.SIDE:
+            scripts = _opening_schedule(cid, "mix", seeds, 1)
+            self.assertTrue(bids.keys().isdisjoint(scripts))
+        short = [price for step in range(1, 17)
+                 for price in _bid_schedule("mix", range(1), step).values()]
+        self.assertCountEqual(short, [0, 1, 3, 4])
+        for style, prices in (("high_oil", {3, 4}), ("low_oil", {0, 1})):
+            self.assertEqual(set(_bid_schedule(style, seeds).values()), prices)
+        for control in ("v31", "current", "dt_balanced", "sov_r6", "sov_r6_g9"):
+            self.assertEqual(_bid_schedule(control, seeds, 1), {})
+
+    def test_opponent_oil_changes_only_the_opening_bid(self):
+        def play(country, price):
+            plans, sampled = {}, set()
+
+            def observe(d, plan, result):
+                if d._planning:
+                    plans[d._cid, d._state.round_state.round_number] = result
+
+            sides = set(v3_env.SIDE)
+            game = v3_env.episode_v3(99710000, sides, sides, sides, use_teacher=False, limit=2,
+                                     opponent_opening_bid=(country, price), observe=observe)
+            action = None
+            while True:
+                try:
+                    cid, feat = game.send(action)
+                except StopIteration:
+                    break
+                if feat[0] == "strategy" and feat[-1][2]:
+                    sampled.add((cid, feat[-1][1]))
+                action = inference.numpy_predict(inference._team(cid, True)[feat[0]], feat)
+            self.assertNotIn((country, 1), sampled)
+            self.assertIn((v3_env.OTHER[country], 1), sampled)
+            self.assertIn((country, 2), sampled)
+            self.assertEqual(plans[country, 1]["oil_bid"], price)
+            return plans
+
+        for country in v3_env.SIDE:
+            low, high = play(country, 0), play(country, 4)
+            self.assertTrue(low[country, 1]["orders"])
+            self.assertEqual(low[country, 1]["orders"], high[country, 1]["orders"])
+            # Even a second planner cannot react to an unrevealed enemy bid.
+            other = v3_env.OTHER[country]
+            self.assertEqual(low[other, 1], high[other, 1])
+
     def test_autoregressive_random_rollout_never_produces_illegal_action(self) -> None:
         rng = random.Random(1234)
 
@@ -248,6 +353,51 @@ class EastV3EnvAndMaskTests(unittest.TestCase):
                 for p in plans
             )
             self.assertTrue(has_zero_art_arm, f"{cid} should have pure arm+inf candidate without forced art")
+
+    def test_soviet_initiative_uses_only_public_bids_and_reserves_production_oil(self):
+        state = self._planning_engine().state
+
+        def preferred(cid="SOV", last=-1, oil=6, v32=True, s=state):
+            features, bids = v3_env.encode_pick_bid(
+                s, cid, v3_env._empty_draft(), oil, 9, last_opp_bid=last, v32=v32)
+            self.assertEqual(bids, list(range(oil + 1)))
+            return [b for b, row in zip(bids, features[2]) if row[-1]]
+
+        self.assertEqual(preferred(), [])
+        self.assertEqual(preferred(last=1), [])
+        self.assertEqual(preferred(last=2, oil=5), [3])
+        self.assertEqual(preferred(last=2, oil=4), [])
+        self.assertEqual(preferred(last=3), [])
+        self.assertEqual(preferred(cid="GER", oil=6, last=2), [])
+        self.assertEqual(preferred(v32=False, last=2), [])
+        reduced = replace(state.countries["GER"].stockpile, oil=1)
+        limited = replace(state, countries={**state.countries, "GER": replace(state.countries["GER"], stockpile=reduced)})
+        self.assertEqual(preferred(last=2, s=limited), [2])
+        public_nn = inference.decide(Decision(state, "SOV"), v32=True, search=False)
+        self.assertGreaterEqual(public_nn["oil_bid"], 2)
+        self.assertEqual(inference.decide(Decision(state, "SOV"), 2, v32=True, search=False)["oil_bid"], 3)
+        public = inference.decide(Decision(state, "SOV"), v32=True, search=True)
+        for secret in (0, 4):
+            submitted = replace(state, planning_bids={"GER": secret})
+            self.assertEqual(inference.decide(Decision(submitted, "SOV"), v32=True, search=False), public_nn)
+            self.assertEqual(inference.decide(Decision(submitted, "SOV"), v32=True, search=True), public)
+
+    def test_soviet_approach_cover_follows_draft_without_locking_reserves(self):
+        state = self._planning_engine().state
+        plan = front.FrontPlan(state, "SOV", "GER")
+        previous = front.FrontPlan(state, "SOV", "GER", patch1_policy=True)
+        self.assertEqual(plan.approach_needs["R5"], 8)
+        self.assertEqual(plan._cover("R5", 6), 1)
+        self.assertLess(plan.score("23", "G7", 7), previous.score("23", "G7", 7))
+        plan.commit("26", "R5", 6)
+        self.assertEqual(plan._cover("R5", 6), 0)
+        self.assertEqual(plan._cover("R5", 7, leaving=True), 2)
+        self.assertFalse(previous.approach_needs)
+        self.assertFalse(front.FrontPlan(state, "GER", "SOV").approach_needs)
+        capital_lost = replace(state.countries["SOV"],
+                               tile_ids=[t for t in state.countries["SOV"].tile_ids if t != "R1"])
+        lost = replace(state, countries={**state.countries, "SOV": capital_lost})
+        self.assertFalse(front.FrontPlan(lost, "SOV", "GER").approach_needs)
 
     def test_threatened_capital_retains_defenders_and_calls_reserves(self):
         from rl.east_v3.inference import decide
@@ -382,11 +532,34 @@ class EastV3EnvAndMaskTests(unittest.TestCase):
                 self.assertIn("v32_best.npz", bundle.namelist())
                 self.assertIsNone(bundle.testzip())
 
+    def test_parallel_evaluation_matches_serial_reports(self):
+        from rl.east_v3.evaluate import compare
+        weights = Path(v3_env.__file__).with_name("v32_best.npz")
+        with TemporaryDirectory() as tmp:
+            serial, parallel = Path(tmp) / "serial", Path(tmp) / "parallel"
+            args = dict(baseline="tree", pairs=3, seed=97000002, patch1_policy=True)
+            expected = compare(weights, **args, loss_dir=serial)
+            self.assertEqual(compare(weights, **args, loss_dir=parallel, workers=2), expected)
+            def files(folder):
+                return {p.name: p.read_bytes() for p in folder.iterdir()}
+            self.assertEqual(files(serial), files(parallel))
+
     def test_paired_evaluation_swaps_countries_and_restores_rng(self):
         from rl.east_v3.evaluate import compare
         pilot = Path(v3_env.__file__).with_name("v32_pilot.npz")
         before = random.getstate()
-        result = compare(pilot, baseline="pilot", pairs=1)
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "eval"
+            result = compare(pilot, baseline="pilot", pairs=1, loss_dir=output)
+            summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(summary["losses"]), sum(r["loss"] for r in result["candidate"].values()))
+            for loss in summary["losses"]:
+                record = json.loads((output / loss["file"]).read_text(encoding="utf-8"))
+                for point in record["key_events"]:
+                    event = record["replay"]["events"][point["index"]]
+                    self.assertEqual(event["tile_id"], point["tile"])
+                    self.assertEqual(event["round"], point["round"])
+                self.assertIn(loss["file"], (output / "summary.md").read_text(encoding="utf-8"))
         self.assertEqual(before, random.getstate())
         self.assertEqual(result["candidate"], result["pilot"])
         for country in ("GER", "SOV"):

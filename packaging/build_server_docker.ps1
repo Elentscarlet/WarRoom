@@ -62,7 +62,7 @@ try {
     # Ship only the offline model and inference code, without training dependencies.
     $DstRL = Join-Path $BundleDir "rl/east_v3"
     New-Item -ItemType Directory -Force -Path $DstRL | Out-Null
-    foreach ($name in @("__init__.py", "env.py", "front.py", "inference.py", "v31_best.npz", "v32_best.npz")) {
+    foreach ($name in @("__init__.py", "combat_solver.py", "env.py", "front.py", "inference.py", "movement_search.py", "search.py", "v31_best.npz", "v32_best.npz")) {
         Copy-Item -LiteralPath (Join-Path $Root "rl/east_v3/$name") -Destination $DstRL -Force
     }
     $DstV33 = Join-Path $BundleDir "rl/east_v33"

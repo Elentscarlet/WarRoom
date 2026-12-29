@@ -376,10 +376,21 @@ var _edit_box_start := Vector2.ZERO
 var _edit_box_end := Vector2.ZERO
 
 
+func _should_enter_multiplayer(tree: SceneTree) -> bool:
+	if tree == null:
+		return false
+	var launch_mode: String = str(tree.get_meta("match_launch_mode", ""))
+	if launch_mode == "multiplayer":
+		return tree.has_meta("multiplayer_client")
+	if launch_mode == "solo":
+		return false
+	return tree.has_meta("multiplayer_client") and tree.has_meta("multiplayer_initial_state")
+
+
 func _enter_tree() -> void:
 	# Initialize multiplayer / solo-save flags before child HUD._ready() runs.
 	var tree := get_tree()
-	if tree != null and tree.has_meta("multiplayer_client"):
+	if _should_enter_multiplayer(tree):
 		var shared_client: Variant = tree.get_meta("multiplayer_client")
 		if shared_client is Node and is_instance_valid(shared_client):
 			if _game_client != shared_client and _game_client.get_parent() == null:
@@ -392,11 +403,15 @@ func _enter_tree() -> void:
 				my_player_id = str(_game_client.my_player_id)
 			if "is_room_host" in _game_client:
 				is_room_host = bool(_game_client.is_room_host)
-	elif tree != null and tree.has_meta("solo_save_data"):
+			return
+	is_solo_mode = true
+	is_multiplayer_match = false
+	is_spectating = false
+	is_room_host = true
+	my_player_id = ""
+	owned_country_ids.clear()
+	if tree != null and tree.has_meta("solo_save_data"):
 		is_loading_solo_save = true
-		is_solo_mode = true
-		is_multiplayer_match = false
-		is_room_host = true
 
 
 func _ready() -> void:
@@ -437,7 +452,7 @@ func _ready() -> void:
 	apply_basemap(start_basemap)
 	get_viewport().size_changed.connect(_on_viewport_resized)
 	var tree := get_tree()
-	if tree != null and tree.has_meta("multiplayer_client"):
+	if _should_enter_multiplayer(tree):
 		var shared_client: Variant = tree.get_meta("multiplayer_client")
 		if shared_client is Node and is_instance_valid(shared_client):
 			_game_client = shared_client
@@ -446,6 +461,8 @@ func _ready() -> void:
 			my_player_id = str(tree.get_meta("multiplayer_player_id", ""))
 			if my_player_id.is_empty() and "my_player_id" in _game_client:
 				my_player_id = str(_game_client.my_player_id)
+	if tree != null and tree.has_meta("match_launch_mode"):
+		tree.remove_meta("match_launch_mode")
 	_game_client.state_received.connect(_on_match_state_received)
 	if _game_client.has_signal("combat_session_updated"):
 		_game_client.combat_session_updated.connect(_on_combat_session_updated)
@@ -802,6 +819,11 @@ func request_save_game(save_name: String = "") -> void:
 		_game_client.export_save(save_name)
 
 
+func disconnect_match_client() -> void:
+	if _game_client != null and is_instance_valid(_game_client) and _game_client.has_method("disconnect_from_server"):
+		_game_client.disconnect_from_server()
+
+
 func _on_save_exported(save_data: Dictionary) -> void:
 	save_exported.emit(save_data)
 
@@ -1104,11 +1126,6 @@ func _on_match_state_received(state: Dictionary) -> void:
 	is_multiplayer_match = is_multiplayer_match or bool(state.get("is_multiplayer", false))
 	is_spectating = bool(state.get("spectating", false))
 	solo_ai = bool(state.get("solo_ai", false))
-	if solo_ai and not is_spectating:
-		var human_cid: String = str(state.get("selected_country_id", "GER"))
-		if human_cid.is_empty():
-			human_cid = "GER"
-		owned_country_ids.assign([human_cid])
 	if _game_client != null and "is_room_host" in _game_client:
 		is_room_host = bool(_game_client.is_room_host)
 	var raw_cs: Variant = state.get("combat_sessions", {})
@@ -1141,22 +1158,41 @@ func _on_match_state_received(state: Dictionary) -> void:
 					var restored: Array[Dictionary] = []
 					restored.assign(server_planning_orders.get(cid, []))
 					_planning_orders_by_country[cid] = restored
-	elif is_loading_solo_save:
-		is_loading_solo_save = false
-		var raw_c_solo: Variant = state.get("countries", {})
-		if raw_c_solo is Dictionary and not raw_c_solo.is_empty():
-			var first_cid := str(state.get("selected_country_id", raw_c_solo.keys()[0]))
-			selected_country_id = first_cid
-			var sc_loaded: String = str(state.get("scenario_id", get_selected_scenario_id()))
-			var focus_tid: String = str(COUNTRY_FOCUS_TILES.get(first_cid, ""))
-			if sc_loaded == "war_in_the_pacific":
-				if first_cid == "USA":
-					focus_tid = "U3"
-				elif first_cid == "UK":
-					focus_tid = "B18"
-			if not focus_tid.is_empty():
-				_focus_camera_on_tile(focus_tid)
-			country_selected.emit(selected_country_id)
+	elif not is_multiplayer_match and not is_spectating:
+		if solo_ai:
+			var human_cid: String = str(state.get("selected_country_id", selected_country_id))
+			if human_cid.is_empty():
+				human_cid = "GER"
+			owned_country_ids.assign([human_cid])
+			if selected_country_id != human_cid:
+				selected_country_id = human_cid
+				state["ownership_changed"] = true
+		else:
+			var raw_c_all: Variant = state.get("countries", {})
+			if raw_c_all is Dictionary and not raw_c_all.is_empty():
+				var all_cids: Array[String] = []
+				for cid_k in raw_c_all.keys():
+					all_cids.append(str(cid_k))
+				owned_country_ids.assign(all_cids)
+				if selected_country_id.is_empty() or not owned_country_ids.has(selected_country_id):
+					selected_country_id = owned_country_ids[0]
+					state["ownership_changed"] = true
+		if is_loading_solo_save:
+			is_loading_solo_save = false
+			var raw_c_solo: Variant = state.get("countries", {})
+			if raw_c_solo is Dictionary and not raw_c_solo.is_empty():
+				var first_cid := str(state.get("selected_country_id", raw_c_solo.keys()[0]))
+				selected_country_id = first_cid
+				var sc_loaded: String = str(state.get("scenario_id", get_selected_scenario_id()))
+				var focus_tid: String = str(COUNTRY_FOCUS_TILES.get(first_cid, ""))
+				if sc_loaded == "war_in_the_pacific":
+					if first_cid == "USA":
+						focus_tid = "U3"
+					elif first_cid == "UK":
+						focus_tid = "B18"
+				if not focus_tid.is_empty():
+					_focus_camera_on_tile(focus_tid)
+				country_selected.emit(selected_country_id)
 	if current_phase != "PRODUCTION":
 		selected_production_troop = ""
 	if not _can_reorganize_units() and not _refit_selected_units.is_empty():

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import zipfile
 
 
@@ -25,10 +27,42 @@ def _add_tree(z: zipfile.ZipFile, src_dir: Path, arc_prefix: str, suffixes: tupl
     return count
 
 
-def build_colab_v3(starter_dir: Path | None = None) -> tuple[Path, Path, str]:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    zip_path = OUT_DIR / "Warroom-East-v3.2.zip"
-    nb_path = OUT_DIR / "Warroom-East-v3.2.ipynb"
+def build_opening_bundle(weights_path: Path | None = None) -> tuple[Path, Path, str]:
+    """Initialize all six policies and critics without touching existing checkpoints."""
+    import numpy as np
+    import torch
+    from .league import LeagueV3
+
+    with TemporaryDirectory() as tmp:
+        league = LeagueV3(tmp)
+        source = weights_path or Path(__file__).with_name("v32_best.npz")
+        with np.load(source, allow_pickle=False) as data:
+            for key, net in league.models.items():
+                prefix = "_".join(key) + "/"
+                weights = {k: torch.from_numpy(data[prefix + k]) for k in net.state_dict()}
+                if not torch.equal(weights["adj"], net.adj.cpu()) or not all(torch.isfinite(t).all() for t in weights.values()):
+                    raise ValueError(f"Incompatible weights for {key}")
+                net.load_state_dict(weights)
+                league.save(key)
+        digest = hashlib.sha256(source.read_bytes()).hexdigest() if weights_path else None
+        return build_colab_v3(Path(tmp), opening_training=not weights_path, oil_start=digest)
+
+
+def build_colab_v3(starter_dir: Path | None = None, *, opening_training=False, oil_start=None) -> tuple[Path, Path, str]:
+    output = OUT_DIR.with_name("colab_east_v32_openings") if opening_training else OUT_DIR
+    if oil_start:
+        output = OUT_DIR.with_name(f"colab_east_v32_oil_{oil_start[:8]}")
+    output.mkdir(parents=True, exist_ok=True)
+    zip_path = output / "Warroom-East-v3.2.zip"
+    nb_path = output / "Warroom-East-v3.2.ipynb"
+    save_name = "east108_v32_openings" if opening_training else "east106_v32"
+    description = ("从当前 V3.2 权重开始，优化器和步数从零初始化，默认只训练德国。"
+                   if opening_training else "德苏交替训练。")
+    if oil_start:
+        save_name = f"east_v32_oil_{oil_start[:8]}"
+        description = (f"从指定权重（SHA-256 `{oil_start}`）初始化德苏双方。"
+                       "首次训练的优化器和步数从零开始，此后恢复独立目录中的检查点。")
+    local_save = save_name if oil_start else ("east108_v32_openings" if opening_training else "warroom_v32_save")
 
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         # Ensure `server` is a regular package inside Colab working directory.
@@ -49,9 +83,10 @@ def build_colab_v3(starter_dir: Path | None = None) -> tuple[Path, Path, str]:
     cells = [
         (
             "markdown",
-            "# Warroom 东线 V3.2 · 德苏自我对弈\n\n"
-            "上传配套的 Warroom-East-v3.2.zip。建议新建 GPU 运行时。默认保存到独立的 east106_v32 目录。\n\n"
-            "德苏交替训练，双方每次各更新战略、生产、战斗模型。每 8 次更新依次对阵当前模型、冻结 V3.1、历史、当前、最佳、历史、当前、最佳。历史或最佳尚未生成时用 V3.1。决策树不参与默认对练，仍用于基准评估和提供候选方案。\n\n"
+            "# Warroom 东线 V3.2 · 德苏对练\n\n"
+            f"上传配套的 Warroom-East-v3.2.zip。建议新建 GPU 运行时。默认保存到独立的 {save_name} 目录。\n\n"
+            f"{description}每次更新战略、生产、战斗模型。每 8 次更新依次对阵当前模型、冻结 V3.1、历史、当前、最佳、历史、当前、最佳。历史或最佳尚未生成时用 V3.1。决策树不参与默认对练，仍用于基准评估和提供候选方案。\n\n"
+            "每 32 局混合训练含 4 局高油（3 或 4 油）、4 局低油（0 或 1 油）。只指定对手首轮竞价，调兵仍由对手决定。德国另外面对两套苏联 3 油开局各 4 局，其余局自由规划。\n\n"
             "每 4 次更新分别对阵固定 V3.1，每国 32 局，胜计 1 分、平计半分。best 目录保留得分最高的各国检查点。正式验收请换全新种子并扩大样本。导出的权重包内含各国最佳模型组成的 v32_best.npz 和续训文件。\n",
         ),
         (
@@ -79,9 +114,9 @@ def build_colab_v3(starter_dir: Path | None = None) -> tuple[Path, Path, str]:
             "if USE_DRIVE:\n"
             "    from google.colab import drive\n"
             "    drive.mount('/content/drive')\n"
-            "    SAVE = '/content/drive/MyDrive/WarroomRL/east106_v32'\n"
+            f"    SAVE = '/content/drive/MyDrive/WarroomRL/{save_name}'\n"
             "else:\n"
-            "    SAVE = '/content/warroom_v32_save'\n\n"
+            f"    SAVE = '/content/{local_save}'\n\n"
             "import torch\n"
             "print('CUDA:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')\n\n"
             "from rl.east_v3 import workflow\n"
@@ -89,16 +124,16 @@ def build_colab_v3(starter_dir: Path | None = None) -> tuple[Path, Path, str]:
         ),
         (
             "code",
-            "# TARGET 是每个模型的累计更新次数。试训包从 4 开始，可先设 TARGET=5、GAMES=8 验证流程，然后调高目标。\n"
+            "# TARGET 是每个模型的累计更新次数。可先用 GAMES=8 验证流程。\n"
             "TARGET = 24\n"
             "GAMES = 32\n"
             "WARMUP_GAMES = 32\n"
-            "ADAPT_SOVIET = True\n\n"
+            f"ADAPT_SOVIET = {not opening_training}\n\n"
             "workflow.train_to(league, target=TARGET, games=GAMES, warmup_games=WARMUP_GAMES, adapt_soviet=ADAPT_SOVIET)\n",
         ),
         (
             "code",
-            "# 对冻结 V3.1、最佳、当前、历史及平衡型决策树分别评估，种子与选优分离\n"
+            "# 单列高油、低油等对手，德国另测两套苏联 3 油开局\n"
             "workflow.benchmark(league, cid='GER', n=32, seed=94000000)\n"
             "workflow.benchmark(league, cid='SOV', n=32, seed=94000000)\n",
         ),
@@ -148,6 +183,14 @@ def find_starter_dir() -> Path | None:
 
 
 if __name__ == "__main__":
-    zp, np_, digest = build_colab_v3(find_starter_dir())
+    parser = argparse.ArgumentParser(description=__doc__)
+    start = parser.add_mutually_exclusive_group()
+    start.add_argument("--from-live", action="store_true", help="Build German training kit from v32_best.npz")
+    start.add_argument("--from-weights", type=Path, help="Build an isolated mixed-bid training kit from a full NPZ")
+    args = parser.parse_args()
+    if args.from_live or args.from_weights:
+        zp, np_, digest = build_opening_bundle(args.from_weights)
+    else:
+        zp, np_, digest = build_colab_v3(find_starter_dir())
     print(f"Built {zp} ({zp.stat().st_size/1024:.1f} KB) SHA-256={digest}")
     print(f"Built {np_}")

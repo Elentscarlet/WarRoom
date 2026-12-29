@@ -42,6 +42,7 @@ from .movement import (
     update_conflict_markers as _update_conflict_markers,
 )
 from .phases import OfficerAssignments, Phase
+from .replay import public_round
 from .morale import (
     apply_morale_pressures as _apply_morale_pressures,
     apply_status_penalties as _apply_status_penalties,
@@ -712,6 +713,7 @@ class GameEngine:
         }
         next_pact_active = self._state.pact_active
         captured_by = None
+        captured_deps: dict[str, int] = {}
         awards = {}
         if not tile.is_sea and not has_ground_conflict and army_present:
             current_owner = next(
@@ -764,7 +766,6 @@ class GameEngine:
                             tile_ids=[t for t in country.tile_ids if t != tile_id],
                         )
                 # Capture pending units under construction on this tile (China cannot capture Air/Naval)
-                captured_deps: dict[str, int] = {}
                 for cid in list(next_deps.keys()):
                     if cid != new_owner and tile_id in next_deps[cid]:
                         c_tdeps = next_deps[cid].pop(tile_id, {})
@@ -830,6 +831,9 @@ class GameEngine:
                 "bomb_resource_losses": {defender: resources} if defender and resources else {},
                 "remaining_units": battle_remaining_units,
                 "captured_by": captured_by,
+                "captured_from": defender if captured_by else None,
+                "captured_units": captured_deps,
+                "dice_history": session.get("dice_history", []),
                 "medals_awarded": awards,
             }
             next_reports = (*next_reports, _with_report_losses(battle_report))
@@ -1654,6 +1658,7 @@ class GameEngine:
         self._state = replace(
             self._state,
             previous_operations=previous_operations,
+            replay_rounds=(*self._state.replay_rounds, public_round(self._state, collapsed_countries)),
             version=self._state.version + 1,
             round_state=econ_res.round_state,
             countries=econ_res.countries,

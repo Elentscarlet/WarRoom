@@ -12,6 +12,7 @@ from .ai import llm_client
 from .ai.io_log import _lock_for, _replace_text
 from .game.movement import ALLIED_COUNTRIES, AXIS_COUNTRIES
 from .game.state import MatchState
+from .game.replay import build_replay
 
 
 MAX_HISTORY_RECORDS = 100
@@ -249,6 +250,7 @@ def build_match_report(
         "total_casualties": total_casualties,
         "battle_count": len(state.battle_reports),
         "battle_highlights": highlights,
+        "replay": build_replay(state),
         "ai_usage": safe_usage,
         "ai_review": safe_review,
     }
