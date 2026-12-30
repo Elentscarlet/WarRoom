@@ -68,6 +68,21 @@ class NavalProductionTests(unittest.TestCase):
             discard_production_unit(setup.round_state, pool2, "GER", "inf", 1)
 
 
+class InitialDeploymentTests(unittest.TestCase):
+    def test_soviet_r7_garrison_across_scenarios(self):
+        for scenario in ("eastern_front", "war_in_europe", "global_war", "war_in_the_pacific"):
+            with self.subTest(scenario=scenario):
+                path = DATA_DIR / f"{scenario}.json"
+                players = dict.fromkeys(json.loads(path.read_text(encoding="utf-8-sig"))["countries"], "p1")
+                setup = load_setup(players, OfficerAssignments("p1"), scenario_path=path)
+                garrison = {key: u.strength for key, u in setup.units.items() if u.tile_id == "R7"}
+                if scenario == "war_in_the_pacific":
+                    self.assertNotIn("R7", setup.tiles)
+                    self.assertEqual(garrison, {})
+                else:
+                    self.assertEqual(garrison, {("SOV", "21"): {"inf": 3, "arm": 1}})
+
+
 class EasternFrontTests(unittest.TestCase):
     def test_setup_and_first_economy_phase(self):
         setup = load_setup({"GER": "p1", "SOV": "p2"}, OfficerAssignments("p1"))

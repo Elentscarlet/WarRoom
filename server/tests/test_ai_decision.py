@@ -110,7 +110,7 @@ class DecisionTests(unittest.TestCase):
                 self.assertNotIn("enemy_reach", tile)
                 self.assertNotIn("adjacent_enemy_army", tile)
             self.assertEqual(static["R6"]["base_income"], {"oil": 2})
-            self.assertEqual(sum(payload["on_map_totals"]["SOV"].values()), 52)
+            self.assertEqual(sum(payload["on_map_totals"]["SOV"].values()), 51)
             self.assertEqual(sum(payload["on_map_totals"]["GER"].values()), 46)
             self.assertIn('"inf":{"oil":0,"iron":0,"osr":2}', rules)
         self.assertEqual(prefixes[0], prefixes[1])
