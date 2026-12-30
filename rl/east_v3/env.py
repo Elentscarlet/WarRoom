@@ -904,8 +904,25 @@ def _defend_capital(state, cid, legal, draft, max_orders, front, rail):
             break
 
 
+def fighters_only(unit):
+    return unit.unit_type == UnitType.AIR_FORCE and not unit.strength.get("bmr")
+
+
+def empty_fighter_targets(state, cid, orders=()):
+    """Enemy land where fighters can neither engage a target nor support another force."""
+    empty = {t for t in state.countries[OTHER[cid]].tile_ids if not state.tiles[t].is_sea}
+    destinations = {o["unit_id"]: o["to_tile_id"] for o in orders}
+    for (owner, uid), unit in state.units.items():
+        if owner == OTHER[cid]:
+            empty.discard(unit.tile_id)
+        elif owner == cid and not fighters_only(unit):
+            empty.discard(destinations.get(uid, unit.tile_id))
+    return empty
+
+
 def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponent | None = None, *,
-                   v32=True, patrol=False, patch1_policy=False, precomputed_legal=None, opening_bid=None):
+                   v32=True, patrol=False, patch1_policy=False, precomputed_legal=None, opening_bid=None,
+                   avoid_empty_raids=False):
     """Share the exact unit, destination and bid masks between rollout and live play."""
     s, cid = d._state, d._cid
     ctx = d.payload()
@@ -962,21 +979,34 @@ def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponen
 
     # Autoregressive loop: pick_unit -> pick_dest -> commit -> repeat
     while len(draft["orders"]) < max_orders and legal_by_uid:
+        # Recompute from the original routes so a newly committed army or bomber
+        # can unlock support. Mask both picks before sampling, including training.
+        options = legal_by_uid
+        if avoid_empty_raids:
+            empty = empty_fighter_targets(s, cid, draft["orders"])
+            options = {}
+            for uid, dests in legal_by_uid.items():
+                if fighters_only(s.units[cid, uid]):
+                    dests = [route for route in dests if route[0] not in empty]
+                if dests:
+                    options[uid] = dests
+            if not options:
+                break
         if front is not None:
             draft["tactics"] = {
                 uid: {dst: max(-PRIOR_SCALE, min(PRIOR_SCALE,
                            front.score(uid, dst, movable) + rail.adjustment(uid, dst)))
                       for dst, _, _, movable in dests}
-                for uid, dests in legal_by_uid.items()
+                for uid, dests in options.items()
             }
         t_uid = None
         if use_teacher:
             # Drop any teacher orders whose unit was already ordered or unavailable.
-            t_remaining = [(u0, d0) for (u0, d0) in t_remaining if u0 in legal_by_uid]
+            t_remaining = [(u0, d0) for (u0, d0) in t_remaining if u0 in options]
             t_uid = t_remaining[0][0] if t_remaining else "__STOP__"
 
         feat_u, unit_choices = encode_pick_unit(
-            s, cid, draft, legal_by_uid, max_orders, last_opp_bid=last_opp, teacher_uid=t_uid
+            s, cid, draft, options, max_orders, last_opp_bid=last_opp, teacher_uid=t_uid
         )
         dice = random.getstate()
         idx_u = yield cid, feat_u
@@ -985,7 +1015,7 @@ def planning_steps(d: Decision, last_opp: int = -1, teacher: DecisionTreeOpponen
         if chosen_uid is None:
             break  # STOP chosen
 
-        dests = legal_by_uid[chosen_uid]
+        dests = options[chosen_uid]
         t_dst = None
         if use_teacher:
             t_dst = next((d0 for (u0, d0) in t_remaining if u0 == chosen_uid), None)

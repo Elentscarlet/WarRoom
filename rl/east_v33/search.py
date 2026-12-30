@@ -93,7 +93,7 @@ def candidates(s, cid, w, rng, k, last_bid):
     decision = e.Decision(s, cid)
     out, seen = [], set()
     for trial in range(k):
-        gen = e.planning_steps(decision, last_bid, patrol=True)
+        gen = e.planning_steps(decision, last_bid, patrol=True, avoid_empty_raids=True)
         trace, action, logp = [], None, 0.0
         bids, bid_feature = [(0, 1.0)], None
         while True:
@@ -196,7 +196,11 @@ def _branches(s, cid, index):
     unit = s.units.get((cid, order["unit_id"]))
     dst = order["to_tile_id"]
     paths = [None]
-    if unit and unit.unit_type == e.UnitType.NAVY:
+    if unit and e.fighters_only(unit) and dst in e.empty_fighter_targets(s, cid):
+        # The enemy may have left or a supporting move may have failed.
+        # Only allow cancellation until the army or bomber actually arrives.
+        paths = []
+    elif unit and unit.unit_type == e.UnitType.NAVY:
         src = unit.tile_id
         if src == dst:
             paths = navy_round_trip_paths(cid, src, s.countries, s.tiles, s.scenario_id)

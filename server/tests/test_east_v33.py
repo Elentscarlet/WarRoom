@@ -217,6 +217,58 @@ class EastV33Tests(unittest.TestCase):
         self.assertEqual(random.getstate(), before)
         e.Decision(secret, "GER").submit(e.GameEngine(secret), alternate)
 
+    def g9_fighters(self):
+        s = self.state
+        units = {k: u for k, u in s.units.items() if k[0] == "GER" and u.tile_id not in ("G1", "G9")}
+        units["SOV", "13"] = replace(s.units["SOV", "13"], tile_id="G9", strength={"ftr": 4})
+        countries = {
+            "GER": replace(s.countries["GER"], tile_ids=[t for t in s.countries["GER"].tile_ids if t != "G9"]),
+            "SOV": replace(s.countries["SOV"], tile_ids=[*s.countries["SOV"].tile_ids, "G9"]),
+        }
+        return replace(s, countries=countries, units=units)
+
+    def test_g9_fighters_ignore_empty_g1_even_when_policy_prefers_capital(self):
+        s = self.g9_fighters()
+        self.assertIn("G1", {d[0] for d in e.legal_destinations_for_unit(s, "SOV", "13")})
+
+        def scores(w, features):
+            rows, targets = features[2:4]
+            if rows[0, 0]:  # choose the wing over STOP
+                return 1 - rows[:, 3]
+            return 2 * targets[:, e.INDEX["G1"]] + targets[:, e.INDEX["G8"]]
+
+        with patch.object(search, "numpy_scores", side_effect=scores):
+            plans = search.candidates(s, "SOV", None, np.random.default_rng(42), 1, -1)
+        self.assertEqual(plans[0][0]["orders"], [{"unit_id": "13", "to_tile_id": "G8"}])
+
+    def test_g1_bomber_order_unlocks_fighter_escort(self):
+        s = self.g9_fighters()
+        s.units["SOV", "11"] = replace(self.state.units["SOV", "11"], tile_id="G9")
+        routes = {uid: [d for d in e.legal_destinations_for_unit(s, "SOV", uid) if d[0] == "G1"]
+                  for uid in ("11", "13")}
+        steps = e.planning_steps(e.Decision(s, "SOV"), precomputed_legal=routes, avoid_empty_raids=True)
+        _, pick = next(steps)
+        self.assertEqual(len(pick[2]), 2)  # STOP and the bomber wing
+        steps.send(1)
+        _, pick = steps.send(0)
+        self.assertEqual(len(pick[2]), 2)
+        self.assertAlmostEqual(pick[2][1, 24], 4 / 6)
+        _, dest = steps.send(1)
+        self.assertEqual(dest[3][0].argmax(), e.INDEX["G1"])
+
+    def test_movement_rechecks_g1_after_defenders_leave_or_support_arrives(self):
+        s = self.g9_fighters()
+        s = replace(s, round_state=replace(s.round_state, phase=e.Phase.MOVEMENT),
+                    turn_order=("SOV", "GER"), movement_order_states={"SOV": ("pending",), "GER": ()},
+                    planning_orders={"SOV": [{"unit_id": "13", "to_tile_id": "G1"}]})
+        self.assertEqual(search.beam(s, "SOV", self.models["SOV"]["strategy"]), [(0, None, None, True)])
+        for key, can_fly in [(("SOV", "15"), False), (("SOV", "11"), True),
+                             (("SOV", "34"), True), (("GER", "48"), True)]:
+            with self.subTest(key=key):
+                other = replace(self.state.units[key], tile_id="G1")
+                state = replace(s, units={**s.units, key: other})
+                self.assertEqual(any(not move[-1] for _, move in search._branches(state, "SOV", 0)), can_fly)
+
     def test_beam_can_cancel_and_patrol(self):
         s = self.state
         # The Eastern Front scenario only enables two disconnected seas.
